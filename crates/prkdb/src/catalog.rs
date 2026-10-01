@@ -10,7 +10,9 @@
 //!   that allocated it (empty when a name-based API did) — the forward entry; it is what
 //!   makes a name allocated;
 //! - `catalog/id/{id BE}` → name (the reverse entry);
-//! - `catalog/next` → the next id to hand out, `u32` big-endian, starting at 1.
+//! - `catalog/next` → the next id to hand out, `u32` big-endian, starting at 1;
+//! - `catalog/indexed/{name}` → empty: the collection is managed by `IndexedStorage`
+//!   ([`Catalog::mark_indexed`]), so the name-based record API must not write it.
 //!
 //! # Allocation
 //!
@@ -44,6 +46,7 @@ use std::sync::{Arc, OnceLock, Weak};
 const NAME_ENTRY: &[u8] = b"catalog/name/";
 const ID_ENTRY: &[u8] = b"catalog/id/";
 const NEXT_ENTRY: &[u8] = b"catalog/next";
+const INDEXED_ENTRY: &[u8] = b"catalog/indexed/";
 
 /// Longest persisted name.
 pub const MAX_NAME_LEN: usize = 64;
@@ -145,6 +148,8 @@ pub struct Catalog {
     typed: DashMap<TypeId, CollectionId>,
     /// Forward entries already read (they never change once written).
     records: DashMap<String, CollectionRecord>,
+    /// Names known to carry the `catalog/indexed/` mark (it is never removed).
+    indexed: DashMap<String, ()>,
     /// `storage.allocation_lock()`, or a per-`Catalog` lock when it has none.
     lock: AllocationLock,
     types: Arc<TypeRegistry>,
@@ -164,6 +169,7 @@ impl Catalog {
             names: DashMap::new(),
             typed: DashMap::new(),
             records: DashMap::new(),
+            indexed: DashMap::new(),
             lock,
             types,
         }
@@ -398,6 +404,35 @@ impl Catalog {
             return Ok(Some(entry.clone()));
         }
         self.read_forward_entry(name).await
+    }
+
+    /// Marks collection `name` as managed by `IndexedStorage` (KEY-02): its secondary
+    /// indexes and unique checks see only writes made through `IndexedStorage`, so the
+    /// name-based record API refuses to write it ([`Self::is_indexed`]). Idempotent; one
+    /// read per name per catalog after the first.
+    pub(crate) async fn mark_indexed(&self, name: &str) -> Result<(), StorageError> {
+        if self.indexed.contains_key(name) {
+            return Ok(());
+        }
+        let key = self.key(&[INDEXED_ENTRY, name.as_bytes()].concat())?;
+        if self.storage.get(&key).await?.is_none() {
+            self.storage.put(&key, &[]).await?;
+        }
+        self.indexed.insert(name.to_string(), ());
+        Ok(())
+    }
+
+    /// Whether `IndexedStorage` manages collection `name` ([`Self::mark_indexed`]).
+    pub(crate) async fn is_indexed(&self, name: &str) -> Result<bool, StorageError> {
+        if self.indexed.contains_key(name) {
+            return Ok(true);
+        }
+        let key = self.key(&[INDEXED_ENTRY, name.as_bytes()].concat())?;
+        let marked = self.storage.get(&key).await?.is_some();
+        if marked {
+            self.indexed.insert(name.to_string(), ());
+        }
+        Ok(marked)
     }
 
     /// Reverse lookup for ids this storage has allocated (cached; reads the entry on a

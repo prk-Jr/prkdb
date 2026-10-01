@@ -675,6 +675,21 @@ impl WalStorageAdapter {
         batch: &Batch,
         outbox: Option<(String, Vec<u8>)>,
     ) -> Result<RecordLoc, StorageError> {
+        self.enqueue(batch, outbox).await?.await
+    }
+
+    /// The first half of [`Self::commit`]: returns as soon as the frame is queued to the
+    /// writer thread, which appends frames in queue order, so the frame's place in the log
+    /// is fixed when this returns. The returned future is the second half: the wait for
+    /// the writer's answer (`StorageAdapter::submit_batch`).
+    async fn enqueue(
+        &self,
+        batch: &Batch,
+        outbox: Option<(String, Vec<u8>)>,
+    ) -> Result<
+        impl std::future::Future<Output = Result<RecordLoc, StorageError>> + Send + 'static,
+        StorageError,
+    > {
         let inner = &self.inner;
         let payload = batch
             .encode(&inner.config.wal.compression)
@@ -741,16 +756,15 @@ impl WalStorageAdapter {
             .wal
             .append_reserved(reservation, payload, Some(hook))
             .map_err(wal_err)?;
-        let loc = match tokio::time::timeout(bound, pending).await {
-            Ok(r) => r.map_err(queued_wal_err)?,
-            Err(_) => {
-                return Err(StorageError::WriteNotConfirmed(format!(
+        Ok(async move {
+            match tokio::time::timeout(bound, pending).await {
+                Ok(r) => r.map_err(queued_wal_err),
+                Err(_) => Err(StorageError::WriteNotConfirmed(format!(
                     "no result from the WAL writer within {}ms",
                     bound.as_millis()
-                )))
+                ))),
             }
-        };
-        Ok(loc)
+        })
     }
 
     /// Commits `ops` as one frame, then refreshes the cache from them. The cache is only
@@ -763,10 +777,15 @@ impl WalStorageAdapter {
     ) -> Result<RecordLoc, StorageError> {
         let batch = Batch { ops };
         let loc = self.commit(&batch, outbox).await?;
+        self.refresh_cache(batch.ops, loc).await;
+        Ok(loc)
+    }
 
+    /// Refreshes the cache from a committed frame's ops (see [`Self::write`]).
+    async fn refresh_cache(&self, ops: Vec<BatchOp>, loc: RecordLoc) {
         let mut deleted = Vec::new();
         let mut written = Vec::new();
-        for op in batch.ops {
+        for op in ops {
             match op {
                 BatchOp::Put { key, value } => written.push((key, (loc.lsn, value))),
                 BatchOp::Delete { key } => deleted.push(key),
@@ -779,7 +798,6 @@ impl WalStorageAdapter {
             // In op order, so the last put of a key in this batch is what stays cached.
             self.inner.cache.put_batch(written).await;
         }
-        Ok(loc)
     }
 
     async fn put_batch_impl(&self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), StorageError> {
@@ -1248,6 +1266,47 @@ impl StorageAdapter for WalStorageAdapter {
     async fn delete_many(&self, keys: Vec<Vec<u8>>) -> Result<(), StorageError> {
         let _guard = self.inner.transaction_barrier.read().await;
         self.delete_many_impl(keys).await
+    }
+
+    /// One frame for all of `ops`, puts and deletes together; ordered when the frame is
+    /// queued to the writer, acknowledged when the writer answers (as `put_batch`).
+    async fn submit_batch(
+        &self,
+        ops: Vec<prkdb_types::storage::WriteOp>,
+    ) -> Result<prkdb_types::storage::WriteAck, StorageError> {
+        use prkdb_types::storage::WriteOp;
+        if ops.is_empty() {
+            return Ok(Box::pin(std::future::ready(Ok(()))));
+        }
+        // Held until the ack, as `put` holds it for its whole write.
+        let guard = self.inner.transaction_barrier.clone().read_owned().await;
+        let total_bytes: u64 = ops
+            .iter()
+            .map(|op| match op {
+                WriteOp::Put { key, value } => (key.len() + value.len()) as u64,
+                WriteOp::Delete { key } => key.len() as u64,
+            })
+            .sum();
+        self.inner
+            .metrics
+            .record_write_batch(ops.len() as u64, total_bytes);
+        let batch = Batch {
+            ops: ops
+                .into_iter()
+                .map(|op| match op {
+                    WriteOp::Put { key, value } => BatchOp::Put { key, value },
+                    WriteOp::Delete { key } => BatchOp::Delete { key },
+                })
+                .collect(),
+        };
+        let ack = self.enqueue(&batch, None).await?;
+        let this = self.clone();
+        Ok(Box::pin(async move {
+            let _guard = guard;
+            let loc = ack.await?;
+            this.refresh_cache(batch.ops, loc).await;
+            Ok(())
+        }))
     }
 
     async fn outbox_save(&self, id: &str, payload: &[u8]) -> Result<(), StorageError> {

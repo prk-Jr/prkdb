@@ -99,6 +99,17 @@ impl WritePathHealth {
 ///     }
 /// }
 /// ```
+/// One operation of [`StorageAdapter::submit_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteOp {
+    Put { key: Vec<u8>, value: Vec<u8> },
+    Delete { key: Vec<u8> },
+}
+
+/// Resolves when a write submitted with [`StorageAdapter::submit_batch`] is acknowledged.
+pub type WriteAck =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StorageError>> + Send>>;
+
 #[async_trait]
 pub trait StorageAdapter: Send + Sync + 'static {
     /// Retrieve bytes for a key.
@@ -240,6 +251,37 @@ pub trait StorageAdapter: Send + Sync + 'static {
             self.delete(&key).await?;
         }
         Ok(())
+    }
+
+    /// Submits `ops` as one write, in two steps, so a caller can fix the write's order
+    /// under its own lock and wait for durability outside it (`IndexedStorage`'s unique
+    /// indexes, KEY-02).
+    ///
+    /// When this returns `Ok(ack)`, the write is **ordered**: a write submitted after this
+    /// call returned is applied after it. `ack` resolves once the write is acknowledged
+    /// (as durable as the adapter's `put` would make it); an error from either step means
+    /// the write may or may not have happened, as for `put`.
+    ///
+    /// The default applies the deletes (`delete_many`) and then the puts (`put_batch`)
+    /// before returning, so it is ordered but not atomic and holds the caller's lock
+    /// across the write. `WalStorageAdapter` appends the ops as one frame and returns as
+    /// soon as the frame is queued to its writer.
+    async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
+        let mut deletes = Vec::new();
+        let mut puts = Vec::new();
+        for op in ops {
+            match op {
+                WriteOp::Put { key, value } => puts.push((key, value)),
+                WriteOp::Delete { key } => deletes.push(key),
+            }
+        }
+        if !deletes.is_empty() {
+            self.delete_many(deletes).await?;
+        }
+        if !puts.is_empty() {
+            self.put_batch(puts).await?;
+        }
+        Ok(Box::pin(std::future::ready(Ok(()))))
     }
 
     /// Optional: get changes since a specific offset/version.

@@ -12,26 +12,35 @@
 //! indexes (a saved file older than the data would hide records and let duplicates
 //! through); see `IndexedStorage::load_indexes`.
 //!
-//! # One writer per collection
+//! # The write lock covers ordering, not durability
 //!
-//! Every write takes the collection's write lock, makes sure its indexes are loaded, reads
-//! the **prior** stored record of every key it writes, checks the unique fields of the
-//! records it is about to store (spec §8: fail before mutation), writes the records, and
-//! only then moves the index entries from the prior values to the new ones. The lock is
-//! held across the storage write, so no two writers can both see a unique value free.
+//! Every write takes the collection's write lock, makes sure its indexes are loaded, works
+//! out which keys hold a record (in-flight writes first, then the indexes), checks the
+//! unique fields of the records it is about to store against the indexes **and the unique
+//! values in-flight writes claim** (spec §8: fail before mutation), records its own claims
+//! and its keys' pending bytes, and submits the write
+//! ([`StorageAdapter::submit_batch`]): one WAL frame whose place in the log is fixed when
+//! the call returns. It then releases the lock and waits for the acknowledgement outside
+//! it, so concurrent writers to one collection share WAL syncs (group commit). On the
+//! acknowledgement the index entries move from the prior values to the new ones and the
+//! claims are released; until then the write is invisible to index queries. A write that
+//! fails after it was submitted may or may not be in the log: its claims are released and
+//! the collection's indexes are rebuilt from storage once no write is in flight. A
+//! read-modify-write (`update`, `update_where`) reads the pending bytes of an in-flight
+//! write to the same key before storage, which does not have them yet.
 //!
 //! The locks and indexes are shared by every `IndexedStorage` over one storage (keyed by
 //! the storage's [`allocation_lock`](StorageAdapter::allocation_lock), as the catalog's
 //! type registry is), so two wrappers over one storage enforce one unique index. An
-//! adapter without an allocation lock gets indexes per `IndexedStorage`.
+//! adapter without an allocation lock gets indexes per `IndexedStorage`. The catalog marks
+//! every collection `IndexedStorage` writes, and the name-based record API (HTTP, CLI)
+//! refuses to write a marked collection ([`unindexed_write`]).
 //!
 //! # Atomicity on the WAL
 //!
-//! A write of one record is one `put` or `delete`: one WAL frame. A batch of puts is one
-//! `put_batch` and a batch of deletes one `delete_many`, each one frame. A write that both
-//! deletes and puts (only `Transaction::commit`) issues the deletes first: a crash between
-//! the two frames leaves a subset of the old records, which cannot hold a duplicate. (The
-//! transaction as a whole is still not atomic: TXN-02, Phase 3.)
+//! Every write (one record, a batch, a transaction, puts and deletes together) is one
+//! `submit_batch`: one WAL frame on `WalStorageAdapter`, so a crash leaves all of it or
+//! none of it. Adapters without a native `submit_batch` apply the deletes, then the puts.
 //!
 //! # Index value encoding
 //!
@@ -47,7 +56,7 @@ use crate::keys::{collection_prefix, CollectionId};
 use dashmap::DashMap;
 use prkdb_types::error::StorageError;
 use prkdb_types::index::{IndexDef, Indexed};
-use prkdb_types::storage::StorageAdapter;
+use prkdb_types::storage::{StorageAdapter, WriteOp};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
@@ -273,10 +282,14 @@ pub(crate) fn unique_conflicts(
 /// value -> primary keys, both in byte order.
 type Postings = BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>;
 
-/// One collection's field indexes: field -> value -> primary keys.
+/// One collection's field indexes: field -> value -> primary keys, and each indexed key's
+/// current values with the sequence number of the write that set them.
 #[derive(Debug, Default)]
 pub(crate) struct FieldIndexes {
     fields: HashMap<String, Postings>,
+    /// pk -> (write sequence, values; `None` = deleted, kept only while a write to the key
+    /// is in flight so an older write acknowledged later cannot resurrect it).
+    records: HashMap<Vec<u8>, (u64, Option<IndexValues>)>,
 }
 
 impl FieldIndexes {
@@ -300,13 +313,41 @@ impl FieldIndexes {
         }
     }
 
-    fn apply(&mut self, pk: &[u8], delta: &IndexDelta) {
-        for (field, value) in &delta.remove {
+    /// Indexes a record read from storage (a rebuild): sequence 0, older than any write.
+    fn insert_stored(&mut self, pk: Vec<u8>, values: IndexValues) {
+        for (field, value) in &values {
+            self.add(field, value, &pk);
+        }
+        self.records.insert(pk, (0, Some(values)));
+    }
+
+    /// Sets `pk`'s values to `next` as of write `seq`, unless a later write to `pk` was
+    /// applied already (acknowledgements can be processed out of order).
+    fn set(&mut self, pk: &[u8], seq: u64, next: Option<&IndexValues>) {
+        let prior = match self.records.get(pk) {
+            Some((applied, _)) if *applied > seq => return,
+            Some((_, values)) => values.clone().unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let change = delta(&prior, next.map(Vec::as_slice).unwrap_or_default());
+        for (field, value) in &change.remove {
             self.remove(field, value, pk);
         }
-        for (field, value) in &delta.add {
+        for (field, value) in &change.add {
             self.add(field, value, pk);
         }
+        self.records.insert(pk.to_vec(), (seq, next.cloned()));
+    }
+
+    /// Drops `pk`'s deletion marker once no write to it is in flight.
+    fn forget_tombstone(&mut self, pk: &[u8]) {
+        if matches!(self.records.get(pk), Some((_, None))) {
+            self.records.remove(pk);
+        }
+    }
+
+    fn exists(&self, pk: &[u8]) -> bool {
+        matches!(self.records.get(pk), Some((_, Some(_))))
     }
 
     /// Primary keys whose `field` is `value`, in key order.
@@ -347,13 +388,9 @@ impl FieldIndexes {
             .collect()
     }
 
-    /// Distinct primary keys in any field index.
+    /// Indexed records.
     pub(crate) fn record_count(&self) -> usize {
-        self.fields
-            .values()
-            .flat_map(|postings| postings.values().flatten())
-            .collect::<HashSet<_>>()
-            .len()
+        self.records.values().filter(|(_, v)| v.is_some()).count()
     }
 
     /// `(fields, distinct values, entries)`.
@@ -382,18 +419,34 @@ impl FieldIndexes {
     }
 }
 
+/// The in-flight (submitted, not yet acknowledged) writes to one key.
+#[derive(Debug)]
+struct Pending {
+    /// The latest of them: its sequence number and the bytes it stores (`None`: delete).
+    seq: u64,
+    data: Option<Vec<u8>>,
+    count: usize,
+}
+
 #[derive(Debug, Default)]
 struct IndexState {
     loaded: bool,
     fields: FieldIndexes,
+    next_seq: u64,
+    pending: HashMap<Vec<u8>, Pending>,
+    /// Unique values claimed by in-flight writes -> the claiming keys (one per write).
+    claims: HashMap<&'static str, HashMap<Vec<u8>, Vec<Vec<u8>>>>,
+    in_flight: usize,
 }
 
-/// One collection's indexes and its write lock.
+/// One collection's indexes, its in-flight writes and its write lock.
 #[derive(Debug)]
 pub(crate) struct CollectionIndex {
     pub(crate) name: String,
     write: Arc<tokio::sync::Mutex<()>>,
     state: RwLock<IndexState>,
+    /// Signalled when the last in-flight write finishes (a rebuild waits for it).
+    drained: tokio::sync::Notify,
 }
 
 impl CollectionIndex {
@@ -402,10 +455,12 @@ impl CollectionIndex {
             name: name.to_owned(),
             write: Arc::new(tokio::sync::Mutex::new(())),
             state: RwLock::new(IndexState::default()),
+            drained: tokio::sync::Notify::new(),
         }
     }
 
-    /// Runs `f` over the field indexes (empty until loaded).
+    /// Runs `f` over the field indexes (empty until loaded). They show only acknowledged
+    /// writes.
     pub(crate) fn read<R>(&self, f: impl FnOnce(&FieldIndexes) -> R) -> R {
         f(&self
             .state
@@ -414,22 +469,134 @@ impl CollectionIndex {
             .fields)
     }
 
-    pub(crate) fn is_loaded(&self) -> bool {
-        self.state
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .loaded
+    fn with_state<R>(&self, f: impl FnOnce(&IndexState) -> R) -> R {
+        f(&self.state.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     fn update<R>(&self, f: impl FnOnce(&mut IndexState) -> R) -> R {
         f(&mut self.state.write().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Forces a rebuild on next use: after a failed write, whose frame may or may not have
-    /// reached the log.
-    fn unload(&self) {
-        self.update(|state| *state = IndexState::default());
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.with_state(|state| state.loaded)
     }
+
+    /// The bytes the latest in-flight write to `pk` stores: `Some(None)` for a delete,
+    /// `None` if no write to `pk` is in flight. A read-modify-write under the collection's
+    /// lock reads this before storage, which does not have the write yet.
+    pub(crate) fn pending_record(&self, pk: &[u8]) -> Option<Option<Vec<u8>>> {
+        self.with_state(|state| state.pending.get(pk).map(|p| p.data.clone()))
+    }
+
+    /// Every key with a write in flight and the bytes its latest one stores.
+    pub(crate) fn pending_records(&self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        self.with_state(|state| {
+            state
+                .pending
+                .iter()
+                .map(|(pk, p)| (pk.clone(), p.data.clone()))
+                .collect()
+        })
+    }
+
+    /// Waits until no write to this collection is in flight. The caller holds the write
+    /// lock, so none can start meanwhile.
+    async fn drain(&self) {
+        loop {
+            let drained = self.drained.notified();
+            if self.with_state(|state| state.in_flight == 0) {
+                return;
+            }
+            drained.await;
+        }
+    }
+
+    /// Records a submitted write: its sequence number, its keys' pending bytes, and the
+    /// unique values it claims until it is acknowledged or fails.
+    fn register(&self, defs: &[IndexDef], writes: &[PendingWrite]) -> u64 {
+        self.update(|state| {
+            state.next_seq += 1;
+            let seq = state.next_seq;
+            for write in writes {
+                let data = write.next.as_ref().map(|n| n.data.clone());
+                let pending = state.pending.entry(write.pk.clone()).or_insert(Pending {
+                    seq,
+                    data: None,
+                    count: 0,
+                });
+                pending.seq = seq;
+                pending.data = data;
+                pending.count += 1;
+                for (field, value) in unique_values(defs, write) {
+                    state
+                        .claims
+                        .entry(field)
+                        .or_default()
+                        .entry(value.clone())
+                        .or_default()
+                        .push(write.pk.clone());
+                }
+            }
+            state.in_flight += 1;
+            seq
+        })
+    }
+
+    /// Ends write `seq`: on success its values become visible in the indexes; on failure
+    /// (its frame may or may not be in the log) the indexes are dropped, to be rebuilt
+    /// from storage once no write is in flight. Either way its claims are released.
+    fn finish(&self, seq: u64, defs: &[IndexDef], writes: &[PendingWrite], acked: bool) {
+        let drained = self.update(|state| {
+            if !acked {
+                state.loaded = false;
+                state.fields = FieldIndexes::default();
+            }
+            for write in writes {
+                if acked {
+                    let next = write.next.as_ref().map(|n| &n.values);
+                    state.fields.set(&write.pk, seq, next);
+                }
+                if let Some(pending) = state.pending.get_mut(&write.pk) {
+                    pending.count -= 1;
+                    if pending.count == 0 {
+                        state.pending.remove(&write.pk);
+                        state.fields.forget_tombstone(&write.pk);
+                    }
+                }
+                for (field, value) in unique_values(defs, write) {
+                    let Some(values) = state.claims.get_mut(field) else {
+                        continue;
+                    };
+                    if let Some(holders) = values.get_mut(value) {
+                        if let Some(i) = holders.iter().position(|pk| *pk == write.pk) {
+                            holders.swap_remove(i);
+                        }
+                        if holders.is_empty() {
+                            values.remove(value);
+                        }
+                    }
+                }
+            }
+            state.in_flight -= 1;
+            state.in_flight == 0
+        });
+        if drained {
+            self.drained.notify_waiters();
+        }
+    }
+}
+
+/// The unique fields' values of `write`'s new record.
+fn unique_values<'w>(
+    defs: &'w [IndexDef],
+    write: &'w PendingWrite,
+) -> impl Iterator<Item = (&'static str, &'w Vec<u8>)> + 'w {
+    write.next.iter().flat_map(move |next| {
+        next.values
+            .iter()
+            .filter(move |(field, _)| defs.iter().any(|d| d.unique && d.field == *field))
+            .map(|(field, value)| (*field, value))
+    })
 }
 
 /// The indexes of every collection over one storage.
@@ -484,12 +651,48 @@ pub(crate) fn registry_for(lock: Option<Arc<tokio::sync::Mutex<()>>>) -> Arc<Ind
     registry
 }
 
+/// A write to collection `coll` that does not go through `IndexedStorage` (the name-based
+/// record API). Under the collection's write lock it runs `refuse` (which fails if the
+/// catalog marks the collection as managed by `IndexedStorage`) and submits `ops`; the
+/// write counts as in flight until acknowledged, so an `IndexedStorage` that loads the
+/// collection's indexes meanwhile rebuilds them only after the write landed. The lock is
+/// released before the acknowledgement is awaited.
+pub(crate) async fn unindexed_write<S, F>(
+    storage: &S,
+    registry: &IndexRegistry,
+    coll: CollectionId,
+    name: &str,
+    ops: Vec<WriteOp>,
+    refuse: F,
+) -> Result<(), StorageError>
+where
+    S: StorageAdapter + ?Sized,
+    F: std::future::Future<Output = Result<(), StorageError>>,
+{
+    let index = registry.collection(coll, name);
+    let guard = index.write.clone().lock_owned().await;
+    refuse.await?;
+    let seq = index.register(&[], &[]);
+    let ack = match storage.submit_batch(ops).await {
+        Ok(ack) => ack,
+        Err(e) => {
+            index.finish(seq, &[], &[], true);
+            return Err(e);
+        }
+    };
+    drop(guard);
+    let acked = ack.await;
+    index.finish(seq, &[], &[], true);
+    acked
+}
+
 // ---------------------------------------------------------------------------
 // Loading and writing
 // ---------------------------------------------------------------------------
 
 /// Builds the indexes of `coll` from its stored records unless they are loaded. The
-/// caller holds the collection's write lock.
+/// caller holds the collection's write lock; a rebuild first waits for in-flight writes,
+/// so the scan sees every write that will ever be acknowledged before it.
 async fn load_locked<S: StorageAdapter + ?Sized>(
     storage: &S,
     coll: CollectionId,
@@ -499,14 +702,14 @@ async fn load_locked<S: StorageAdapter + ?Sized>(
     if index.is_loaded() {
         return Ok(());
     }
+    index.drain().await;
     let mut fields = FieldIndexes::default();
     let prefix = collection_prefix(&[], coll);
     // Key-only count first: an empty collection (every first use) needs no scan.
     if !spec.defs.is_empty() && storage.count_prefix(&prefix).await? > 0 {
         for (pk, bytes) in storage.scan_prefix(&prefix).await? {
-            for (field, value) in spec.stored_values(&bytes)? {
-                fields.add(field, &value, &pk);
-            }
+            let values = spec.stored_values(&bytes)?;
+            fields.insert_stored(pk, values);
         }
     }
     index.update(|state| {
@@ -539,6 +742,16 @@ pub(crate) struct Locked {
         Arc<CollectionIndex>,
         tokio::sync::OwnedMutexGuard<()>,
     )>,
+}
+
+impl Locked {
+    /// The locked index of `coll`.
+    pub(crate) fn index(&self, coll: CollectionId) -> Option<&Arc<CollectionIndex>> {
+        self.held
+            .iter()
+            .find(|(c, _, _)| *c == coll)
+            .map(|(_, index, _)| index)
+    }
 }
 
 /// Takes the write locks of `colls` in collection-id order (so two multi-collection
@@ -593,79 +806,129 @@ pub(crate) struct Committed {
 struct Prepared {
     index: Arc<CollectionIndex>,
     name: String,
-    writes: Vec<(PendingWrite, Option<IndexValues>)>,
+    defs: &'static [IndexDef],
+    writes: Vec<PendingWrite>,
+    existed: Vec<bool>,
+    seq: u64,
 }
 
-/// Writes `groups` under `locked`: reads every prior record, refuses the whole write with
-/// [`StorageError::UniqueViolation`] before writing anything if a unique value would be
-/// held twice, writes (deletes as one frame, then puts as one frame), then moves the index
-/// entries. A key written twice keeps its last write.
+/// Writes `groups`, whose collections `locked` holds.
+///
+/// Under the locks: works out which keys hold a record (in-flight writes first, then the
+/// indexes, or storage for a collection without indexes), refuses the whole write with
+/// [`StorageError::UniqueViolation`] if a unique value would be held twice (counting the
+/// values in-flight writes claim), registers the write's claims and pending bytes, and
+/// submits it ([`StorageAdapter::submit_batch`]: one WAL frame, its order fixed). Then it
+/// **releases the locks** and waits for the acknowledgement outside them, so writers to
+/// one collection share WAL syncs. Index entries change only once the write is
+/// acknowledged. A key written twice keeps its last write.
 pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
     storage: &S,
-    locked: &Locked,
+    locked: Locked,
     groups: Vec<CollectionWrites>,
 ) -> Result<Vec<Committed>, StorageError> {
     let mut prepared = Vec::with_capacity(groups.len());
     for group in groups {
-        let index = locked
-            .held
-            .iter()
-            .find(|(coll, _, _)| *coll == group.coll)
-            .map(|(_, index, _)| index.clone())
-            .ok_or_else(|| {
-                StorageError::Internal(format!(
-                    "collection {} written without its lock",
-                    group.name
-                ))
-            })?;
+        let index = locked.index(group.coll).cloned().ok_or_else(|| {
+            StorageError::Internal(format!(
+                "collection {} written without its lock",
+                group.name
+            ))
+        })?;
         let writes = last_write_per_key(group.writes);
-        let priors = storage
-            .get_many(writes.iter().map(|w| w.pk.clone()).collect())
-            .await?;
-        let mut with_priors = Vec::with_capacity(writes.len());
-        for (write, prior) in writes.into_iter().zip(priors) {
-            let prior = prior
-                .map(|bytes| group.spec.stored_values(&bytes))
-                .transpose()?;
-            with_priors.push((write, prior));
-        }
-        check_unique(&group.name, group.spec.defs, &index, &with_priors)?;
+        let existed = existence(storage, group.spec, &index, &writes).await?;
+        check_unique(&group.name, group.spec.defs, &index, &writes)?;
         prepared.push(Prepared {
             index,
             name: group.name,
-            writes: with_priors,
+            defs: group.spec.defs,
+            writes,
+            existed,
+            seq: 0,
         });
     }
 
-    persist(storage, &prepared).await.inspect_err(|_| {
-        for p in &prepared {
-            p.index.unload();
+    let mut deletes = Vec::new();
+    let mut puts = Vec::new();
+    for p in &prepared {
+        for (write, existed) in p.writes.iter().zip(&p.existed) {
+            match &write.next {
+                Some(next) => puts.push(WriteOp::Put {
+                    key: write.pk.clone(),
+                    value: next.data.clone(),
+                }),
+                // Deleting a key that holds nothing writes nothing.
+                None if *existed => deletes.push(WriteOp::Delete {
+                    key: write.pk.clone(),
+                }),
+                None => {}
+            }
         }
-    })?;
+    }
+    for p in &mut prepared {
+        p.seq = p.index.register(p.defs, &p.writes);
+    }
+    deletes.append(&mut puts);
+    let ack = match storage.submit_batch(deletes).await {
+        Ok(ack) => ack,
+        Err(e) => {
+            finish_all(&prepared, false);
+            return Err(e);
+        }
+    };
+    drop(locked);
+    let acked = ack.await;
+    finish_all(&prepared, acked.is_ok());
+    acked?;
 
     let mut done = Vec::new();
     for p in prepared {
-        p.index.update(|state| {
-            for (write, prior) in &p.writes {
-                let prior = prior.as_deref().unwrap_or_default();
-                let next = write
-                    .next
-                    .as_ref()
-                    .map(|n| n.values.as_slice())
-                    .unwrap_or_default();
-                state.fields.apply(&write.pk, &delta(prior, next));
-            }
-        });
-        for (write, prior) in p.writes {
+        for (write, existed) in p.writes.into_iter().zip(p.existed) {
             done.push(Committed {
                 collection: p.name.clone(),
                 pk: write.pk,
-                existed: prior.is_some(),
+                existed,
                 data: write.next.map(|n| n.data),
             });
         }
     }
     Ok(done)
+}
+
+fn finish_all(prepared: &[Prepared], acked: bool) {
+    for p in prepared {
+        p.index.finish(p.seq, p.defs, &p.writes, acked);
+    }
+}
+
+/// Whether each key holds a record now, counting in-flight writes.
+async fn existence<S: StorageAdapter + ?Sized>(
+    storage: &S,
+    spec: IndexSpec,
+    index: &CollectionIndex,
+    writes: &[PendingWrite],
+) -> Result<Vec<bool>, StorageError> {
+    let mut known: Vec<Option<bool>> = index.with_state(|state| {
+        writes
+            .iter()
+            .map(|w| match state.pending.get(&w.pk) {
+                Some(pending) => Some(pending.data.is_some()),
+                // Every record of an indexed collection is in its indexes.
+                None if !spec.defs.is_empty() => Some(state.fields.exists(&w.pk)),
+                None => None,
+            })
+            .collect()
+    });
+    let unknown: Vec<usize> = (0..writes.len()).filter(|&i| known[i].is_none()).collect();
+    if !unknown.is_empty() {
+        let stored = storage
+            .get_many(unknown.iter().map(|&i| writes[i].pk.clone()).collect())
+            .await?;
+        for (i, value) in unknown.into_iter().zip(stored) {
+            known[i] = Some(value.is_some());
+        }
+    }
+    Ok(known.into_iter().map(|k| k.unwrap_or(false)).collect())
 }
 
 fn last_write_per_key(writes: Vec<PendingWrite>) -> Vec<PendingWrite> {
@@ -684,12 +947,14 @@ fn last_write_per_key(writes: Vec<PendingWrite>) -> Vec<PendingWrite> {
 }
 
 /// Fails if two records of the write would hold one unique value, or a record would take
-/// a value a record outside the write holds.
+/// a value that a record outside the write holds or that an in-flight write claims. A
+/// value an in-flight write releases is still held until it is acknowledged: that write
+/// may fail.
 fn check_unique(
     collection: &str,
     defs: &[IndexDef],
     index: &CollectionIndex,
-    writes: &[(PendingWrite, Option<IndexValues>)],
+    writes: &[PendingWrite],
 ) -> Result<(), StorageError> {
     let violation = |field: &str| StorageError::UniqueViolation {
         collection: collection.to_owned(),
@@ -697,7 +962,7 @@ fn check_unique(
     };
     for def in defs.iter().filter(|def| def.unique) {
         let mut claimed: HashMap<&[u8], &[u8]> = HashMap::new();
-        for (write, _) in writes {
+        for write in writes {
             let Some(next) = &write.next else { continue };
             for (_, value) in next.values.iter().filter(|(f, _)| *f == def.field) {
                 if claimed
@@ -709,15 +974,25 @@ fn check_unique(
             }
         }
     }
-    // Keys this write rewrites release their old values, so they do not count as holders.
-    let rewritten: HashSet<&[u8]> = writes.iter().map(|(w, _)| w.pk.as_slice()).collect();
-    index.read(|fields| {
-        for (write, _) in writes {
+    // Keys this write rewrites give up their values (it is ordered after every write
+    // already in flight), so they do not count as holders.
+    let rewritten: HashSet<&[u8]> = writes.iter().map(|w| w.pk.as_slice()).collect();
+    index.with_state(|state| {
+        for write in writes {
             let Some(next) = &write.next else { continue };
             let conflicts = unique_conflicts(defs, &next.values, &write.pk, |field, value| {
-                fields
+                let in_flight = state
+                    .claims
+                    .get(field)
+                    .and_then(|values| values.get(value))
+                    .into_iter()
+                    .flatten()
+                    .cloned();
+                state
+                    .fields
                     .lookup(field, value)
                     .into_iter()
+                    .chain(in_flight)
                     .filter(|holder| !rewritten.contains(holder.as_slice()))
                     .collect()
             });
@@ -727,33 +1002,6 @@ fn check_unique(
         }
         Ok(())
     })
-}
-
-async fn persist<S: StorageAdapter + ?Sized>(
-    storage: &S,
-    prepared: &[Prepared],
-) -> Result<(), StorageError> {
-    let mut deletes = Vec::new();
-    let mut puts = Vec::new();
-    for (write, prior) in prepared.iter().flat_map(|p| &p.writes) {
-        match &write.next {
-            Some(next) => puts.push((write.pk.clone(), next.data.clone())),
-            // Deleting a key that holds nothing writes nothing.
-            None if prior.is_some() => deletes.push(write.pk.clone()),
-            None => {}
-        }
-    }
-    match deletes.len() {
-        0 => {}
-        1 => storage.delete(&deletes[0]).await?,
-        _ => storage.delete_many(deletes).await?,
-    }
-    match puts.len() {
-        0 => {}
-        1 => storage.put(&puts[0].0, &puts[0].1).await?,
-        _ => storage.put_batch(puts).await?,
-    }
-    Ok(())
 }
 
 #[cfg(test)]

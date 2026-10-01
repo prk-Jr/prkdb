@@ -558,3 +558,225 @@ async fn a_stale_index_file_does_not_override_the_stored_records() {
         .expect_err("duplicate");
     assert!(is_unique_violation(&err, "email"), "{err}");
 }
+
+// ---------------------------------------------------------------------------
+// The write lock covers the unique check and the write's ordering, not its
+// durability: writers share WAL syncs, and in-flight unique claims hold.
+// ---------------------------------------------------------------------------
+
+use prkdb_types::storage::{StorageAdapter, WriteAck, WriteOp};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 64 concurrent inserts of one unique value on a Durable WAL: exactly one wins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_durable_inserts_of_one_unique_value_admit_exactly_one() {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(IndexedStorage::new(Arc::new(
+        WalStorageAdapter::new(wal(dir.path())).unwrap(),
+    )));
+    let tasks: Vec<_> = (0..64u64)
+        .map(|id| {
+            let db = db.clone();
+            tokio::spawn(async move { db.insert(&acct(id, "r", "same@x")).await })
+        })
+        .collect();
+    let mut ok = 0;
+    for t in tasks {
+        match t.await.unwrap() {
+            Ok(()) => ok += 1,
+            Err(e) => assert!(is_unique_violation(&e, "email"), "{e}"),
+        }
+    }
+    assert_eq!(ok, 1);
+    assert_eq!(db.count::<Account>().await.unwrap(), 1);
+    assert_eq!(
+        db.query_by::<Account>("email", &"same@x")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// An adapter whose acknowledgements complete only once `parties` of them are waiting
+/// at the same time, or that fails the next acknowledgement (writing or not).
+struct Gate {
+    inner: InMemoryAdapter,
+    barrier: Option<Arc<tokio::sync::Barrier>>,
+    fail_next: AtomicBool,
+    fail_writes: bool,
+}
+
+impl Gate {
+    fn new(parties: Option<usize>) -> Self {
+        Self {
+            inner: InMemoryAdapter::new(),
+            barrier: parties.map(|n| Arc::new(tokio::sync::Barrier::new(n))),
+            fail_next: AtomicBool::new(false),
+            fail_writes: false,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageAdapter for Gate {
+    async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.get(key).await
+    }
+    async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+        self.inner.put(key, value).await
+    }
+    async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+        self.inner.delete(key).await
+    }
+    async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+        self.inner.scan_prefix(p).await
+    }
+    async fn count_prefix(&self, p: &[u8]) -> Result<usize, StorageError> {
+        self.inner.count_prefix(p).await
+    }
+    fn allocation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.inner.allocation_lock()
+    }
+    async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
+        let fail = self.fail_next.swap(false, Ordering::SeqCst);
+        if !fail || self.fail_writes {
+            self.inner.submit_batch(ops).await?.await?;
+        }
+        let barrier = self.barrier.clone();
+        Ok(Box::pin(async move {
+            if fail {
+                return Err(StorageError::WriteNotConfirmed("injected".into()));
+            }
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+            }
+            Ok(())
+        }))
+    }
+}
+
+/// Writers to one collection wait for their acknowledgements concurrently: with the lock
+/// held across the acknowledgement, the gate (which needs all eight waiting at once)
+/// would never open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writers_to_one_collection_await_acknowledgements_concurrently() {
+    let db = Arc::new(IndexedStorage::new(Arc::new(Gate::new(Some(8)))));
+    let tasks: Vec<_> = (0..8u64)
+        .map(|id| {
+            let db = db.clone();
+            tokio::spawn(async move { db.insert(&acct(id, "r", &format!("{id}@x"))).await })
+        })
+        .collect();
+    let all = async {
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), all)
+        .await
+        .expect("acknowledgements were serialized");
+    assert_eq!(db.query_by::<Account>("role", &"r").await.unwrap().len(), 8);
+}
+
+/// While a write is in flight its unique values are claimed: a second writer of the same
+/// value is refused, and the record is not visible in the index until acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_in_flight_write_claims_its_unique_values() {
+    let db = Arc::new(IndexedStorage::new(Arc::new(Gate::new(Some(2)))));
+    let first = {
+        let db = db.clone();
+        tokio::spawn(async move { db.insert(&acct(1, "r", "a@x")).await })
+    };
+    // Let the first write reach its acknowledgement (it waits there for a partner).
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        db.query_by::<Account>("email", &"a@x")
+            .await
+            .unwrap()
+            .is_empty(),
+        "not visible in the index before its acknowledgement"
+    );
+    let err = db
+        .insert(&acct(2, "r", "a@x"))
+        .await
+        .expect_err("claimed by the in-flight write");
+    assert!(is_unique_violation(&err, "email"), "{err}");
+    // Release the first write with a partner on another value.
+    db.insert(&acct(3, "r", "c@x")).await.unwrap();
+    first.await.unwrap().unwrap();
+    assert_eq!(
+        db.query_by::<Account>("email", &"a@x").await.unwrap().len(),
+        1
+    );
+}
+
+/// A write that fails after it was submitted releases its claims; whether it landed is
+/// unknown, so the indexes are rebuilt from storage and the next check uses the truth.
+#[tokio::test]
+async fn a_failed_write_releases_its_claims_and_the_index_is_rebuilt() {
+    for landed in [false, true] {
+        let gate = Gate {
+            fail_writes: landed,
+            ..Gate::new(None)
+        };
+        gate.fail_next.store(true, Ordering::SeqCst);
+        let db = IndexedStorage::new(Arc::new(gate));
+        db.insert(&acct(1, "r", "a@x"))
+            .await
+            .expect_err("injected failure");
+        let second = db.insert(&acct(2, "r", "a@x")).await;
+        if landed {
+            let err = second.expect_err("the failed write landed: a@x is taken");
+            assert!(is_unique_violation(&err, "email"), "{err}");
+            assert_eq!(
+                db.query_by::<Account>("email", &"a@x").await.unwrap(),
+                vec![acct(1, "r", "a@x")]
+            );
+        } else {
+            second.expect("the failed write did not land: a@x is free");
+            assert_eq!(
+                db.query_by::<Account>("email", &"a@x").await.unwrap(),
+                vec![acct(2, "r", "a@x")]
+            );
+        }
+    }
+}
+
+/// A read-modify-write sees an in-flight write to the same key, so a concurrent update
+/// is not lost and index deltas start from the right prior record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_updates_of_one_record_are_not_lost() {
+    #[derive(Collection, Serialize, Deserialize, Clone, Debug, PartialEq)]
+    struct Counter {
+        #[id]
+        id: u64,
+        #[index]
+        n: u64,
+    }
+    let dir = tempdir().unwrap();
+    let db = Arc::new(IndexedStorage::new(Arc::new(
+        WalStorageAdapter::new(wal(dir.path())).unwrap(),
+    )));
+    db.insert(&Counter { id: 1, n: 0 }).await.unwrap();
+    let tasks: Vec<_> = (0..32)
+        .map(|_| {
+            let db = db.clone();
+            tokio::spawn(async move { db.update::<Counter, _>(&1, |c| c.n += 1).await })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+    assert_eq!(db.get::<Counter>(&1).await.unwrap().unwrap().n, 32);
+    assert_eq!(db.query_by::<Counter>("n", &32).await.unwrap().len(), 1);
+    for stale in 0..32u64 {
+        assert!(
+            db.query_by::<Counter>("n", &stale)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{stale}"
+        );
+    }
+}

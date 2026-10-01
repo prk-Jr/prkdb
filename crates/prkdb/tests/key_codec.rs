@@ -632,10 +632,43 @@ mod by_name_and_by_type {
         );
         assert!(super::fetch_segment_bytes(db.clone(), "people").await > 0);
 
-        // Deleting by name removes the typed record.
-        db.delete_collection_record("people", "1").await.unwrap();
+        // Once IndexedStorage has written the collection it manages its indexes and
+        // unique constraints, so the name API may read it but not write it (KEY-02).
+        let err = db
+            .delete_collection_record("people", "1")
+            .await
+            .expect_err("IndexedStorage-managed");
+        assert!(
+            err.to_string().contains("managed by IndexedStorage"),
+            "{err}"
+        );
+        let err = db
+            .put_collection_record("people", "3", br#"{"id":"3","name":"Lin"}"#)
+            .await
+            .expect_err("IndexedStorage-managed");
+        assert!(
+            err.to_string().contains("managed by IndexedStorage"),
+            "{err}"
+        );
         assert!(typed
             .get::<Person>(&"1".to_string())
+            .await
+            .unwrap()
+            .is_some());
+        assert!(db
+            .get_collection_record("people", "3")
+            .await
+            .unwrap()
+            .is_none());
+        typed
+            .delete(&Person {
+                id: "1".into(),
+                name: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(db
+            .get_collection_record("people", "1")
             .await
             .unwrap()
             .is_none());
