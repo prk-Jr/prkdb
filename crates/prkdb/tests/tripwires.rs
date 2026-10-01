@@ -162,6 +162,40 @@ async fn key01_collections_with_same_id_are_independent() {
     assert!(db.get::<TwProject>(&1).await.unwrap().is_none());
 }
 
+/// KEY-04: secondary indexes are not rebuilt after reopen.
+#[tokio::test(flavor = "multi_thread")]
+async fn key04_secondary_index_empty_after_reopen_tripwire() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = IndexedStorage::new(Arc::new(
+            WalStorageAdapter::new(wal_config(dir.path())).unwrap(),
+        ));
+        db.insert(&TwUser {
+            id: 1,
+            name: "Alice".into(),
+        })
+        .await
+        .unwrap();
+        db.inner().flush().await.unwrap();
+    }
+    let db = IndexedStorage::new(Arc::new(
+        WalStorageAdapter::open_async(wal_config(dir.path()))
+            .await
+            .unwrap(),
+    ));
+    assert!(
+        db.get::<TwUser>(&1).await.unwrap().is_some(),
+        "the record itself is there"
+    );
+    assert!(
+        db.query_by::<TwUser>("name", &"Alice")
+            .await
+            .unwrap()
+            .is_empty(),
+        "KEY-04 appears fixed: invert this tripwire"
+    );
+}
+
 /// KEY-03 regression (was the tripwire): a key's partition is the same in every process.
 #[test]
 fn key03_partition_is_stable_across_processes() {

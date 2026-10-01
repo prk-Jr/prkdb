@@ -10,7 +10,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 |---|---|---|---|
 | 0 | Honesty and tracking | gate_passed | 6/6 |
 | 1 | Harness and baseline | gate_passed | 2/2 |
-| 2 | Format v2 and single-node root fixes | not_started | 0/19 |
+| 2 | Format v2 and single-node root fixes | not_started | 0/20 |
 | 3 | Semantics | not_started | 0/9 |
 | 4 | Raft | not_started | 0/15 |
 | 5 | Documentation and release | not_started | 0/9 |
@@ -36,6 +36,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | KEY-01 | high | 2 | fixed | Primary keys not namespaced by collection; different types can overwrite each other |
 | KEY-02 | high | 2 | open | upsert removes the new record's index entries instead of the old; unique index unenforced |
 | KEY-03 | high | 2 | fixed | AHasher::default() is randomly seeded per process; a key's partition changes after restart |
+| KEY-04 | high | 2 | open | IndexedStorage secondary indexes are memory-only and not rebuilt on reopen |
 | REL-01 | high | 5 | open | prkdb-client path dep has no version; dry-run failures suppressed; validate_all.sh reports success on failure |
 | RFT-05 | high | 4 | open | Commit waiters keyed by index only; not failed on step-down, so a deposed leader's client can see another leader's entry |
 | RFT-06 | high | 4 | open | ReadIndex heartbeat sends prev_log_index:0 with leader_commit; no no-op on election lets a linearizable read miss an acked write |
