@@ -3248,7 +3248,7 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
                     let write = PendingWrite {
                         pk: encode_key(&[], coll, &id)?,
                         next: Some(NextRecord {
-                            data,
+                            data: Arc::new(data),
                             values: index_values,
                         }),
                     };
@@ -3290,12 +3290,7 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
         for group in &groups {
             self.storage.catalog.mark_indexed(&group.name).await?;
         }
-        let colls = groups
-            .iter()
-            .map(|g| (g.coll, g.name.clone(), g.spec))
-            .collect();
-        let locked = im::lock(&*self.storage.storage, &self.storage.field_indexes, colls).await?;
-        self.storage.commit_locked(locked, groups).await?;
+        self.storage.commit_groups(groups, None).await?;
         Ok(count)
     }
 
@@ -3461,38 +3456,41 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         Ok(results)
     }
 
-    /// Locks `T`'s collection `coll` for writing, its indexes loaded. Marks the collection
-    /// as managed by `IndexedStorage` first, which the name-based record API refuses to
-    /// write (it would bypass the indexes and the unique checks).
-    async fn lock_collection<T: Indexed + Collection>(
+    /// Takes `T`'s collection `coll` for a read-modify-write ([`im::Exclusive`]). Marks the
+    /// collection as managed by `IndexedStorage` first, which the name-based record API
+    /// refuses to write (it would bypass the indexes and the unique checks).
+    async fn hold_collection<T: Indexed + Collection>(
         &self,
         coll: CollectionId,
-    ) -> Result<im::Locked, StorageError> {
+    ) -> Result<im::Exclusive, StorageError> {
         self.catalog.mark_indexed(&T::persisted_name()).await?;
-        im::lock(
+        im::exclusive(
             &*self.storage,
             &self.field_indexes,
-            vec![(coll, T::persisted_name().into_owned(), IndexSpec::of::<T>())],
+            coll,
+            &T::persisted_name(),
+            IndexSpec::of::<T>(),
         )
         .await
     }
 
-    /// Commits `writes` to `T`'s collection `coll` under its lock.
+    /// Commits `writes` to `T`'s collection `coll`.
     async fn commit_one<T: Indexed + Collection>(
         &self,
         coll: CollectionId,
         writes: Vec<PendingWrite>,
     ) -> Result<Vec<Committed>, StorageError> {
-        let locked = self.lock_collection::<T>(coll).await?;
-        self.commit_locked(locked, vec![Self::group::<T>(coll, writes)])
+        self.catalog.mark_indexed(&T::persisted_name()).await?;
+        self.commit_groups(vec![Self::group::<T>(coll, writes)], None)
             .await
     }
 
     /// Every record of `T`'s collection `coll` as the next write will see it: the stored
-    /// records with the in-flight writes applied, sorted by key. The caller holds the lock.
-    async fn scan_locked<T: Indexed + Collection + DeserializeOwned>(
+    /// records with the in-flight writes applied, sorted by key. The caller holds the
+    /// collection.
+    async fn scan_held<T: Indexed + Collection + DeserializeOwned>(
         &self,
-        locked: &im::Locked,
+        held: &im::Exclusive,
         coll: CollectionId,
     ) -> Result<Vec<(Vec<u8>, T)>, StorageError> {
         let mut rows: BTreeMap<Vec<u8>, Vec<u8>> = self
@@ -3501,13 +3499,11 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             .await?
             .into_iter()
             .collect();
-        if let Some(index) = locked.index(coll) {
-            for (pk, data) in index.pending_records() {
-                match data {
-                    Some(data) => rows.insert(pk, data),
-                    None => rows.remove(&pk),
-                };
-            }
+        for (pk, data) in held.index().pending_records() {
+            match data {
+                Some(data) => rows.insert(pk, data),
+                None => rows.remove(&pk),
+            };
         }
         rows.into_iter()
             .map(|(key, data)| {
@@ -3532,14 +3528,15 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     }
 
     /// The one write path (KEY-02, [`im::commit`]): unique indexes checked and the write
-    /// ordered under the lock, acknowledged outside it, index entries moved after the
-    /// acknowledgement. Emits a change event per stored or deleted record.
-    async fn commit_locked(
+    /// registered in a short critical section, submitted and acknowledged outside every
+    /// lock, index entries moved after the acknowledgement. Emits a change event per stored
+    /// or deleted record.
+    async fn commit_groups(
         &self,
-        locked: im::Locked,
         groups: Vec<CollectionWrites>,
+        held: Option<im::Exclusive>,
     ) -> Result<Vec<Committed>, StorageError> {
-        let done = im::commit(&*self.storage, locked, groups).await?;
+        let done = im::commit(&*self.storage, &self.field_indexes, groups, held).await?;
         if self.change_tx.receiver_count() > 0 {
             for c in &done {
                 // Ignore send errors: a subscriber may have gone since the count.
@@ -3547,7 +3544,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
                     Some(data) => ChangeEvent::Inserted {
                         collection: c.collection.clone(),
                         id: id_of(&c.pk),
-                        data: data.clone(),
+                        data: data.to_vec(),
                     },
                     None if c.existed => ChangeEvent::Deleted {
                         collection: c.collection.clone(),
@@ -3568,9 +3565,9 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         Ok(PendingWrite {
             pk: encode_record_key(&[], coll, record.id())?,
             next: Some(NextRecord {
-                data: serde_json::to_vec(record).map_err(|e| {
+                data: Arc::new(serde_json::to_vec(record).map_err(|e| {
                     StorageError::Serialization(format!("Failed to serialize record: {}", e))
-                })?,
+                })?),
                 values: index_values_of(record)?,
             }),
         })
@@ -4989,13 +4986,12 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         let Some(coll) = self.catalog.lookup_for::<T>().await? else {
             return Ok(None);
         };
-        // Read, change and write under one lock, so a concurrent write is not lost; an
-        // in-flight write to the key is the value to change (storage does not have it yet).
-        let locked = self.lock_collection::<T>(coll).await?;
+        // No other write registers between this read and this write, so a concurrent write
+        // is not lost; an in-flight write to the key is the value to change (storage does
+        // not have it yet).
+        let held = self.hold_collection::<T>(coll).await?;
         let pk = encode_record_key(&[], coll, id)?;
-        let pending = locked
-            .index(coll)
-            .and_then(|index| index.pending_record(&pk));
+        let pending = held.index().pending_record(&pk);
         let current = match pending {
             Some(data) => data,
             None => self.storage.get(&pk).await?,
@@ -5007,7 +5003,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             .map_err(|e| StorageError::Deserialization(format!("Failed to deserialize: {}", e)))?;
         update_fn(&mut record);
         let write = Self::put_write(coll, &record)?;
-        self.commit_locked(locked, vec![Self::group::<T>(coll, vec![write])])
+        self.commit_groups(vec![Self::group::<T>(coll, vec![write])], Some(held))
             .await?;
         Ok(Some(record))
     }
@@ -6056,10 +6052,10 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         let Some(coll) = self.catalog.lookup_for::<T>().await? else {
             return Ok(0);
         };
-        // Select and delete under one lock, as one `delete_many`.
-        let locked = self.lock_collection::<T>(coll).await?;
+        // Select and delete as one write, with no other write registering in between.
+        let held = self.hold_collection::<T>(coll).await?;
         let writes: Vec<PendingWrite> = self
-            .scan_locked::<T>(&locked, coll)
+            .scan_held::<T>(&held, coll)
             .await?
             .into_iter()
             .filter(|(_, record)| predicate(record))
@@ -6067,7 +6063,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             .collect();
         let count = writes.len();
         if count > 0 {
-            self.commit_locked(locked, vec![Self::group::<T>(coll, writes)])
+            self.commit_groups(vec![Self::group::<T>(coll, writes)], Some(held))
                 .await?;
         }
         Ok(count)
@@ -6165,10 +6161,10 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         let Some(coll) = self.catalog.lookup_for::<T>().await? else {
             return Ok(0);
         };
-        // Select, change and write under one lock, as one `put_batch`.
-        let locked = self.lock_collection::<T>(coll).await?;
+        // Select, change and write as one write, with no other write registering between.
+        let held = self.hold_collection::<T>(coll).await?;
         let mut writes = Vec::new();
-        for (_, mut record) in self.scan_locked::<T>(&locked, coll).await? {
+        for (_, mut record) in self.scan_held::<T>(&held, coll).await? {
             if predicate(&record) {
                 update_fn(&mut record);
                 writes.push(Self::put_write(coll, &record)?);
@@ -6176,7 +6172,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         }
         let count = writes.len();
         if count > 0 {
-            self.commit_locked(locked, vec![Self::group::<T>(coll, writes)])
+            self.commit_groups(vec![Self::group::<T>(coll, writes)], Some(held))
                 .await?;
         }
         Ok(count)
