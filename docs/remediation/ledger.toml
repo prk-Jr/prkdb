@@ -125,8 +125,8 @@ phase = 2
 status = "fixed"
 sources = ["audit-2026-09-23#14"]
 evidence = ["crates/prkdb/src/indexed_storage.rs:4733"]
-regression_tests = ["test:crates/prkdb/tests/indexed_db_tests.rs::upsert_moves_the_record_to_its_new_index_value", "test:crates/prkdb/tests/indexed_db_tests.rs::insert_over_an_existing_id_replaces_its_index_entries", "test:crates/prkdb/tests/indexed_db_tests.rs::a_unique_index_rejects_a_duplicate_without_writing", "test:crates/prkdb/tests/indexed_db_tests.rs::a_unique_index_allows_rewriting_the_same_record", "test:crates/prkdb/tests/indexed_db_tests.rs::concurrent_inserts_of_one_unique_value_admit_exactly_one", "test:crates/prkdb/tests/indexed_db_tests.rs::two_indexed_storages_over_one_storage_share_unique_enforcement", "test:crates/prkdb/tests/indexed_db_tests.rs::batches_check_unique_values_against_the_batch_and_the_store", "test:crates/prkdb/tests/indexed_db_tests.rs::a_transaction_with_a_unique_violation_writes_nothing", "test:crates/prkdb/tests/indexed_db_tests.rs::every_write_path_maintains_the_index", "test:crates/prkdb/tests/indexed_db_tests.rs::index_range_and_prefix_queries_follow_value_order"]
-changes = ["759ffe7"]
+regression_tests = ["test:crates/prkdb/tests/indexed_db_tests.rs::upsert_moves_the_record_to_its_new_index_value", "test:crates/prkdb/tests/indexed_db_tests.rs::insert_over_an_existing_id_replaces_its_index_entries", "test:crates/prkdb/tests/indexed_db_tests.rs::a_unique_index_rejects_a_duplicate_without_writing", "test:crates/prkdb/tests/indexed_db_tests.rs::a_unique_index_allows_rewriting_the_same_record", "test:crates/prkdb/tests/indexed_db_tests.rs::concurrent_inserts_of_one_unique_value_admit_exactly_one", "test:crates/prkdb/tests/indexed_db_tests.rs::two_indexed_storages_over_one_storage_share_unique_enforcement", "test:crates/prkdb/tests/indexed_db_tests.rs::batches_check_unique_values_against_the_batch_and_the_store", "test:crates/prkdb/tests/indexed_db_tests.rs::a_transaction_with_a_unique_violation_writes_nothing", "test:crates/prkdb/tests/indexed_db_tests.rs::every_write_path_maintains_the_index", "test:crates/prkdb/tests/indexed_db_tests.rs::index_range_and_prefix_queries_follow_value_order", "test:crates/prkdb/tests/indexed_db_tests.rs::concurrent_durable_inserts_of_one_unique_value_admit_exactly_one", "test:crates/prkdb/tests/indexed_db_tests.rs::writers_to_one_collection_await_acknowledgements_concurrently", "test:crates/prkdb/tests/indexed_db_tests.rs::an_in_flight_write_claims_its_unique_values", "test:crates/prkdb/tests/indexed_db_tests.rs::a_failed_write_releases_its_claims_and_the_index_is_rebuilt", "test:crates/prkdb/tests/indexed_db_tests.rs::concurrent_updates_of_one_record_are_not_lost", "test:crates/prkdb/tests/key_codec.rs::by_name_and_by_type::a_record_written_by_name_is_read_by_type_and_vice_versa"]
+changes = ["759ffe7", "478e872", "53523fc"]
 
 [[finding]]
 id = "KEY-03"
@@ -150,7 +150,7 @@ status = "fixed"
 sources = ["task-2.17-plan-2026-09-23"]
 evidence = ["crates/prkdb/src/indexed_storage.rs:3404-3435"]
 regression_tests = ["test:crates/prkdb/tests/tripwires.rs::key04_secondary_indexes_survive_reopen", "test:crates/prkdb/tests/indexed_db_tests.rs::indexes_and_unique_checks_see_records_written_before_a_reopen", "test:crates/prkdb/tests/indexed_db_tests.rs::a_stale_index_file_does_not_override_the_stored_records"]
-changes = ["759ffe7"]
+changes = ["759ffe7", "478e872", "53523fc"]
 
 [[finding]]
 id = "KEY-05"
