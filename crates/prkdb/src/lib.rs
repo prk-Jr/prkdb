@@ -22,6 +22,7 @@ pub mod dashboard;
 pub mod db;
 pub mod dlq; // Dead Letter Queue support
 mod error;
+mod index_maintenance; // Secondary-index maintenance and unique enforcement (KEY-02, KEY-04)
 pub mod indexed_storage; // Secondary index support
 pub mod joins;
 pub mod keys; // Key codec: [ns_len][ns][collection id][key] (KEY-01)

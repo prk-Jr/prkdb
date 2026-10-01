@@ -162,9 +162,18 @@ async fn key01_collections_with_same_id_are_independent() {
     assert!(db.get::<TwProject>(&1).await.unwrap().is_none());
 }
 
-/// KEY-04: secondary indexes are not rebuilt after reopen.
+#[derive(Collection, Serialize, Deserialize, Clone, Debug)]
+struct TwAccount {
+    #[id]
+    id: u64,
+    #[index(unique)]
+    email: String,
+}
+
+/// KEY-04 regression (was the tripwire): secondary indexes are rebuilt after reopen, and
+/// a unique index sees the records written before it.
 #[tokio::test(flavor = "multi_thread")]
-async fn key04_secondary_index_empty_after_reopen_tripwire() {
+async fn key04_secondary_indexes_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     {
         let db = IndexedStorage::new(Arc::new(
@@ -173,6 +182,12 @@ async fn key04_secondary_index_empty_after_reopen_tripwire() {
         db.insert(&TwUser {
             id: 1,
             name: "Alice".into(),
+        })
+        .await
+        .unwrap();
+        db.insert(&TwAccount {
+            id: 1,
+            email: "alice@x".into(),
         })
         .await
         .unwrap();
@@ -187,12 +202,22 @@ async fn key04_secondary_index_empty_after_reopen_tripwire() {
         db.get::<TwUser>(&1).await.unwrap().is_some(),
         "the record itself is there"
     );
+    let found = db.query_by::<TwUser>("name", &"Alice").await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, 1);
+    let err = db
+        .insert(&TwAccount {
+            id: 2,
+            email: "alice@x".into(),
+        })
+        .await
+        .expect_err("the unique index holds alice@x from before the reopen");
     assert!(
-        db.query_by::<TwUser>("name", &"Alice")
-            .await
-            .unwrap()
-            .is_empty(),
-        "KEY-04 appears fixed: invert this tripwire"
+        matches!(
+            err,
+            prkdb_types::error::StorageError::UniqueViolation { ref field, .. } if field == "email"
+        ),
+        "{err}"
     );
 }
 

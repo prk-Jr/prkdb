@@ -184,3 +184,377 @@ async fn test_transaction_updates_lockfree_index() {
     assert_eq!(res.len(), 1);
     assert_eq!(res[0].id, "tx_lockfree");
 }
+
+// ---------------------------------------------------------------------------
+// KEY-02 / KEY-04: index maintenance from the prior record, unique enforcement,
+// indexes rebuilt from storage.
+// ---------------------------------------------------------------------------
+
+use prkdb::storage::InMemoryAdapter;
+use prkdb_types::error::StorageError;
+
+#[derive(Collection, Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Account {
+    #[id]
+    id: u64,
+    #[index]
+    role: String,
+    #[index(unique)]
+    email: String,
+}
+
+fn acct(id: u64, role: &str, email: &str) -> Account {
+    Account {
+        id,
+        role: role.into(),
+        email: email.into(),
+    }
+}
+
+fn is_unique_violation(err: &StorageError, field: &str) -> bool {
+    matches!(err, StorageError::UniqueViolation { field: f, .. } if f == field)
+}
+
+fn wal(dir: &std::path::Path) -> WalConfig {
+    WalConfig {
+        log_dir: dir.to_path_buf(),
+        ..WalConfig::test_config()
+    }
+}
+
+/// KEY-02: an upsert moves the record to its new index value and out of the old one.
+#[tokio::test]
+async fn upsert_moves_the_record_to_its_new_index_value() {
+    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    db.insert(&acct(1, "admin", "a@x")).await.unwrap();
+    db.upsert(&acct(1, "user", "a@x")).await.unwrap();
+    assert!(db
+        .query_by::<Account>("role", &"admin")
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        db.query_by::<Account>("role", &"user").await.unwrap(),
+        vec![acct(1, "user", "a@x")]
+    );
+}
+
+#[tokio::test]
+async fn insert_over_an_existing_id_replaces_its_index_entries() {
+    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    db.insert(&acct(1, "admin", "a@x")).await.unwrap();
+    db.insert(&acct(1, "user", "b@x")).await.unwrap();
+    assert!(db
+        .query_by::<Account>("role", &"admin")
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(db
+        .query_by::<Account>("email", &"a@x")
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_unique_index_rejects_a_duplicate_without_writing() {
+    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    db.insert(&acct(1, "admin", "a@x")).await.unwrap();
+    let err = db
+        .insert(&acct(2, "user", "a@x"))
+        .await
+        .expect_err("duplicate email");
+    assert!(is_unique_violation(&err, "email"), "{err}");
+    assert!(
+        db.get::<Account>(&2).await.unwrap().is_none(),
+        "no partial write"
+    );
+    assert!(
+        db.query_by::<Account>("role", &"user")
+            .await
+            .unwrap()
+            .is_empty(),
+        "no index residue"
+    );
+}
+
+#[tokio::test]
+async fn a_unique_index_allows_rewriting_the_same_record() {
+    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    db.insert(&acct(1, "admin", "a@x")).await.unwrap();
+    db.upsert(&acct(1, "owner", "a@x")).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_inserts_of_one_unique_value_admit_exactly_one() {
+    let db = Arc::new(IndexedStorage::new(Arc::new(InMemoryAdapter::new())));
+    let tasks: Vec<_> = (0..16u64)
+        .map(|id| {
+            let db = db.clone();
+            tokio::spawn(async move { db.insert(&acct(id, "r", "same@x")).await })
+        })
+        .collect();
+    let mut ok = 0;
+    for t in tasks {
+        match t.await.unwrap() {
+            Ok(()) => ok += 1,
+            Err(e) => assert!(is_unique_violation(&e, "email"), "{e}"),
+        }
+    }
+    assert_eq!(ok, 1);
+    assert_eq!(
+        db.query_by::<Account>("email", &"same@x")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Two `IndexedStorage`s over one storage enforce one unique index, not one each.
+#[tokio::test]
+async fn two_indexed_storages_over_one_storage_share_unique_enforcement() {
+    let storage = Arc::new(InMemoryAdapter::new());
+    let a = IndexedStorage::new(storage.clone());
+    let b = IndexedStorage::new(storage);
+    a.insert(&acct(1, "r", "a@x")).await.unwrap();
+    let err = b.insert(&acct(2, "r", "a@x")).await.expect_err("duplicate");
+    assert!(is_unique_violation(&err, "email"), "{err}");
+    assert_eq!(b.query_by::<Account>("role", &"r").await.unwrap().len(), 1);
+}
+
+/// Freeing a unique value and taking it in one call is allowed; two records of one
+/// batch taking the same value are not, and nothing of that batch is written.
+#[tokio::test]
+async fn batches_check_unique_values_against_the_batch_and_the_store() {
+    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    db.insert_batch(&[acct(1, "r", "a@x"), acct(2, "r", "b@x")])
+        .await
+        .unwrap();
+    // Swap the two emails in one batch.
+    db.upsert_batch(&[acct(1, "r", "b@x"), acct(2, "r", "a@x")])
+        .await
+        .unwrap();
+    assert_eq!(
+        db.query_by::<Account>("email", &"a@x").await.unwrap(),
+        vec![acct(2, "r", "a@x")]
+    );
+    let err = db
+        .insert_batch(&[acct(3, "n", "c@x"), acct(4, "n", "c@x")])
+        .await
+        .expect_err("duplicate inside the batch");
+    assert!(is_unique_violation(&err, "email"), "{err}");
+    assert!(db.get::<Account>(&3).await.unwrap().is_none());
+    let err = db
+        .insert_batch(&[acct(5, "n", "e@x"), acct(6, "n", "a@x")])
+        .await
+        .expect_err("duplicate of a stored record");
+    assert!(is_unique_violation(&err, "email"), "{err}");
+    assert!(db.get::<Account>(&5).await.unwrap().is_none());
+    assert!(db
+        .query_by::<Account>("role", &"n")
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_transaction_with_a_unique_violation_writes_nothing() {
+    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    db.insert(&acct(1, "r", "a@x")).await.unwrap();
+    let mut tx = db.transaction();
+    tx.insert(&acct(2, "t", "b@x")).unwrap();
+    tx.insert(&acct(3, "t", "a@x")).unwrap();
+    let err = tx.commit().await.expect_err("duplicate");
+    assert!(is_unique_violation(&err, "email"), "{err}");
+    assert!(db.get::<Account>(&2).await.unwrap().is_none());
+    // Deleting the holder and taking its value in one transaction is fine.
+    let mut tx = db.transaction();
+    tx.delete(&acct(1, "r", "a@x")).unwrap();
+    tx.insert(&acct(3, "t", "a@x")).unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        db.query_by::<Account>("email", &"a@x").await.unwrap(),
+        vec![acct(3, "t", "a@x")]
+    );
+}
+
+/// `update`, `update_where`, `delete_where` and `delete` all index from the stored
+/// record, whatever the caller passes.
+#[tokio::test]
+async fn every_write_path_maintains_the_index() {
+    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    db.insert_batch(&[
+        acct(1, "a", "1@x"),
+        acct(2, "a", "2@x"),
+        acct(3, "b", "3@x"),
+    ])
+    .await
+    .unwrap();
+    db.update::<Account, _>(&1, |r| r.role = "c".into())
+        .await
+        .unwrap();
+    assert_eq!(db.query_by::<Account>("role", &"c").await.unwrap().len(), 1);
+    assert_eq!(db.query_by::<Account>("role", &"a").await.unwrap().len(), 1);
+    let n = db
+        .update_where::<Account, _, _>(|r| r.role == "a", |r| r.role = "d".into())
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    assert!(db
+        .query_by::<Account>("role", &"a")
+        .await
+        .unwrap()
+        .is_empty());
+    let n = db
+        .delete_where::<Account, _>(|r| r.role == "b")
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    assert!(db
+        .query_by::<Account>("email", &"3@x")
+        .await
+        .unwrap()
+        .is_empty());
+    // A stale copy of the record still deletes its stored index entries.
+    db.delete(&acct(1, "stale", "stale@x")).await.unwrap();
+    assert!(db
+        .query_by::<Account>("role", &"c")
+        .await
+        .unwrap()
+        .is_empty());
+    // The freed unique value can be taken again.
+    db.insert(&acct(9, "z", "1@x")).await.unwrap();
+    let err = db
+        .update::<Account, _>(&2, |r| r.email = "1@x".into())
+        .await
+        .expect_err("update into a taken unique value");
+    assert!(is_unique_violation(&err, "email"), "{err}");
+    assert_eq!(
+        db.get::<Account>(&2).await.unwrap().unwrap().email,
+        "2@x",
+        "the failed update wrote nothing"
+    );
+}
+
+#[derive(Collection, Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Reading {
+    #[id]
+    id: u64,
+    #[index]
+    value: i64,
+    #[index]
+    label: String,
+}
+
+/// Index values sort as the values do (not as their JSON text), so range queries span
+/// digit counts and signs, and prefix queries match prefixes.
+#[tokio::test]
+async fn index_range_and_prefix_queries_follow_value_order() {
+    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    let values = [-100i64, -5, 0, 9, 10, 99, 100, 1000];
+    let rows: Vec<Reading> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| Reading {
+            id: i as u64,
+            value: *v,
+            label: format!("l{v}"),
+        })
+        .collect();
+    db.insert_batch(&rows).await.unwrap();
+    let mut got: Vec<i64> = db
+        .query_range_lockfree::<Reading>("value", &-5, &100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.value)
+        .collect();
+    got.sort();
+    assert_eq!(got, vec![-5, 0, 9, 10, 99, 100]);
+    let mut got: Vec<i64> = db
+        .query_range::<Reading>("value", &-100, &10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.value)
+        .collect();
+    got.sort();
+    assert_eq!(got, vec![-100, -5, 0, 9], "half-open");
+    // An i32 literal finds an i64 field: integer width does not matter.
+    assert_eq!(
+        db.query_by::<Reading>("value", &9i32).await.unwrap().len(),
+        1
+    );
+    let mut got: Vec<String> = db
+        .query_prefix::<Reading>("label", "l1")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.label)
+        .collect();
+    got.sort();
+    assert_eq!(got, vec!["l10", "l100", "l1000"]);
+}
+
+/// KEY-04: after a reopen the indexes are rebuilt from the stored records, and the
+/// unique index sees the records written before the restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn indexes_and_unique_checks_see_records_written_before_a_reopen() {
+    let dir = tempdir().unwrap();
+    {
+        let db = IndexedStorage::new(Arc::new(WalStorageAdapter::new(wal(dir.path())).unwrap()));
+        db.insert(&acct(1, "admin", "a@x")).await.unwrap();
+        db.upsert(&acct(1, "user", "a@x")).await.unwrap();
+        db.insert(&acct(2, "user", "b@x")).await.unwrap();
+        db.delete(&acct(2, "user", "b@x")).await.unwrap();
+        db.inner().flush().await.unwrap();
+    }
+    let db = IndexedStorage::new(Arc::new(
+        WalStorageAdapter::open_async(wal(dir.path()))
+            .await
+            .unwrap(),
+    ));
+    assert_eq!(
+        db.query_by::<Account>("role", &"user").await.unwrap(),
+        vec![acct(1, "user", "a@x")]
+    );
+    assert!(db
+        .query_by::<Account>("role", &"admin")
+        .await
+        .unwrap()
+        .is_empty());
+    let err = db
+        .insert(&acct(3, "x", "a@x"))
+        .await
+        .expect_err("duplicate");
+    assert!(is_unique_violation(&err, "email"), "{err}");
+    db.insert(&acct(3, "x", "b@x")).await.unwrap();
+}
+
+/// A saved index file is a warm start at most: a file older than the data must not
+/// hide records or let a duplicate through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_index_file_does_not_override_the_stored_records() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("indexes.db");
+    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    db.insert(&acct(1, "admin", "a@x")).await.unwrap();
+    db.save_indexes(&file).await.unwrap();
+    db.upsert(&acct(1, "user", "b@x")).await.unwrap();
+    db.load_indexes(&file).await.unwrap();
+    assert_eq!(
+        db.query_by::<Account>("role", &"user").await.unwrap(),
+        vec![acct(1, "user", "b@x")]
+    );
+    assert!(db
+        .query_by::<Account>("role", &"admin")
+        .await
+        .unwrap()
+        .is_empty());
+    let err = db
+        .insert(&acct(2, "x", "b@x"))
+        .await
+        .expect_err("duplicate");
+    assert!(is_unique_violation(&err, "email"), "{err}");
+}

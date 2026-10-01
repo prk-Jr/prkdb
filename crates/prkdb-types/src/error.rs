@@ -145,6 +145,12 @@ pub enum StorageError {
     /// was written to the directory.
     #[error("{0}")]
     UnsupportedFormat(String),
+
+    /// A write would give a second record the value a `#[index(unique)]` field of another
+    /// record already holds (KEY-02). Raised before anything is written: the record and
+    /// its index entries are unchanged.
+    #[error("unique index {collection}.{field} already holds this value")]
+    UniqueViolation { collection: String, field: String },
 }
 
 /// Compute handler errors
