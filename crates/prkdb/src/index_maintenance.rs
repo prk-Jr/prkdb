@@ -83,7 +83,7 @@ use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, Weak};
 
 // ---------------------------------------------------------------------------
@@ -417,6 +417,10 @@ const SHARDS: usize = 256;
 #[derive(Debug, Default)]
 struct KeyShard {
     pending: FastMap<Pk, Pending>,
+    /// Registered writes to this shard's keys not yet finished (a rebuild waits for every
+    /// shard's to reach zero). Counted under the shard's lock: no shared counter that every
+    /// writer of the collection would bounce between cores.
+    in_flight: usize,
     /// pk -> (write sequence, values; `None` = deleted, kept only while a write to the key
     /// is in flight so an older write acknowledged later cannot resurrect it).
     records: FastMap<Pk, (u64, Option<IndexValues>)>,
@@ -659,9 +663,9 @@ pub(crate) struct CollectionIndex {
     unique: OnceLock<Box<[&'static str]>>,
     /// Every indexed field, set by the first load.
     fields: OnceLock<Box<[&'static str]>>,
-    next_seq: AtomicU64,
-    /// Registered writes not yet finished, including failed ones whose outcome a storage
-    /// barrier has not settled yet.
+    /// Name-API writes ([`unindexed_write`]) not yet finished, including failed ones whose
+    /// outcome a storage barrier has not settled yet. [`commit`]'s writes are counted per
+    /// key shard ([`KeyShard::in_flight`]).
     in_flight: AtomicUsize,
     /// Signalled when a write finishes while a rebuild waits for the last one.
     drained: tokio::sync::Notify,
@@ -806,7 +810,6 @@ impl CollectionIndex {
             hasher: Fast::default(),
             unique: OnceLock::new(),
             fields: OnceLock::new(),
-            next_seq: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
             drained: tokio::sync::Notify::new(),
             draining: AtomicUsize::new(0),
@@ -882,7 +885,9 @@ impl CollectionIndex {
         self.draining.fetch_add(1, Ordering::SeqCst);
         loop {
             let notified = self.drained.notified();
-            if self.in_flight.load(Ordering::SeqCst) == 0 {
+            if self.in_flight.load(Ordering::SeqCst) == 0
+                && self.keys.iter().all(|shard| shard.lock().in_flight == 0)
+            {
                 break;
             }
             notified.await;
@@ -941,11 +946,11 @@ impl CollectionIndex {
         }
     }
 
-    /// Ends write `seq`. `acked`: its values become visible in the indexes, each unique
+    /// Ends `writes`. `acked`: its values become visible in the indexes, each unique
     /// claim turning into its entry under one lock. Otherwise (the write failed, and a
     /// storage barrier has settled whether it landed; the indexes were dropped when it
     /// failed) only its claims are released. Either way its keys' pending entries end.
-    fn finish(&self, seq: u64, defs: &[IndexDef], writes: &mut [PendingWrite], acked: bool) {
+    fn finish(&self, defs: &[IndexDef], writes: &mut [PendingWrite], acked: bool) {
         let indexed = !defs.is_empty();
         let unique = |field: &str| defs.iter().any(|d| d.unique && d.field == field);
         for write in writes.iter_mut() {
@@ -953,7 +958,7 @@ impl CollectionIndex {
             let mut keys = self.keys[write.shard].lock();
             if indexed {
                 if acked {
-                    self.apply(&mut keys, &write.pk, seq, next, &unique);
+                    self.apply(&mut keys, &write.pk, write.seq, next, &unique);
                 } else {
                     for (field, value) in next.iter().flatten().filter(|(f, _)| unique(f)) {
                         self.values[self.value_shard(field, value)]
@@ -973,8 +978,13 @@ impl CollectionIndex {
                     }
                 }
             }
+            keys.in_flight -= 1;
+            let drained = keys.in_flight == 0;
+            drop(keys);
+            if drained && self.draining.load(Ordering::SeqCst) > 0 {
+                self.drained.notify_waiters();
+            }
         }
-        self.end_in_flight();
     }
 
     /// Moves `pk`'s index entries to `next` as of write `seq` (unless a later write to it
@@ -1314,6 +1324,9 @@ pub(crate) struct PendingWrite {
     pub(crate) next: Option<NextRecord>,
     /// The key's shard, computed once ([`commit`] sets it).
     shard: usize,
+    /// The write's place among the writes to its key (set when it registers): an older
+    /// write acknowledged later does not overwrite a newer one's index entries.
+    seq: u64,
 }
 
 impl PendingWrite {
@@ -1322,6 +1335,7 @@ impl PendingWrite {
             pk: Pk::from(pk),
             next,
             shard: 0,
+            seq: 0,
         }
     }
 }
@@ -1362,7 +1376,6 @@ struct Prepared {
     defs: &'static [IndexDef],
     writes: Writes,
     existed: SmallVec<[bool; 4]>,
-    seq: u64,
 }
 
 /// Per-collection state of one commit: almost every commit has one collection, so these
@@ -1476,7 +1489,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
     // Collections to take `write` for before the critical section: unloaded, or held by a
     // read-modify-write. Found by a failed attempt; the fast path takes no async lock.
     let mut slow: HashSet<CollectionId> = HashSet::new();
-    let (existed, seqs) = loop {
+    let existed = loop {
         let mut guards = Vec::new();
         for (group, index) in groups.iter().zip(&indexes) {
             if Some(group.coll) == held_coll {
@@ -1520,15 +1533,18 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                 &group.writes,
             )?;
         }
-        let mut seqs: PerGroup<u64> = SmallVec::new();
         let mut existed: PerGroup<SmallVec<[bool; 4]>> = SmallVec::new();
-        for (g, group) in groups.iter().enumerate() {
+        for (g, group) in groups.iter_mut().enumerate() {
             let index = &indexes[g];
             let indexed = !group.spec.defs.is_empty();
-            let seq = index.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let mut group_existed = SmallVec::new();
-            for (w, write) in group.writes.iter().enumerate() {
-                let KeyShard { pending, records } = guard_for(&mut key_guards[g], write.shard);
+            for (w, write) in group.writes.iter_mut().enumerate() {
+                let KeyShard {
+                    pending,
+                    records,
+                    in_flight,
+                } = guard_for(&mut key_guards[g], write.shard);
+                *in_flight += 1;
                 let data = write.next.as_ref().map(|n| n.data.clone());
                 // One hash: whether the key holds a record (an in-flight write to it
                 // first, then the indexes) and its registration.
@@ -1537,6 +1553,9 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                         let pending = o.get_mut();
                         let held = pending.data.is_some();
                         priors.push(std::mem::replace(&mut pending.submitted, submitted.clone()));
+                        // Sequence numbers only order writes to one key.
+                        let seq = pending.seq + 1;
+                        write.seq = seq;
                         pending.seq = seq;
                         pending.deletes |= data.is_none();
                         pending.data = data;
@@ -1544,11 +1563,15 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                         held
                     }
                     std::collections::hash_map::Entry::Vacant(v) => {
-                        let held = if indexed {
-                            matches!(records.get(&write.pk), Some((_, Some(_))))
+                        let (held, seq) = if indexed {
+                            match records.get(&write.pk) {
+                                Some((applied, values)) => (values.is_some(), applied + 1),
+                                None => (false, 1),
+                            }
                         } else {
-                            stored[g].as_ref().is_none_or(|s| s[w])
+                            (stored[g].as_ref().is_none_or(|s| s[w]), 1)
                         };
+                        write.seq = seq;
                         v.insert(Pending {
                             seq,
                             deletes: data.is_none(),
@@ -1565,25 +1588,22 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                         .claim(field, value, &write.pk);
                 }
             }
-            index.in_flight.fetch_add(1, Ordering::SeqCst);
-            seqs.push(seq);
             existed.push(group_existed);
         }
-        break (existed, seqs);
+        break existed;
     };
     // Registered: a read-modify-write's hold ends here, before the write is submitted.
     // Nothing below awaits before the write task owns the registration.
     drop(held);
 
     let mut prepared: PerGroup<Prepared> = SmallVec::new();
-    for (((group, index), existed), seq) in groups.into_iter().zip(indexes).zip(existed).zip(seqs) {
+    for ((group, index), existed) in groups.into_iter().zip(indexes).zip(existed) {
         prepared.push(Prepared {
             index,
             name: group.name,
             defs: group.spec.defs,
             writes: group.writes,
             existed,
-            seq,
         });
     }
     let mut ops = Vec::with_capacity(prepared.iter().map(|p| p.writes.len()).sum());
@@ -1627,14 +1647,14 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
         match acked {
             Ok(()) => {
                 for p in &mut prepared {
-                    p.index.finish(p.seq, p.defs, &mut p.writes, true);
+                    p.index.finish(p.defs, &mut p.writes, true);
                 }
                 Ok(prepared)
             }
             Err(e) => {
                 if refused_before_queueing(&e) {
                     for p in &mut prepared {
-                        p.index.finish(p.seq, p.defs, &mut p.writes, false);
+                        p.index.finish(p.defs, &mut p.writes, false);
                     }
                 } else {
                     // It may have landed, or land later: the indexes cannot be trusted
@@ -1645,7 +1665,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                     tokio::spawn(async move {
                         settle(&*storage).await;
                         for p in &mut prepared {
-                            p.index.finish(p.seq, p.defs, &mut p.writes, false);
+                            p.index.finish(p.defs, &mut p.writes, false);
                         }
                     });
                 }
