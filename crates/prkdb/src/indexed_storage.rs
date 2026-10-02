@@ -5949,15 +5949,16 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         if records.is_empty() {
             return Ok(0);
         }
-        // One `put_batch` (one WAL frame); unique values are checked against the stored
-        // records and within the batch before it is written.
+        // One `submit_batch` (one WAL frame); unique values are checked against the
+        // indexes, in-flight writes and the rest of the batch before it is written.
         self.put_records(records, false).await?;
         Ok(records.len())
     }
 
     /// Delete multiple records in a batch with automatic index updates
     ///
-    /// One `delete_many` (one WAL frame); index entries come from the stored records.
+    /// One `submit_batch` (one WAL frame); the index entries removed are the indexed
+    /// values of the stored records, whatever `records` holds besides their ids.
     pub async fn delete_batch<T: Indexed + Collection + Send + Sync>(
         &self,
         records: &[T],
@@ -5965,7 +5966,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         if records.is_empty() {
             return Ok(0);
         }
-        // One `delete_many` (one WAL frame).
+        // One `submit_batch` (one WAL frame).
         self.delete_ids::<T>(records.iter().map(|record| record.id()))
             .await?;
         Ok(records.len())
@@ -5973,10 +5974,13 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
 
     /// Upsert multiple records in a batch (optimized)
     ///
-    /// Reads the stored records under the collection's write lock, checks unique values,
-    /// and writes every record as one `put_batch`.
+    /// Checks unique values against the indexes, in-flight writes and the rest of the batch
+    /// (records may trade unique values among themselves), then writes every record as one
+    /// `submit_batch` (one WAL frame).
     ///
-    /// Returns count of updated records (vs newly inserted).
+    /// Returns count of updated records (vs newly inserted). For a collection without
+    /// indexes that count comes from a read before the write (best effort under
+    /// concurrent writers).
     pub async fn upsert_batch<T: Indexed + Collection + Clone>(
         &self,
         records: &[T],
@@ -5984,7 +5988,6 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         if records.is_empty() {
             return Ok(0);
         }
-        // One `put_batch`: records may trade unique values among themselves.
         let done = self.put_records(records, true).await?;
         Ok(done.iter().filter(|c| c.existed).count())
     }

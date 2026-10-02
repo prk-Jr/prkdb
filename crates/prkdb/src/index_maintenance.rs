@@ -15,7 +15,7 @@
 //! # Locks cover the check and the registration, not durability
 //!
 //! A write registers itself in one short synchronous critical section: under the shard
-//! locks of the keys and unique values it touches (32 shards each per collection), it
+//! locks of the keys and unique values it touches (256 shards each per collection), it
 //! works out which keys hold a record (in-flight writes first, then the indexes), checks
 //! the unique fields of the records it is about to store against the indexes **and the
 //! unique values in-flight writes claim** (spec §8: fail before mutation), and records its
@@ -30,9 +30,14 @@
 //! On the acknowledgement the key's index entries move to the new values (per-key write
 //! sequence numbers make out-of-order acknowledgements harmless) and its claims are
 //! released, under the same value-shard lock; until then the write is invisible to index
-//! queries. A write that fails after it was registered may or may not be in the log: its
-//! claims are released and the collection's indexes are dropped, to be rebuilt from
-//! storage once no write is in flight. A read-modify-write (`update`, `update_where`,
+//! queries. A write that fails after it was registered may or may not be in the log, and
+//! may still land later (a WAL client timeout on a queued frame): the collection's indexes
+//! are dropped at once, and its claims are kept and no rebuild runs until a storage barrier
+//! ([`StorageAdapter::barrier`]) issued after it has settled it. The tail of every write
+//! (submit, acknowledgement, bookkeeping) completes even if the caller drops its future.
+//! Unique checks are conservative: a value an in-flight write moves away from stays held
+//! until that write is acknowledged. A collection without indexes registers only its keys,
+//! for per-key ordering and for read-modify-writes. A read-modify-write (`update`, `update_where`,
 //! `delete_where`) holds the collection's async `write` mutex from its read until its
 //! write is registered ([`Exclusive`]), and reads the pending bytes of an in-flight write
 //! to the same key before storage, which does not have them yet.
@@ -43,6 +48,13 @@
 //! adapter without an allocation lock gets indexes per `IndexedStorage`. The catalog marks
 //! every collection `IndexedStorage` writes, and the name-based record API (HTTP, CLI)
 //! refuses to write a marked collection ([`unindexed_write`]).
+//!
+//! # Memory
+//!
+//! Per indexed record the indexes hold: its key once (shared by every map that refers
+//! to it), its encoded index values twice (in the record set, to move its entries on the
+//! next write, and in the postings), and one hash-set slot per field. A collection
+//! without indexes keeps nothing per record, only per key with a write in flight.
 //!
 //! # Atomicity on the WAL
 //!

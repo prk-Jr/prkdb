@@ -705,7 +705,9 @@ impl PrkDb {
         self.unindexed_collection_write(name, op, true).await
     }
 
-    /// A name-API write to collection `name` on a single node. Refused if `IndexedStorage`
+    /// A name-API write to collection `name` on a single node. (On multi-raft the name API
+    /// writes raw `name:id` keys that no typed API reads, so there is nothing to refuse:
+    /// see KEY-05.) Refused if `IndexedStorage`
     /// manages the collection (the write would bypass its secondary indexes and unique
     /// constraints, KEY-02) or, for a put, if a `CollectionHandle` type owns it (bincode).
     /// Ordered against `IndexedStorage`'s index rebuilds
