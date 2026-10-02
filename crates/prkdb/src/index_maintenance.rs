@@ -80,7 +80,7 @@ use prkdb_types::index::{IndexDef, Indexed};
 use prkdb_types::storage::{StorageAdapter, WriteOp};
 use serde::Serialize;
 use smallvec::SmallVec;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -323,10 +323,11 @@ impl BuildHasher for Fast {
 }
 type FastMap<K, V> = HashMap<K, V, Fast>;
 
-/// value -> primary keys. Hashed, not ordered: a write's entry moves are O(1) whatever the
-/// collection's size, and range and prefix queries filter every value of the field and
-/// sort the matches (as the index this replaced did), rather than walk an ordered map that
-/// every write would pay to keep ordered.
+/// value -> primary keys. Hashed: a write's entry moves and an equality lookup are O(1)
+/// whatever the collection's size. Range and prefix queries use a per-shard ordered view of
+/// a field's distinct values ([`ValueShard::ordered`]), built the first time the field is
+/// queried that way and maintained from then on, so writes to fields never range-queried
+/// pay nothing for it.
 type Postings = FastMap<Vec<u8>, FastSet<Pk>>;
 type FastSet<T> = HashSet<T, Fast>;
 
@@ -352,6 +353,9 @@ struct KeyShard {
 struct ValueShard {
     postings: FastMap<&'static str, Postings>,
     claims: FastMap<&'static str, FastMap<Vec<u8>, Vec<Pk>>>,
+    /// The shard's distinct values of each field a range or prefix query has used, in
+    /// order; kept in step with `postings` once present.
+    ordered: FastMap<&'static str, BTreeSet<Vec<u8>>>,
 }
 
 impl ValueShard {
@@ -365,6 +369,9 @@ impl ValueShard {
                 let mut pks = FastSet::default();
                 pks.insert(pk.clone());
                 postings.insert(value.to_vec(), pks);
+                if let Some(ordered) = self.ordered.get_mut(field) {
+                    ordered.insert(value.to_vec());
+                }
             }
         }
     }
@@ -375,9 +382,23 @@ impl ValueShard {
                 pks.remove(pk);
                 if pks.is_empty() {
                     postings.remove(value);
+                    if let Some(ordered) = self.ordered.get_mut(field) {
+                        ordered.remove(value);
+                    }
                 }
             }
         }
+    }
+
+    /// `field`'s ordered view in this shard, built from its postings on first use.
+    fn ordered(&mut self, field: &'static str) -> &BTreeSet<Vec<u8>> {
+        let postings = &self.postings;
+        self.ordered.entry(field).or_insert_with(|| {
+            postings
+                .get(field)
+                .map(|p| p.keys().cloned().collect())
+                .unwrap_or_default()
+        })
     }
 
     fn claim(&mut self, field: &'static str, value: &[u8], pk: &Pk) {
@@ -510,6 +531,8 @@ pub(crate) struct CollectionIndex {
     /// check and claim; a non-unique value's entries are spread by key, so a value many
     /// records share is not one hot lock.
     unique: OnceLock<Box<[&'static str]>>,
+    /// Every indexed field, set by the first load.
+    fields: OnceLock<Box<[&'static str]>>,
     next_seq: AtomicU64,
     /// Registered writes not yet finished, including failed ones whose outcome a storage
     /// barrier has not settled yet.
@@ -536,16 +559,7 @@ impl FieldIndexes<'_> {
                 .map(|pks| pks.iter().map(|pk| pk.to_vec()).collect())
                 .unwrap_or_default()
         };
-        if self.0.is_unique(field) {
-            return pick(&self.0.values[self.0.value_shard(field, value)].lock());
-        }
-        // A non-unique value's keys are spread over every shard.
-        let mut pks: Vec<Vec<u8>> = self
-            .0
-            .values
-            .iter()
-            .flat_map(|shard| pick(&shard.lock()))
-            .collect();
+        let mut pks = pick(&self.0.values[self.0.value_shard(field, value)].lock());
         pks.sort_unstable();
         pks
     }
@@ -561,43 +575,45 @@ impl FieldIndexes<'_> {
         if empty {
             return Vec::new();
         }
-        let within = |v: &[u8]| {
-            (match lo {
-                Bound::Included(l) => v >= l,
-                Bound::Excluded(l) => v > l,
-                Bound::Unbounded => true,
-            }) && (match hi {
-                Bound::Included(h) => v <= h,
-                Bound::Excluded(h) => v < h,
-                Bound::Unbounded => true,
-            })
-        };
-        self.merged(field, |postings, out| {
-            for (value, pks) in postings.iter().filter(|(v, _)| within(v)) {
-                out.extend(pks.iter().map(|pk| (value.clone(), pk.to_vec())));
-            }
-        })
+        self.merged(field, (lo, hi), |_| true)
     }
 
     /// Primary keys whose `field`'s encoded value starts with `prefix`, in value order.
     pub(crate) fn prefix(&self, field: &str, prefix: &[u8]) -> Vec<Vec<u8>> {
-        self.merged(field, |postings, out| {
-            for (value, pks) in postings.iter().filter(|(v, _)| v.starts_with(prefix)) {
-                out.extend(pks.iter().map(|pk| (value.clone(), pk.to_vec())));
-            }
+        self.merged(field, (Bound::Included(prefix), Bound::Unbounded), |v| {
+            v.starts_with(prefix)
         })
     }
 
-    /// `pick`'s entries from every value shard, merged in value order, then key order.
+    /// The keys of `field`'s values within `bounds` (walked in order, stopping at the
+    /// first value `go_on` rejects) from every value shard's ordered view, merged in value
+    /// order, then key order.
     fn merged(
         &self,
         field: &str,
-        pick: impl Fn(&Postings, &mut Vec<(Vec<u8>, Vec<u8>)>),
+        bounds: (Bound<&[u8]>, Bound<&[u8]>),
+        go_on: impl Fn(&[u8]) -> bool,
     ) -> Vec<Vec<u8>> {
+        let Some(field) = self.0.static_field(field) else {
+            return Vec::new();
+        };
         let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         for shard in self.0.values.iter() {
-            if let Some(postings) = shard.lock().postings.get(field) {
-                pick(postings, &mut entries);
+            let mut shard = shard.lock();
+            let shard = &mut *shard;
+            let values: Vec<Vec<u8>> = shard
+                .ordered(field)
+                .range::<[u8], _>(bounds)
+                .take_while(|v| go_on(v))
+                .cloned()
+                .collect();
+            let Some(postings) = shard.postings.get(field) else {
+                continue;
+            };
+            for value in values {
+                if let Some(pks) = postings.get(&value) {
+                    entries.extend(pks.iter().map(|pk| (value.clone(), pk.to_vec())));
+                }
             }
         }
         entries.sort_unstable();
@@ -662,6 +678,7 @@ impl CollectionIndex {
             values: (0..SHARDS).map(|_| Mutex::default()).collect(),
             hasher: Fast::default(),
             unique: OnceLock::new(),
+            fields: OnceLock::new(),
             next_seq: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
             drained: tokio::sync::Notify::new(),
@@ -683,24 +700,15 @@ impl CollectionIndex {
         (self.hasher.hash_one(pk) as usize) % SHARDS
     }
 
-    /// The shard of a unique value: its entry and its claims.
+    /// The shard of a value: its entries, its claims (unique fields) and its place in the
+    /// field's ordered view. One lock covers a unique value's check and claim.
     fn value_shard(&self, field: &str, value: &[u8]) -> usize {
         (self.hasher.hash_one((field, value)) as usize) % SHARDS
     }
 
-    fn is_unique(&self, field: &str) -> bool {
-        self.unique
-            .get()
-            .is_some_and(|unique| unique.contains(&field))
-    }
-
-    /// The shard of `pk`'s entry for `value` in `field`.
-    fn entry_shard(&self, field: &str, value: &[u8], pk: &[u8]) -> usize {
-        if self.is_unique(field) {
-            self.value_shard(field, value)
-        } else {
-            (self.hasher.hash_one((field, value, pk)) as usize) % SHARDS
-        }
+    /// The `'static` name of indexed field `field`.
+    fn static_field(&self, field: &str) -> Option<&'static str> {
+        self.fields.get()?.iter().copied().find(|f| *f == field)
     }
 
     /// Runs `f` over the field indexes, which show every acknowledged write and no write
@@ -768,11 +776,12 @@ impl CollectionIndex {
         let _ = self
             .unique
             .set(defs.iter().filter(|d| d.unique).map(|d| d.field).collect());
+        let _ = self.fields.set(defs.iter().map(|d| d.field).collect());
         let mut keys: Vec<KeyShard> = (0..SHARDS).map(|_| KeyShard::default()).collect();
         let mut values: Vec<ValueShard> = (0..SHARDS).map(|_| ValueShard::default()).collect();
         for (pk, record) in records {
             for (field, value) in &record {
-                values[self.entry_shard(field, value, &pk)].add(field, value, &pk);
+                values[self.value_shard(field, value)].add(field, value, &pk);
             }
             keys[self.key_shard(&pk)]
                 .records
@@ -784,7 +793,9 @@ impl CollectionIndex {
             shard.records = fresh.records;
         }
         for (shard, fresh) in self.values.iter().zip(values) {
-            shard.lock().postings = fresh.postings;
+            let mut shard = shard.lock();
+            shard.postings = fresh.postings;
+            shard.ordered.clear();
         }
         meta.loaded = true;
     }
@@ -799,7 +810,9 @@ impl CollectionIndex {
             shard.lock().records.clear();
         }
         for shard in self.values.iter() {
-            shard.lock().postings.clear();
+            let mut shard = shard.lock();
+            shard.postings.clear();
+            shard.ordered.clear();
         }
     }
 
@@ -870,7 +883,7 @@ impl CollectionIndex {
             None => Vec::new(),
         };
         for (field, value) in prior.iter().filter(|e| !next_values.contains(e)) {
-            self.values[self.entry_shard(field, value, pk)]
+            self.values[self.value_shard(field, value)]
                 .lock()
                 .remove(field, value, pk);
         }
@@ -879,7 +892,7 @@ impl CollectionIndex {
             let is_unique = unique(field);
             if added || is_unique {
                 // A unique value's entry and claim share a shard: one lock moves it.
-                let mut shard = self.values[self.entry_shard(field, value, pk)].lock();
+                let mut shard = self.values[self.value_shard(field, value)].lock();
                 if added {
                     shard.add(field, value, pk);
                 }
@@ -1690,7 +1703,10 @@ mod tests {
     fn ranges_respect_bounds_and_never_panic_when_inverted() {
         let index = CollectionIndex::new("c");
         index.install(
-            &[],
+            &[IndexDef {
+                field: "f",
+                unique: false,
+            }],
             (0u8..5)
                 .map(|v| (Pk::from(vec![v]), vec![("f", vec![v])]))
                 .collect(),

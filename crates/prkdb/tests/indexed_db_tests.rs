@@ -1016,3 +1016,56 @@ mod late_acks {
         );
     }
 }
+
+/// The ordered view a range or prefix query builds is kept in step with later writes:
+/// new values, moved values and deleted records.
+#[tokio::test]
+async fn range_and_prefix_queries_follow_writes_after_the_first_query() {
+    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    let reading = |id: u64, value: i64| Reading {
+        id,
+        value,
+        label: format!("l{value}"),
+    };
+    db.insert_batch(&(0..50).map(|i| reading(i, i as i64)).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    let values = |rs: Vec<Reading>| {
+        let mut v: Vec<i64> = rs.into_iter().map(|r| r.value).collect();
+        v.sort();
+        v
+    };
+    let in_range = db
+        .query_range_lockfree::<Reading>("value", &10, &12)
+        .await
+        .unwrap();
+    assert_eq!(values(in_range), vec![10, 11, 12]);
+    // After the first query: a new value, a moved value, a deleted record.
+    db.insert(&reading(100, 11)).await.unwrap();
+    db.upsert(&reading(12, 500)).await.unwrap();
+    db.delete(&reading(10, 10)).await.unwrap();
+    db.insert(&reading(101, -7)).await.unwrap();
+    let in_range = db
+        .query_range_lockfree::<Reading>("value", &-10, &12)
+        .await
+        .unwrap();
+    let expected: Vec<i64> = std::iter::once(-7)
+        .chain((0..10).map(|i| i as i64))
+        .chain([11, 11])
+        .collect();
+    assert_eq!(values(in_range), expected);
+    let labels = |rs: Vec<Reading>| {
+        let mut v: Vec<String> = rs.into_iter().map(|r| r.label).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        labels(db.query_prefix::<Reading>("label", "l50").await.unwrap()),
+        vec!["l500"]
+    );
+    db.delete(&reading(12, 500)).await.unwrap();
+    assert_eq!(
+        labels(db.query_prefix::<Reading>("label", "l50").await.unwrap()),
+        Vec::<String>::new()
+    );
+}
