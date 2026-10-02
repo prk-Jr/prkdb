@@ -19,7 +19,7 @@ evidence = [
   "crates/prkdb/src/storage/wal_adapter.rs:1077-1085",
   "crates/prkdb/src/storage/checkpoint.rs:1-6",
 ]
-regression_tests = ["test:crates/prkdb/tests/tripwires.rs::sto01_checkpoint_keeps_pre_checkpoint_keys", "test:crates/prkdb-verify/tests/harness.rs::discovery_profile_checkpoint_keeps_every_key"]
+regression_tests = ["test:crates/prkdb/tests/tripwires.rs::sto01_checkpoint_keeps_pre_checkpoint_keys", "test:crates/prkdb-verify/tests/harness.rs::discovery_profile_checkpoint_keeps_every_key", "test:crates/prkdb-verify/tests/checkpoint.rs::recovery_from_a_checkpoint_equals_full_replay"]
 changes = ["b7a45cb", "28896a3"]
 
 [[finding]]
@@ -34,8 +34,8 @@ evidence = [
   "crates/prkdb-core/src/wal/mmap_log_segment.rs:279-281",
   "crates/prkdb/src/storage/wal_adapter.rs:497",
 ]
-regression_tests = ["test:crates/prkdb-verify/tests/power_loss.rs::durable_put_survives_power_loss", "test:crates/prkdb-verify/tests/wal_power_loss.rs::durable_acks_survive_power_loss_with_any_tear", "test:crates/prkdb-core/tests/wal_log.rs::durable_appends_are_synced_before_the_ack", "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code", "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_in_fast_mode"]
-changes = ["b7a45cb", "4f1783e", "d192525"]
+regression_tests = ["test:crates/prkdb-verify/tests/power_loss.rs::durable_put_survives_power_loss", "test:crates/prkdb-verify/tests/wal_power_loss.rs::durable_acks_survive_power_loss_with_any_tear", "test:crates/prkdb-core/tests/wal_log.rs::durable_appends_are_synced_before_the_ack", "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code", "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_in_fast_mode", "test:crates/prkdb-core/tests/wal_log.rs::blocking_waits_finish_on_a_task_with_no_tokio_budget_left", "test:crates/prkdb-verify/tests/checkpoint.rs::a_checkpoint_and_drop_finish_on_a_task_with_no_tokio_budget_left"]
+changes = ["b7a45cb", "4f1783e", "d192525", "9ce3462"]
 
 [[finding]]
 id = "STO-03"
@@ -93,12 +93,14 @@ title = "BatchAccumulator::flush() sleeps and returns Ok while dropping executor
 area = "storage"
 severity = "high"
 phase = 2
-status = "open"
+status = "fixed"
 sources = ["review-2026-09-07#R06"]
 evidence = [
   "crates/prkdb/src/batch_accumulator.rs:49,81,92,131-135",
   "crates/prkdb/src/collection_handle.rs:177-187",
 ]
+regression_tests = ["test:crates/prkdb/src/batch_accumulator.rs::flush_stays_pending_while_the_executor_is_blocked", "test:crates/prkdb/src/batch_accumulator.rs::flush_returns_the_executor_error", "test:crates/prkdb/tests/batch_accumulator_flush.rs::a_batched_handle_flush_reports_failed_writes"]
+changes = ["e41a32d", "c0dfa84"]
 
 # ---------------------------------------------------------------------------
 # 3.2 Keys, indexes, partitioning (KEY)
@@ -506,7 +508,9 @@ title = "No fuzzing of WAL record, segment, snapshot, and proto decoding"
 area = "tests"
 severity = "low"
 phase = 2
-status = "open"
+status = "fixed"
+regression_tests = ["test:crates/prkdb-verify/tests/fuzz_corpus.rs::fuzz_entries_accept_their_seed_corpus", "ci-job:ci.yml/fuzz"]
+changes = ["62f6ef9"]
 
 # ---------------------------------------------------------------------------
 # 3.8 Documentation (DOC)
@@ -651,6 +655,35 @@ sources = ["batch-e-review-2026-09-23"]
 evidence = ["crates/prkdb/src/bin/prkdb-server.rs:366"]
 
 [[finding]]
+id = "RFT-11"
+title = "Peer- or disk-supplied lengths trusted: unbounded bincode decodes, InstallSnapshot length overflow, unbounded snapshot entries"
+area = "raft"
+severity = "high"
+phase = 2
+status = "fixed"
+security = true
+sources = ["task-2.23-fuzz-2026-10-01"]
+evidence = [
+  "crates/prkdb/src/raft/command.rs:51-55",
+  "crates/prkdb/src/raft/state_machine.rs:65",
+  "crates/prkdb/src/raft/node.rs:252-255",
+  "crates/prkdb/src/storage/snapshot.rs:96-106,124-137",
+  "crates/prkdb-core/src/wal/log_record.rs:311-313",
+  "crates/prkdb/src/indexed_storage.rs:3751,4056",
+  "crates/prkdb-storage-segmented/src/lib.rs:143-146",
+  "crates/prkdb/src/collection_handle.rs:502,688,714,737",
+  "crates/prkdb/src/consumer.rs:63,112,332,335",
+  "crates/prkdb/src/outbox.rs:188,192,311,372,452,576",
+  "crates/prkdb/src/retention.rs:88",
+  "crates/prkdb-cli/src/storage_keys.rs:115",
+  "crates/prkdb-cli/src/commands/collection.rs:919",
+  "crates/prkdb/src/raft/state_machine.rs:233-285",
+  "crates/prkdb/src/raft/node.rs:1078",
+]
+regression_tests = ["test:crates/prkdb/tests/bounded_decode.rs::rft11_command_declaring_a_u64_max_length_is_rejected", "test:crates/prkdb/tests/bounded_decode.rs::rft11_command_declaring_a_2_pow_62_length_is_rejected", "test:crates/prkdb/tests/bounded_decode.rs::rft11_snapshot_header_declaring_an_oversized_length_is_refused", "test:crates/prkdb/tests/bounded_decode.rs::rft11_snapshot_entry_declaring_an_oversized_length_is_refused", "test:crates/prkdb-core/src/wal/log_record.rs::rft11_a_payload_declaring_an_oversized_length_is_an_error", "test:crates/prkdb-storage-segmented/src/lib.rs::rft11_an_oversized_index_snapshot_falls_back_to_replay", "test:crates/prkdb-types/src/codec.rs::an_oversized_declared_length_is_an_error_not_an_allocation", "test:crates/prkdb-types/src/codec.rs::claims_are_in_memory_size_and_the_scaled_limit_covers_them", "test:crates/prkdb/src/raft/state_machine.rs::rft11_a_snapshot_length_of_u64_max_is_an_error", "test:crates/prkdb/src/raft/state_machine.rs::rft11_truncated_and_overcounted_snapshots_are_errors", "test:crates/prkdb/src/raft/node.rs::rft11_install_snapshot_at_u64_max_is_refused", "test:crates/prkdb/tests/bounded_decode.rs::rft11_gzip_snapshot_entry_declaring_u32_max_is_refused", "test:crates/prkdb/tests/bounded_decode.rs::rft11_snapshot_with_more_entries_than_declared_is_refused", "test:crates/prkdb-verify/tests/fuzz_corpus.rs::fuzz_entries_accept_their_seed_corpus"]
+changes = ["0ecfe43", "3ab84c7", "6135090", "03260bd", "1fe1423"]
+
+[[finding]]
 id = "TST-08"
 title = "replication_tests binds fixed port 13197 and fails under parallel nextest runs"
 area = "tests"
@@ -715,9 +748,11 @@ title = "No data-directory lock: two processes can open and corrupt the same WAL
 area = "storage"
 severity = "high"
 phase = 2
-status = "open"
+status = "fixed"
 sources = ["task-2.12-review-2026-10-01"]
 evidence = ["crates/prkdb/src/storage/wal_adapter.rs"]
+regression_tests = ["test:crates/prkdb-verify/tests/data_dir_lock.rs::a_second_open_in_process_is_locked", "test:crates/prkdb-verify/tests/data_dir_lock.rs::a_second_open_from_a_child_process_is_locked", "test:crates/prkdb-verify/tests/data_dir_lock.rs::the_lock_is_released_on_drop", "test:crates/prkdb-verify/tests/data_dir_lock.rs::the_lock_is_released_when_the_holder_is_sigkilled", "test:crates/prkdb-verify/tests/data_dir_lock.rs::every_multi_raft_data_directory_is_locked_while_open", "test:crates/prkdb-verify/tests/data_dir_lock.rs::faultfs_models_the_lock", "test:crates/prkdb-cli/tests/migrate.rs::migrate_on_a_locked_directory_refuses", "test:crates/prkdb-cli/tests/migrate.rs::migrate_on_a_live_multi_raft_root_refuses_each_member"]
+changes = ["75db3d6"]
 
 [[phase]]
 id = 0

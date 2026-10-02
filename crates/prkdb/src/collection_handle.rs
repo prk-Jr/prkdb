@@ -5,11 +5,9 @@ use crate::error::DbError;
 use crate::keys::{collection_prefix, encode_record_key, CollectionId};
 use crate::outbox::{make_outbox_id_for_type, save_outbox_event, OutboxRecord};
 use crate::partitioning::{DefaultPartitioner, PartitionId, Partitioner};
-use bincode::{
-    config,
-    serde::{decode_from_slice, encode_to_vec},
-};
+use bincode::{config, serde::encode_to_vec};
 use futures::future;
+use prkdb_types::codec::decode_serde;
 use prkdb_types::collection::{ChangeEvent, Collection};
 use prkdb_types::error::StorageError;
 use serde::{de::DeserializeOwned, Serialize};
@@ -60,6 +58,38 @@ impl<C: Collection> CollectionHandle<C> {
     /// The collection's id if it was ever written; reads never allocate one.
     async fn existing_collection(&self) -> Result<Option<CollectionId>, StorageError> {
         self.db.catalog().lookup_for::<C>().await
+    }
+}
+
+/// The storage error inside `err`, or `Internal` with its text for the other kinds.
+fn into_storage_error(err: DbError) -> StorageError {
+    match err {
+        DbError::Storage(e) => e,
+        other => StorageError::Internal(other.to_string()),
+    }
+}
+
+/// `err` with `prefix` put in front of its message, keeping its variant (a caller matching
+/// on `BackendError` still sees `BackendError`). Variants without a message are returned
+/// unchanged.
+fn with_context(err: StorageError, prefix: &str) -> StorageError {
+    use StorageError as E;
+    let p = |m: String| format!("{prefix}{m}");
+    match err {
+        E::BackendError(m) => E::BackendError(p(m)),
+        E::Serialization(m) => E::Serialization(p(m)),
+        E::Deserialization(m) => E::Deserialization(p(m)),
+        E::TransactionFailed(m) => E::TransactionFailed(p(m)),
+        E::Replication(m) => E::Replication(p(m)),
+        E::Internal(m) => E::Internal(p(m)),
+        E::WriteNotConfirmed(m) => E::WriteNotConfirmed(p(m)),
+        E::WriteBackpressure(m) => E::WriteBackpressure(p(m)),
+        E::WriteAbandoned(m) => E::WriteAbandoned(p(m)),
+        E::Corruption(m) => E::Corruption(p(m)),
+        E::Recovery(m) => E::Recovery(p(m)),
+        E::Validation(m) => E::Validation(p(m)),
+        E::UnsupportedFormat(m) => E::UnsupportedFormat(p(m)),
+        other => other,
     }
 }
 
@@ -138,22 +168,21 @@ where
             async move {
                 // Get collection handle and call put_batch
                 let handle = db_clone.collection::<C>();
-                let results = handle
-                    .put_batch(items)
-                    .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))?;
+                let results = handle.put_batch(items).await.map_err(into_storage_error)?;
 
-                // Count failures and report if any occurred
-                let failed_count = results.iter().filter(|r| r.is_err()).count();
-                if failed_count > 0 {
-                    tracing::warn!(
-                        "Batch operation had {} failed items out of {}",
-                        failed_count,
-                        results.len()
-                    );
+                // Per-item failures reach the accumulator, which returns them from `flush`.
+                let n = results.len();
+                let mut failures = results.into_iter().filter_map(Result::err);
+                match failures.next() {
+                    None => Ok(()),
+                    Some(first) => {
+                        let failed = 1 + failures.count();
+                        Err(with_context(
+                            into_storage_error(first),
+                            &format!("{failed} of {n} batched writes failed; first: "),
+                        ))
+                    }
                 }
-
-                Ok(())
             }
         };
 
@@ -311,10 +340,11 @@ where
         Ok(())
     }
 
-    /// Flush any pending batched writes immediately.
+    /// Execute every batched write `put` accepted before this call and wait for it.
     ///
-    /// This is useful in tests or when you need to ensure all buffered data
-    /// is persisted before proceeding. Only has an effect if batching is enabled.
+    /// Returns the first write failure since the previous flush: with batching enabled,
+    /// `put` only queues the item, so this is where a failed write is reported. Without
+    /// batching it returns `Ok` at once.
     pub async fn flush(&self) -> Result<(), DbError> {
         if let Some(accumulator) = &self.accumulator {
             accumulator.flush().await?;
@@ -467,7 +497,7 @@ where
         for value_opt in values {
             match value_opt {
                 Some(item_bytes) => {
-                    let item: C = decode_from_slice::<C, _>(&item_bytes, config::standard())
+                    let item: C = decode_serde::<C>(&item_bytes)
                         .map_err(|e| StorageError::Deserialization(e.to_string()))?
                         .0;
                     results.push(Some(item));
@@ -653,7 +683,7 @@ where
 
         match self.db.storage.get(&key).await? {
             Some(item_bytes) => {
-                let item: C = decode_from_slice::<C, _>(&item_bytes, config::standard())
+                let item: C = decode_serde::<C>(&item_bytes)
                     .map_err(|e| StorageError::Deserialization(e.to_string()))?
                     .0;
                 Ok(Some(item))
@@ -679,8 +709,8 @@ where
         let rows = self.db.storage.scan_prefix(&key_prefix).await?;
         let mut out = Vec::with_capacity(rows.len());
         for (_k, v) in rows {
-            let (item, _): (C, _) = decode_from_slice(&v, config::standard())
-                .map_err(|e| StorageError::Deserialization(e.to_string()))?;
+            let (item, _): (C, _) =
+                decode_serde(&v).map_err(|e| StorageError::Deserialization(e.to_string()))?;
             out.push(item);
         }
         Ok(out)
@@ -702,8 +732,8 @@ where
         let rows = self.db.storage.scan_range(&start_key, &end_key).await?;
         let mut out = Vec::with_capacity(rows.len());
         for (_k, v) in rows {
-            let (item, _): (C, _) = decode_from_slice(&v, config::standard())
-                .map_err(|e| StorageError::Deserialization(e.to_string()))?;
+            let (item, _): (C, _) =
+                decode_serde(&v).map_err(|e| StorageError::Deserialization(e.to_string()))?;
             out.push(item);
         }
         Ok(out)

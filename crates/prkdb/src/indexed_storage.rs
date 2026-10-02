@@ -4123,9 +4123,9 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
                 )))
             }
         };
-        let (persisted, _): (PersistedIndexes, _) =
-            bincode::serde::decode_from_slice(&data, bincode::config::standard())
-                .map_err(|e| StorageError::Deserialization(format!("Index file: {}", e)))?;
+        // Bounded decode (Task 2.23): the file is read from disk, so untrusted.
+        let (persisted, _): (PersistedIndexes, _) = prkdb_types::codec::decode_serde_file(&data)
+            .map_err(|e| StorageError::Deserialization(format!("Index file: {}", e)))?;
         Ok(Some(persisted))
     }
 
