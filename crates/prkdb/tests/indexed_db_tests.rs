@@ -1069,3 +1069,50 @@ async fn range_and_prefix_queries_follow_writes_after_the_first_query() {
         Vec::<String>::new()
     );
 }
+
+/// Every IndexedStorage write is one WAL frame: an upsert over an existing id, an update,
+/// a batch, an update_where and a transaction that deletes and puts. (Task 2.18's harness
+/// found that a delete frame followed by a put frame loses the record if power fails
+/// between them.)
+#[tokio::test(flavor = "multi_thread")]
+async fn every_indexed_write_is_one_wal_frame() {
+    let dir = tempdir().unwrap();
+    let wal_adapter = Arc::new(WalStorageAdapter::new(wal(dir.path())).unwrap());
+    let db = IndexedStorage::new(wal_adapter.clone());
+    let frames = || wal_adapter.write_path_health().publishes_total;
+    db.insert(&acct(1, "a", "1@x")).await.unwrap();
+    db.insert(&acct(2, "a", "2@x")).await.unwrap();
+    let mut before = frames();
+    let mut one_frame = |what: &str, frames_now: u64| {
+        assert_eq!(
+            frames_now - before,
+            1,
+            "{what} wrote {} frames",
+            frames_now - before
+        );
+        before = frames_now;
+    };
+    db.upsert(&acct(1, "b", "1@x")).await.unwrap();
+    one_frame("upsert", frames());
+    db.update::<Account, _>(&1, |r| r.role = "c".into())
+        .await
+        .unwrap();
+    one_frame("update", frames());
+    db.upsert_batch(&[acct(1, "d", "1@x"), acct(2, "d", "2@x")])
+        .await
+        .unwrap();
+    one_frame("upsert_batch", frames());
+    db.update_where::<Account, _, _>(|r| r.role == "d", |r| r.role = "e".into())
+        .await
+        .unwrap();
+    one_frame("update_where", frames());
+    let mut tx = db.transaction();
+    tx.delete(&acct(2, "e", "2@x")).unwrap();
+    tx.insert(&acct(3, "f", "2@x")).unwrap();
+    tx.commit().await.unwrap();
+    one_frame("transaction delete + insert", frames());
+    db.delete_where::<Account, _>(|r| r.role == "e")
+        .await
+        .unwrap();
+    one_frame("delete_where", frames());
+}
