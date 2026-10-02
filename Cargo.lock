@@ -2476,6 +2476,7 @@ dependencies = [
  "foldhash",
  "futures",
  "gungraun",
+ "hashlink",
  "http",
  "lazy_static",
  "libc",
