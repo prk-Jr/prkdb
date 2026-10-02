@@ -511,6 +511,25 @@ impl Drop for InFlight {
 /// key -> (LSN of the frame the value was read from, value).
 type ValueCache = ShardedLruCache<Vec<u8>, (Lsn, Vec<u8>)>;
 
+/// Refreshes `cache` from a committed frame's ops (see [`WalStorageAdapter::write`]).
+async fn refresh_cache(cache: &ValueCache, ops: Vec<BatchOp>, loc: RecordLoc) {
+    let mut deleted = Vec::new();
+    let mut written = Vec::new();
+    for op in ops {
+        match op {
+            BatchOp::Put { key, value } => written.push((key, (loc.lsn, value))),
+            BatchOp::Delete { key } => deleted.push(key),
+        }
+    }
+    if !deleted.is_empty() {
+        cache.remove_batch(deleted).await;
+    }
+    if !written.is_empty() {
+        // In op order, so the last put of a key in this batch is what stays cached.
+        cache.put_batch(written).await;
+    }
+}
+
 struct WalStorageInner {
     config: StorageConfig,
     wal: Wal,
@@ -872,21 +891,7 @@ impl WalStorageAdapter {
 
     /// Refreshes the cache from a committed frame's ops (see [`Self::write`]).
     async fn refresh_cache(&self, ops: Vec<BatchOp>, loc: RecordLoc) {
-        let mut deleted = Vec::new();
-        let mut written = Vec::new();
-        for op in ops {
-            match op {
-                BatchOp::Put { key, value } => written.push((key, (loc.lsn, value))),
-                BatchOp::Delete { key } => deleted.push(key),
-            }
-        }
-        if !deleted.is_empty() {
-            self.inner.cache.remove_batch(deleted).await;
-        }
-        if !written.is_empty() {
-            // In op order, so the last put of a key in this batch is what stays cached.
-            self.inner.cache.put_batch(written).await;
-        }
+        refresh_cache(&self.inner.cache, ops, loc).await;
     }
 
     async fn put_batch_impl(&self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), StorageError> {
@@ -1710,11 +1715,12 @@ impl StorageAdapter for WalStorageAdapter {
                 .collect(),
         };
         let ack = self.enqueue(&batch, None).await?;
-        let this = self.clone();
+        // Only the cache is needed after the ack: one shared refcount, not the handle's two.
+        let cache = self.inner.cache.clone();
         Ok(prkdb_types::storage::WriteAck::pending(async move {
             let _guard = guard;
             let loc = ack.await?;
-            this.refresh_cache(batch.ops, loc).await;
+            refresh_cache(&cache, batch.ops, loc).await;
             Ok(())
         }))
     }
