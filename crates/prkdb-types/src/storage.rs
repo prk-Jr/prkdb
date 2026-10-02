@@ -258,14 +258,29 @@ pub trait StorageAdapter: Send + Sync + 'static {
     /// indexes, KEY-02).
     ///
     /// When this returns `Ok(ack)`, the write is **ordered**: a write submitted after this
-    /// call returned is applied after it. `ack` resolves once the write is acknowledged
-    /// (as durable as the adapter's `put` would make it); an error from either step means
-    /// the write may or may not have happened, as for `put`.
+    /// call returned is applied after it. `ack` must resolve eventually (an adapter bounds
+    /// it, as the WAL does with its client timeout); it resolves once the write is
+    /// acknowledged (as durable as the adapter's `put` would make it). An error from
+    /// either step means the write may or may not have happened, as for `put`; whether it
+    /// can still land later is settled by [`Self::barrier`].
     ///
     /// The default applies the deletes (`delete_many`) and then the puts (`put_batch`)
-    /// before returning, so it is ordered but not atomic and holds the caller's lock
-    /// across the write. `WalStorageAdapter` appends the ops as one frame and returns as
-    /// soon as the frame is queued to its writer.
+    /// before returning and resolves `ack` at once: ordered, but neither atomic nor
+    /// cancel-safe (dropped between the two calls, it leaves the deletes applied without
+    /// the puts). `IndexedStorage` always drives it from a task of its own, so it is never
+    /// dropped there. `WalStorageAdapter` appends the ops as one frame and returns as soon
+    /// as the frame is queued to its writer.
+    /// Returns once every write submitted before this call has either landed or can no
+    /// longer land, so a write whose acknowledgement failed ([`Self::submit_batch`]) is
+    /// settled one way or the other. An error means "not known yet": retry.
+    ///
+    /// The default returns at once, which is right for an adapter whose failed writes
+    /// never land later (every synchronous one). `WalStorageAdapter` waits for its writer
+    /// to process everything queued before the call.
+    async fn barrier(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
         let mut deletes = Vec::new();
         let mut puts = Vec::new();

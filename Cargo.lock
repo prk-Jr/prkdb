@@ -2483,6 +2483,7 @@ dependencies = [
  "crossbeam-channel",
  "dashmap",
  "flate2",
+ "foldhash",
  "futures",
  "gungraun",
  "http",

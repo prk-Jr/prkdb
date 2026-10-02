@@ -381,6 +381,34 @@ impl StorageAdapter for CollectionPartitionedAdapter {
         self.inner.delete_many(keys).await
     }
 
+    /// The inner WAL's one frame; puts are counted and their sizes tracked once the frame
+    /// is queued (sizes are approximate, as for `put_batch`).
+    async fn submit_batch(
+        &self,
+        ops: Vec<prkdb_types::storage::WriteOp>,
+    ) -> Result<prkdb_types::storage::WriteAck, StorageError> {
+        use prkdb_types::storage::WriteOp;
+        let sizes: Vec<(Vec<u8>, u64)> = ops
+            .iter()
+            .filter_map(|op| match op {
+                WriteOp::Put { key, value } => Some((key.clone(), value.len() as u64)),
+                WriteOp::Delete { .. } => None,
+            })
+            .collect();
+        self.metrics
+            .total_writes
+            .fetch_add(sizes.len() as u64, Ordering::Relaxed);
+        let ack = self.inner.submit_batch(ops).await?;
+        for (key, bytes) in sizes {
+            self.track_trait_write(&key, bytes).await;
+        }
+        Ok(ack)
+    }
+
+    async fn barrier(&self) -> Result<(), StorageError> {
+        self.inner.barrier().await
+    }
+
     async fn flush(&self) -> Result<(), StorageError> {
         StorageAdapter::flush(self.inner.as_ref()).await
     }

@@ -747,7 +747,7 @@ impl PrkDb {
             Ok(())
         };
         crate::index_maintenance::unindexed_write(
-            &*self.storage,
+            self.storage.clone(),
             &registry,
             coll,
             name,

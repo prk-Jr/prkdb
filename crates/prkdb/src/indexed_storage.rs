@@ -3245,13 +3245,13 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
                     index_values,
                 } => {
                     let coll = self.storage.catalog.id_for_type(ty, &collection).await?;
-                    let write = PendingWrite {
-                        pk: encode_key(&[], coll, &id)?,
-                        next: Some(NextRecord {
+                    let write = PendingWrite::new(
+                        encode_key(&[], coll, &id)?,
+                        Some(NextRecord {
                             data: Arc::new(data),
                             values: index_values,
                         }),
-                    };
+                    );
                     (collection, coll, spec, write)
                 }
                 TxOperation::Delete {
@@ -3266,10 +3266,7 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
                     else {
                         continue;
                     };
-                    let write = PendingWrite {
-                        pk: encode_key(&[], coll, &id)?,
-                        next: None,
-                    };
+                    let write = PendingWrite::new(encode_key(&[], coll, &id)?, None);
                     (collection, coll, spec, write)
                 }
             };
@@ -3277,7 +3274,7 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
                 Some(group) => group.writes.push(write),
                 None => groups.push(CollectionWrites {
                     coll,
-                    name: collection,
+                    name: Arc::from(collection),
                     spec,
                     writes: vec![write],
                 }),
@@ -3290,7 +3287,7 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
         for group in &groups {
             self.storage.catalog.mark_indexed(&group.name).await?;
         }
-        self.storage.commit_groups(groups, None).await?;
+        self.storage.commit_groups(groups, None, false).await?;
         Ok(count)
     }
 
@@ -3421,12 +3418,20 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     /// Primary keys `f` picks from `T`'s field indexes; empty if `T` was never written.
     async fn index_keys<T: Indexed + Collection>(
         &self,
-        f: impl FnOnce(&im::FieldIndexes) -> Vec<Vec<u8>>,
+        f: impl FnOnce(&im::FieldIndexes<'_>) -> Vec<Vec<u8>>,
     ) -> Result<Vec<Vec<u8>>, StorageError> {
-        Ok(match self.field_index::<T>().await? {
-            Some(index) => index.read(f),
-            None => Vec::new(),
-        })
+        let Some(index) = self.field_index::<T>().await? else {
+            return Ok(Vec::new());
+        };
+        let mut f = Some(f);
+        loop {
+            // `None`: a failed write dropped the indexes since they were loaded; load them
+            // again rather than answer from an empty index.
+            if let Some(keys) = index.read(|fields| (f.take().expect("read once"))(fields)) {
+                return Ok(keys);
+            }
+            self.field_index::<T>().await?;
+        }
     }
 
     /// The records stored under `primary_keys` whose `field` still satisfies `keep`. The
@@ -3474,15 +3479,16 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         .await
     }
 
-    /// Commits `writes` to `T`'s collection `coll`.
+    /// Commits `writes` to `T`'s collection `coll`. `want_existed`: see [`im::commit`].
     async fn commit_one<T: Indexed + Collection>(
         &self,
         coll: CollectionId,
         writes: Vec<PendingWrite>,
+        want_existed: bool,
     ) -> Result<Vec<Committed>, StorageError> {
-        self.catalog.mark_indexed(&T::persisted_name()).await?;
-        self.commit_groups(vec![Self::group::<T>(coll, writes)], None)
-            .await
+        let group = Self::group::<T>(coll, writes);
+        self.catalog.mark_indexed(&group.name).await?;
+        self.commit_groups(vec![group], None, want_existed).await
     }
 
     /// Every record of `T`'s collection `coll` as the next write will see it: the stored
@@ -3521,7 +3527,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     ) -> CollectionWrites {
         CollectionWrites {
             coll,
-            name: T::persisted_name().into_owned(),
+            name: Arc::from(T::persisted_name()),
             spec: IndexSpec::of::<T>(),
             writes,
         }
@@ -3535,19 +3541,27 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         &self,
         groups: Vec<CollectionWrites>,
         held: Option<im::Exclusive>,
+        want_existed: bool,
     ) -> Result<Vec<Committed>, StorageError> {
-        let done = im::commit(&*self.storage, &self.field_indexes, groups, held).await?;
+        let done = im::commit(
+            self.storage.clone(),
+            &self.field_indexes,
+            groups,
+            held,
+            want_existed,
+        )
+        .await?;
         if self.change_tx.receiver_count() > 0 {
             for c in &done {
                 // Ignore send errors: a subscriber may have gone since the count.
                 let _ = self.change_tx.send(match &c.data {
                     Some(data) => ChangeEvent::Inserted {
-                        collection: c.collection.clone(),
+                        collection: c.collection.to_string(),
                         id: id_of(&c.pk),
                         data: data.to_vec(),
                     },
                     None if c.existed => ChangeEvent::Deleted {
-                        collection: c.collection.clone(),
+                        collection: c.collection.to_string(),
                         id: id_of(&c.pk),
                     },
                     None => continue,
@@ -3562,22 +3576,23 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         coll: CollectionId,
         record: &T,
     ) -> Result<PendingWrite, StorageError> {
-        Ok(PendingWrite {
-            pk: encode_record_key(&[], coll, record.id())?,
-            next: Some(NextRecord {
+        Ok(PendingWrite::new(
+            encode_record_key(&[], coll, record.id())?,
+            Some(NextRecord {
                 data: Arc::new(serde_json::to_vec(record).map_err(|e| {
                     StorageError::Serialization(format!("Failed to serialize record: {}", e))
                 })?),
                 values: index_values_of(record)?,
             }),
-        })
+        ))
     }
 
     /// Stores `records` (replacing any stored under their ids) as one write; returns what
-    /// each distinct key's write did.
+    /// each distinct key's write did. `want_existed`: see [`im::commit`].
     async fn put_records<'r, T: Indexed + Collection + 'r>(
         &self,
         records: impl IntoIterator<Item = &'r T>,
+        want_existed: bool,
     ) -> Result<Vec<Committed>, StorageError> {
         let coll = self
             .catalog
@@ -3587,7 +3602,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             .into_iter()
             .map(|record| Self::put_write(coll, record))
             .collect::<Result<Vec<_>, _>>()?;
-        self.commit_one::<T>(coll, writes).await
+        self.commit_one::<T>(coll, writes, want_existed).await
     }
 
     /// Deletes the records stored under `ids` as one write.
@@ -3601,14 +3616,9 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         };
         let writes = ids
             .into_iter()
-            .map(|id| {
-                Ok(PendingWrite {
-                    pk: encode_record_key(&[], coll, id)?,
-                    next: None,
-                })
-            })
+            .map(|id| Ok(PendingWrite::new(encode_record_key(&[], coll, id)?, None)))
             .collect::<Result<Vec<_>, StorageError>>()?;
-        self.commit_one::<T>(coll, writes).await
+        self.commit_one::<T>(coll, writes, false).await
     }
 
     /// Start a transaction for atomic operations
@@ -4031,9 +4041,9 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         let mut collections_map = BTreeMap::new();
 
         for index in self.field_indexes.all() {
-            let col_name = index.name.clone();
+            let col_name = index.name.to_string();
             let mut mem_index = MemoryIndex {
-                indexes: index.read(|fields| fields.export()),
+                indexes: index.read(|fields| fields.export()).unwrap_or_default(),
                 ..MemoryIndex::default()
             };
 
@@ -4143,7 +4153,10 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         self.field_indexes
             .all()
             .into_iter()
-            .map(|index| (index.name.clone(), index.read(|f| f.record_count())))
+            .map(|index| {
+                let count = index.read(|f| f.record_count()).unwrap_or(0);
+                (index.name.to_string(), count)
+            })
             .collect()
     }
 
@@ -4395,7 +4408,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     /// `#[index(unique)]` field's value is held by another record.
     pub async fn insert<T: Indexed + Collection>(&self, record: &T) -> Result<(), StorageError> {
         // Over an existing id this replaces the record, and its index entries with it.
-        self.put_records([record]).await.map(|_| ())
+        self.put_records([record], false).await.map(|_| ())
     }
 
     /// Insert a record with lifecycle hooks
@@ -4809,7 +4822,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     pub async fn upsert<T: Indexed + Collection>(&self, record: &T) -> Result<bool, StorageError> {
         // The prior record is read under the collection's write lock and its index entries
         // replaced by the new record's (KEY-02).
-        let done = self.put_records([record]).await?;
+        let done = self.put_records([record], true).await?;
         Ok(done.iter().any(|c| c.existed)) // true if updated, false if inserted
     }
 
@@ -5003,7 +5016,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             .map_err(|e| StorageError::Deserialization(format!("Failed to deserialize: {}", e)))?;
         update_fn(&mut record);
         let write = Self::put_write(coll, &record)?;
-        self.commit_groups(vec![Self::group::<T>(coll, vec![write])], Some(held))
+        self.commit_groups(vec![Self::group::<T>(coll, vec![write])], Some(held), false)
             .await?;
         Ok(Some(record))
     }
@@ -5929,7 +5942,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         }
         // One `put_batch` (one WAL frame); unique values are checked against the stored
         // records and within the batch before it is written.
-        self.put_records(records).await?;
+        self.put_records(records, false).await?;
         Ok(records.len())
     }
 
@@ -5963,7 +5976,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             return Ok(0);
         }
         // One `put_batch`: records may trade unique values among themselves.
-        let done = self.put_records(records).await?;
+        let done = self.put_records(records, true).await?;
         Ok(done.iter().filter(|c| c.existed).count())
     }
 
@@ -6059,11 +6072,11 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             .await?
             .into_iter()
             .filter(|(_, record)| predicate(record))
-            .map(|(pk, _)| PendingWrite { pk, next: None })
+            .map(|(pk, _)| PendingWrite::new(pk, None))
             .collect();
         let count = writes.len();
         if count > 0 {
-            self.commit_groups(vec![Self::group::<T>(coll, writes)], Some(held))
+            self.commit_groups(vec![Self::group::<T>(coll, writes)], Some(held), false)
                 .await?;
         }
         Ok(count)
@@ -6172,7 +6185,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         }
         let count = writes.len();
         if count > 0 {
-            self.commit_groups(vec![Self::group::<T>(coll, writes)], Some(held))
+            self.commit_groups(vec![Self::group::<T>(coll, writes)], Some(held), false)
                 .await?;
         }
         Ok(count)
@@ -6284,7 +6297,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         let (field_count, unique_values, total_entries) = self
             .field_indexes
             .by_name(name)
-            .map(|index| index.read(|fields| fields.counts()))
+            .and_then(|index| index.read(|fields| fields.counts()))
             .unwrap_or_default();
         IndexStats {
             field_count,
@@ -6302,7 +6315,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             .field_indexes
             .all()
             .into_iter()
-            .map(|index| index.name.clone())
+            .map(|index| index.name.to_string())
             .chain(unmaintained.keys().cloned())
             .collect();
         names

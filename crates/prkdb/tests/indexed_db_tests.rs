@@ -780,3 +780,239 @@ async fn concurrent_updates_of_one_record_are_not_lost() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Review of Task 2.17: writes whose acknowledgement fails, is cancelled, or lands late.
+// ---------------------------------------------------------------------------
+
+mod late_acks {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize};
+    use std::time::Duration;
+
+    #[derive(Collection, Serialize, Deserialize, Clone, Debug, PartialEq)]
+    struct LateAccount {
+        #[id]
+        id: u64,
+        #[index]
+        role: String,
+        #[index(unique)]
+        email: String,
+    }
+
+    #[derive(Collection, Serialize, Deserialize, Clone, Debug, PartialEq)]
+    struct LatePlain {
+        #[id]
+        id: u64,
+        v: String,
+    }
+
+    fn acct(id: u64, email: &str) -> LateAccount {
+        LateAccount {
+            id,
+            role: "r".into(),
+            email: email.into(),
+        }
+    }
+
+    const LAND_LATER: u8 = 1;
+    const SLOW_ACK: u8 = 3;
+
+    /// Controls when a write lands and is acknowledged. Mode 0: applied when the ack is
+    /// awaited, after `delay_ms`. `LAND_LATER`: the ack fails `WriteNotConfirmed` at once
+    /// and the write lands 300 ms later (a WAL client timeout on a write the writer still
+    /// holds). `SLOW_ACK`: applied and acknowledged 300 ms after submit. `barrier` waits
+    /// for every late write, as the WAL's does.
+    struct Late {
+        inner: Arc<InMemoryAdapter>,
+        mode: AtomicU8,
+        delay_ms: u64,
+        get_many_sleep_ms: AtomicU64,
+        landing: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageAdapter for Late {
+        async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.inner.get(k).await
+        }
+        async fn get_many(&self, keys: Vec<Vec<u8>>) -> Result<Vec<Option<Vec<u8>>>, StorageError> {
+            let r = self.inner.get_many(keys).await;
+            let ms = self.get_many_sleep_ms.load(Ordering::SeqCst);
+            if ms > 0 {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            r
+        }
+        async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), StorageError> {
+            self.inner.put(k, v).await
+        }
+        async fn delete(&self, k: &[u8]) -> Result<(), StorageError> {
+            self.inner.delete(k).await
+        }
+        async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+            self.inner.scan_prefix(p).await
+        }
+        async fn count_prefix(&self, p: &[u8]) -> Result<usize, StorageError> {
+            self.inner.count_prefix(p).await
+        }
+        fn allocation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+            self.inner.allocation_lock()
+        }
+        async fn barrier(&self) -> Result<(), StorageError> {
+            while self.landing.load(Ordering::SeqCst) > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok(())
+        }
+        async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
+            let mode = self.mode.swap(0, Ordering::SeqCst);
+            let inner = self.inner.clone();
+            let delay = self.delay_ms;
+            match mode {
+                LAND_LATER => {
+                    let landing = self.landing.clone();
+                    landing.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        inner.submit_batch(ops).await.unwrap().await.unwrap();
+                        landing.fetch_sub(1, Ordering::SeqCst);
+                    });
+                    Ok(Box::pin(async {
+                        Err(StorageError::WriteNotConfirmed("timeout".into()))
+                    }))
+                }
+                SLOW_ACK => Ok(Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    inner.submit_batch(ops).await?.await
+                })),
+                _ => Ok(Box::pin(async move {
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    inner.submit_batch(ops).await?.await
+                })),
+            }
+        }
+    }
+
+    fn late(delay_ms: u64) -> Arc<Late> {
+        Arc::new(Late {
+            inner: Arc::new(InMemoryAdapter::new()),
+            mode: AtomicU8::new(0),
+            delay_ms,
+            get_many_sleep_ms: AtomicU64::new(0),
+            landing: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    /// Review finding 1: a write whose ack failed but which lands later keeps its unique
+    /// claim (and the collection is not rebuilt) until a storage barrier issued after it
+    /// completes, so a second writer of the value is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_late_landing_write_keeps_its_unique_value() {
+        let a = late(0);
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(100, "seed@x")).await.unwrap();
+        a.mode.store(LAND_LATER, Ordering::SeqCst);
+        assert!(db.insert(&acct(1, "dup@x")).await.is_err());
+        let err = db
+            .insert(&acct(2, "dup@x"))
+            .await
+            .expect_err("the first write landed: dup@x is taken");
+        assert!(super::is_unique_violation(&err, "email"), "{err}");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(db.get::<LateAccount>(&1).await.unwrap().is_some());
+        assert!(db.get::<LateAccount>(&2).await.unwrap().is_none());
+        assert_eq!(
+            db.query_by::<LateAccount>("email", &"dup@x").await.unwrap(),
+            vec![acct(1, "dup@x")],
+            "the late write is indexed once the barrier confirmed it"
+        );
+    }
+
+    /// Review finding 2: a write cancelled after registration still completes its
+    /// bookkeeping (it runs in its own task): the record is indexed, its unique value is
+    /// held, and no later rebuild hangs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancelled_insert_still_finishes_its_bookkeeping() {
+        let a = late(0);
+        let db = Arc::new(IndexedStorage::new(a.clone()));
+        db.insert(&acct(100, "seed@x")).await.unwrap();
+        a.mode.store(SLOW_ACK, Ordering::SeqCst);
+        let r = tokio::time::timeout(Duration::from_millis(50), db.insert(&acct(1, "c@x"))).await;
+        assert!(r.is_err(), "cancelled while waiting for the ack");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            db.query_by::<LateAccount>("role", &"r")
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "the cancelled write is indexed"
+        );
+        let err = db
+            .insert(&acct(2, "c@x"))
+            .await
+            .expect_err("c@x is held by the cancelled write");
+        assert!(super::is_unique_violation(&err, "email"), "{err}");
+        // A failure that forces a rebuild must not hang on a leaked in-flight count.
+        a.mode.store(LAND_LATER, Ordering::SeqCst);
+        let _ = db.insert(&acct(3, "d@x")).await;
+        tokio::time::timeout(Duration::from_secs(5), db.insert(&acct(4, "e@x")))
+            .await
+            .expect("no hang")
+            .unwrap();
+    }
+
+    /// Review findings 3 and 4: in a collection without indexes a delete racing a put to
+    /// the same key is ordered after it (never skipped), and no per-key state is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_delete_after_a_put_is_kept_in_an_unindexed_collection() {
+        let a = late(50);
+        let db = Arc::new(IndexedStorage::new(a.clone()));
+        db.insert(&LatePlain {
+            id: 9,
+            v: "warm".into(),
+        })
+        .await
+        .unwrap();
+        let put = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                db.insert(&LatePlain {
+                    id: 1,
+                    v: "x".into(),
+                })
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        a.get_many_sleep_ms.store(200, Ordering::SeqCst);
+        let del = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                db.delete(&LatePlain {
+                    id: 1,
+                    v: String::new(),
+                })
+                .await
+            })
+        };
+        put.await.unwrap().unwrap();
+        del.await.unwrap().unwrap();
+        assert!(
+            db.get::<LatePlain>(&1).await.unwrap().is_none(),
+            "delete lost"
+        );
+        assert_eq!(
+            db.index_stats()
+                .await
+                .get("late_plain")
+                .copied()
+                .unwrap_or(0),
+            0,
+            "no per-key index state for a collection without indexes"
+        );
+    }
+}

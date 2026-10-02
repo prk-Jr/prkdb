@@ -64,6 +64,7 @@ async-stream = "0.3"                                                   # Phase 2
 tracing-subscriber = { workspace = true }
 sysinfo = "0.37"
 seahash = "4.1.0"
+foldhash = "0.1"                                                      # Seeded fast hashing for index shards (Task 2.17)
 crc32fast = "1.4"                                                      # Fast CRC32 checksums for checkpoint integrity
 flate2 = { workspace = true }                                          # Compression for snapshots
 tar = { workspace = true }                                             # Archiving for snapshots

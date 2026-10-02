@@ -1268,6 +1268,17 @@ impl StorageAdapter for WalStorageAdapter {
         self.delete_many_impl(keys).await
     }
 
+    /// Waits for the writer to process every request queued before this call: a `Sync`
+    /// request, which the writer handles only after committing (and publishing) the
+    /// appends ahead of it. A poisoned or closed log publishes nothing more, so those
+    /// answers settle the earlier writes too.
+    async fn barrier(&self) -> Result<(), StorageError> {
+        match self.inner.wal.sync().await {
+            Ok(_) | Err(WalError::Poisoned(_)) | Err(WalError::Closed) => Ok(()),
+            Err(e) => Err(wal_err(e)),
+        }
+    }
+
     /// One frame for all of `ops`, puts and deletes together; ordered when the frame is
     /// queued to the writer, acknowledged when the writer answers (as `put_batch`).
     async fn submit_batch(

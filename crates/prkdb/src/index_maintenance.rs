@@ -280,50 +280,52 @@ impl std::fmt::Debug for IndexSpec {
 // In-memory field indexes
 // ---------------------------------------------------------------------------
 
+/// A stored key, shared by the maps that refer to it (one allocation per write).
+type Pk = Arc<[u8]>;
+
+/// Seeded, fast hashing for shard choice and the shards' maps (keys are not attacker-chosen
+/// in a way SipHash would protect: shard maps are bounded by the records themselves).
+type Fast = foldhash::fast::RandomState;
+type FastMap<K, V> = HashMap<K, V, Fast>;
+
 /// value -> primary keys, both in byte order.
-type Postings = BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>;
+type Postings = BTreeMap<Vec<u8>, BTreeSet<Pk>>;
 
 /// Shards per collection, for keys and for index values each. Writes to different keys and
 /// values take different locks, so concurrent writers to one collection do not queue on a
-/// single lock (they did, and it capped Fast-mode throughput well below the WAL's).
-const SHARDS: usize = 32;
+/// single lock.
+const SHARDS: usize = 256;
 
-/// The keys of one shard: in-flight writes, and each indexed key's current values with
-/// the sequence number of the write that set them.
+/// The keys of one shard: in-flight writes, and each indexed key's current values with the
+/// sequence number of the write that set them. A collection without indexes keeps no
+/// `records`.
 #[derive(Debug, Default)]
 struct KeyShard {
-    pending: HashMap<Vec<u8>, Pending>,
+    pending: FastMap<Pk, Pending>,
     /// pk -> (write sequence, values; `None` = deleted, kept only while a write to the key
     /// is in flight so an older write acknowledged later cannot resurrect it).
-    records: HashMap<Vec<u8>, (u64, Option<IndexValues>)>,
-}
-
-impl KeyShard {
-    fn exists(&self, pk: &[u8], indexed: bool) -> Option<bool> {
-        match self.pending.get(pk) {
-            Some(pending) => Some(pending.data.is_some()),
-            None if indexed => Some(matches!(self.records.get(pk), Some((_, Some(_))))),
-            None => None,
-        }
-    }
+    records: FastMap<Pk, (u64, Option<IndexValues>)>,
 }
 
 /// The index values of one shard: field -> value -> primary keys, and the unique values
 /// claimed by in-flight writes (value -> the claiming keys, one per write).
 #[derive(Debug, Default)]
 struct ValueShard {
-    postings: HashMap<&'static str, Postings>,
-    claims: HashMap<&'static str, HashMap<Vec<u8>, Vec<Vec<u8>>>>,
+    postings: FastMap<&'static str, Postings>,
+    claims: FastMap<&'static str, FastMap<Vec<u8>, Vec<Pk>>>,
 }
 
 impl ValueShard {
-    fn add(&mut self, field: &'static str, value: &[u8], pk: &[u8]) {
-        self.postings
-            .entry(field)
-            .or_default()
-            .entry(value.to_vec())
-            .or_default()
-            .insert(pk.to_vec());
+    fn add(&mut self, field: &'static str, value: &[u8], pk: &Pk) {
+        let postings = self.postings.entry(field).or_default();
+        match postings.get_mut(value) {
+            Some(pks) => {
+                pks.insert(pk.clone());
+            }
+            None => {
+                postings.insert(value.to_vec(), BTreeSet::from([pk.clone()]));
+            }
+        }
     }
 
     fn remove(&mut self, field: &str, value: &[u8], pk: &[u8]) {
@@ -337,13 +339,14 @@ impl ValueShard {
         }
     }
 
-    fn claim(&mut self, field: &'static str, value: &[u8], pk: &[u8]) {
-        self.claims
-            .entry(field)
-            .or_default()
-            .entry(value.to_vec())
-            .or_default()
-            .push(pk.to_vec());
+    fn claim(&mut self, field: &'static str, value: &[u8], pk: &Pk) {
+        let values = self.claims.entry(field).or_default();
+        match values.get_mut(value) {
+            Some(holders) => holders.push(pk.clone()),
+            None => {
+                values.insert(value.to_vec(), vec![pk.clone()]);
+            }
+        }
     }
 
     fn release(&mut self, field: &str, value: &[u8], pk: &[u8]) {
@@ -351,7 +354,7 @@ impl ValueShard {
             return;
         };
         if let Some(holders) = values.get_mut(value) {
-            if let Some(i) = holders.iter().position(|h| h == pk) {
+            if let Some(i) = holders.iter().position(|h| **h == *pk) {
                 holders.swap_remove(i);
             }
             if holders.is_empty() {
@@ -369,7 +372,7 @@ impl ValueShard {
         pk: &[u8],
         rewritten: &impl Fn(&[u8]) -> bool,
     ) -> bool {
-        let other = |h: &Vec<u8>| h.as_slice() != pk && !rewritten(h);
+        let other = |h: &Pk| **h != *pk && !rewritten(h);
         self.postings
             .get(field)
             .and_then(|postings| postings.get(value))
@@ -382,7 +385,7 @@ impl ValueShard {
     }
 }
 
-/// The in-flight (registered, not yet acknowledged) writes to one key.
+/// The in-flight (registered, not yet finished) writes to one key.
 #[derive(Debug)]
 struct Pending {
     /// The latest of them: its sequence number, the bytes it stores (`None`: delete), and
@@ -393,9 +396,9 @@ struct Pending {
     count: usize,
 }
 
-/// Set once a registered write has been submitted to storage (its log position fixed).
-/// A later write to the same key waits for it before submitting, so writes to one key
-/// reach the log in the order their index updates are sequenced.
+/// Set once a registered write has been submitted to storage (its log position fixed), or
+/// has given up before submitting. A later write to the same key waits for it before
+/// submitting, so writes to one key reach the log in the order they were registered.
 #[derive(Debug, Default)]
 pub(crate) struct Submitted {
     done: std::sync::atomic::AtomicBool,
@@ -420,7 +423,7 @@ impl Submitted {
     }
 }
 
-/// Marks a write submitted when dropped, on every path (success, error, cancellation).
+/// Marks a write submitted when dropped, on every path (success, error, panic).
 struct SetOnDrop(Arc<Submitted>);
 
 impl Drop for SetOnDrop {
@@ -440,24 +443,26 @@ struct Meta {
 ///
 /// A write's unique check and registration happen atomically under `meta` (shared) and the
 /// locks of the key and value shards it touches, taken in a fixed order (meta, key shards,
-/// value shards; collections by id). Applying an acknowledged write takes its key's shard,
-/// then the value shards it changes, one at a time. `write` (an async mutex) is taken only
-/// to load the indexes, by the name-based record API, and by a read-modify-write for the
-/// time between its read and its registration ([`Exclusive`]).
+/// value shards; collections by id). Finishing a write takes its key's shard, then the
+/// value shards it changes, one at a time. `write` (an async mutex) is taken only to load
+/// the indexes, by the name-based record API, and by a read-modify-write for the time
+/// between its read and its registration ([`Exclusive`]).
 #[derive(Debug)]
 pub(crate) struct CollectionIndex {
-    pub(crate) name: String,
+    pub(crate) name: Arc<str>,
     write: Arc<tokio::sync::Mutex<()>>,
     meta: RwLock<Meta>,
     keys: Box<[Mutex<KeyShard>]>,
     values: Box<[Mutex<ValueShard>]>,
-    hasher: std::collections::hash_map::RandomState,
+    hasher: Fast,
     /// The collection's `#[index(unique)]` fields, set by the first load. A unique value's
     /// entries and claims live in the shard of `(field, value)`, so one lock covers its
     /// check and claim; a non-unique value's entries are spread by key, so a value many
     /// records share is not one hot lock.
     unique: OnceLock<Box<[&'static str]>>,
     next_seq: AtomicU64,
+    /// Registered writes not yet finished, including failed ones whose outcome a storage
+    /// barrier has not settled yet.
     in_flight: AtomicUsize,
     /// Signalled when a write finishes while a rebuild waits for the last one.
     drained: tokio::sync::Notify,
@@ -476,7 +481,7 @@ impl FieldIndexes<'_> {
                 .postings
                 .get(field)
                 .and_then(|postings| postings.get(value))
-                .map(|pks| pks.iter().cloned().collect())
+                .map(|pks| pks.iter().map(|pk| pk.to_vec()).collect())
                 .unwrap_or_default()
         };
         if self.0.is_unique(field) {
@@ -504,22 +509,22 @@ impl FieldIndexes<'_> {
         if empty {
             return Vec::new();
         }
-        self.merged(field, |postings| {
-            postings
-                .range::<[u8], _>((lo, hi))
-                .map(|(v, pks)| (v.clone(), pks.iter().cloned().collect()))
-                .collect()
+        self.merged(field, |postings, out| {
+            for (value, pks) in postings.range::<[u8], _>((lo, hi)) {
+                out.extend(pks.iter().map(|pk| (value.clone(), pk.to_vec())));
+            }
         })
     }
 
     /// Primary keys whose `field`'s encoded value starts with `prefix`, in value order.
     pub(crate) fn prefix(&self, field: &str, prefix: &[u8]) -> Vec<Vec<u8>> {
-        self.merged(field, |postings| {
-            postings
+        self.merged(field, |postings, out| {
+            for (value, pks) in postings
                 .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
                 .take_while(|(value, _)| value.starts_with(prefix))
-                .map(|(v, pks)| (v.clone(), pks.iter().cloned().collect()))
-                .collect()
+            {
+                out.extend(pks.iter().map(|pk| (value.clone(), pk.to_vec())));
+            }
         })
     }
 
@@ -527,14 +532,12 @@ impl FieldIndexes<'_> {
     fn merged(
         &self,
         field: &str,
-        pick: impl Fn(&Postings) -> Vec<(Vec<u8>, Vec<Vec<u8>>)>,
+        pick: impl Fn(&Postings, &mut Vec<(Vec<u8>, Vec<u8>)>),
     ) -> Vec<Vec<u8>> {
         let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         for shard in self.0.values.iter() {
             if let Some(postings) = shard.lock().postings.get(field) {
-                for (value, pks) in pick(postings) {
-                    entries.extend(pks.into_iter().map(|pk| (value.clone(), pk)));
-                }
+                pick(postings, &mut entries);
             }
         }
         entries.sort_unstable();
@@ -580,7 +583,7 @@ impl FieldIndexes<'_> {
                 let into = out.entry(field.to_string()).or_default();
                 for (value, pks) in postings {
                     let all = into.entry(value.clone()).or_default();
-                    all.extend(pks.iter().cloned());
+                    all.extend(pks.iter().map(|pk| pk.to_vec()));
                     all.sort_unstable();
                 }
             }
@@ -592,12 +595,12 @@ impl FieldIndexes<'_> {
 impl CollectionIndex {
     fn new(name: &str) -> Self {
         Self {
-            name: name.to_owned(),
+            name: Arc::from(name),
             write: Arc::new(tokio::sync::Mutex::new(())),
             meta: RwLock::new(Meta::default()),
             keys: (0..SHARDS).map(|_| Mutex::default()).collect(),
             values: (0..SHARDS).map(|_| Mutex::default()).collect(),
-            hasher: Default::default(),
+            hasher: Fast::default(),
             unique: OnceLock::new(),
             next_seq: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
@@ -630,10 +633,13 @@ impl CollectionIndex {
         }
     }
 
-    /// Runs `f` over the field indexes (empty until loaded). They show every acknowledged
-    /// write, and no write before its acknowledgement.
-    pub(crate) fn read<R>(&self, f: impl FnOnce(&FieldIndexes<'_>) -> R) -> R {
-        f(&FieldIndexes(self))
+    /// Runs `f` over the field indexes, which show every acknowledged write and no write
+    /// before its acknowledgement; `None` if they are not loaded (a failed write dropped
+    /// them): the caller loads them and asks again, rather than see a transiently empty
+    /// index.
+    pub(crate) fn read<R>(&self, f: impl FnOnce(&FieldIndexes<'_>) -> R) -> Option<R> {
+        let meta = self.meta.read();
+        meta.loaded.then(|| f(&FieldIndexes(self)))
     }
 
     pub(crate) fn is_loaded(&self) -> bool {
@@ -660,7 +666,7 @@ impl CollectionIndex {
                     .lock()
                     .pending
                     .iter()
-                    .map(|(pk, p)| (pk.clone(), p.data.as_ref().map(|d| d.to_vec()))),
+                    .map(|(pk, p)| (pk.to_vec(), p.data.as_ref().map(|d| d.to_vec()))),
             );
         }
         out
@@ -679,8 +685,16 @@ impl CollectionIndex {
         self.draining.fetch_sub(1, Ordering::SeqCst);
     }
 
+    fn end_in_flight(&self) {
+        if self.in_flight.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.draining.load(Ordering::SeqCst) > 0
+        {
+            self.drained.notify_waiters();
+        }
+    }
+
     /// Replaces the indexes with `records` (a rebuild); no write is in flight.
-    fn install(&self, defs: &[IndexDef], records: Vec<(Vec<u8>, IndexValues)>) {
+    fn install(&self, defs: &[IndexDef], records: Vec<(Pk, IndexValues)>) {
         let _ = self
             .unique
             .set(defs.iter().filter(|d| d.unique).map(|d| d.field).collect());
@@ -696,10 +710,11 @@ impl CollectionIndex {
         }
         let mut meta = self.meta.write();
         for (shard, fresh) in self.keys.iter().zip(keys) {
-            *shard.lock() = fresh;
+            let mut shard = shard.lock();
+            shard.records = fresh.records;
         }
         for (shard, fresh) in self.values.iter().zip(values) {
-            *shard.lock() = fresh;
+            shard.lock().postings = fresh.postings;
         }
         meta.loaded = true;
     }
@@ -718,29 +733,25 @@ impl CollectionIndex {
         }
     }
 
-    /// Ends write `seq`: on success its values become visible in the indexes, its claims
-    /// turning into index entries in the same step; on failure the indexes are dropped.
-    /// Either way its claims are released and its keys' pending entries end.
+    /// Ends write `seq`. `acked`: its values become visible in the indexes, each unique
+    /// claim turning into its entry under one lock. Otherwise (the write failed, and a
+    /// storage barrier has settled whether it landed; the indexes were dropped when it
+    /// failed) only its claims are released. Either way its keys' pending entries end.
     fn finish(&self, seq: u64, defs: &[IndexDef], writes: &mut [PendingWrite], acked: bool) {
-        if !acked {
-            self.unload();
-        }
+        let indexed = !defs.is_empty();
         let unique = |field: &str| defs.iter().any(|d| d.unique && d.field == field);
         for write in writes.iter_mut() {
             let next = write.next.as_mut().map(|n| std::mem::take(&mut n.values));
-            let mut keys = self.keys[self.key_shard(&write.pk)].lock();
-            if acked {
-                self.apply(&mut keys, &write.pk, seq, next.as_deref(), &unique);
-                if let Some(entry) = keys.records.get_mut(&write.pk) {
-                    if entry.0 == seq {
-                        entry.1 = next;
+            let mut keys = self.keys[write.shard].lock();
+            if indexed {
+                if acked {
+                    self.apply(&mut keys, &write.pk, seq, next, &unique);
+                } else {
+                    for (field, value) in next.iter().flatten().filter(|(f, _)| unique(f)) {
+                        self.values[self.value_shard(field, value)]
+                            .lock()
+                            .release(field, value, &write.pk);
                     }
-                }
-            } else {
-                for (field, value) in next.iter().flatten().filter(|(f, _)| unique(f)) {
-                    self.values[self.value_shard(field, value)]
-                        .lock()
-                        .release(field, value, &write.pk);
                 }
             }
             if let Some(pending) = keys.pending.get_mut(&write.pk) {
@@ -753,30 +764,29 @@ impl CollectionIndex {
                 }
             }
         }
-        if self.in_flight.fetch_sub(1, Ordering::SeqCst) == 1
-            && self.draining.load(Ordering::SeqCst) > 0
-        {
-            self.drained.notify_waiters();
-        }
+        self.end_in_flight();
     }
 
     /// Moves `pk`'s index entries to `next` as of write `seq` (unless a later write to it
     /// was applied already: acknowledgements can be processed out of order) and releases
-    /// its unique claims, each in the value shard's lock that adds its entry. Records `seq`
-    /// for `pk`; the caller stores the values.
+    /// its unique claims, each in the value shard's lock that adds its entry.
+    ///
+    /// The key's shard stays locked throughout: two acknowledgements of one key must not
+    /// interleave their entry moves (the later one's removal of the earlier one's value
+    /// could run before that value is added). With 256 shards that lock is rarely shared.
     fn apply(
         &self,
         keys: &mut KeyShard,
-        pk: &[u8],
+        pk: &Pk,
         seq: u64,
-        next: Option<&[(&'static str, Vec<u8>)]>,
+        next: Option<IndexValues>,
         unique: &impl Fn(&str) -> bool,
     ) {
-        let next = next.unwrap_or_default();
+        let next_values = next.as_deref().unwrap_or_default();
         let prior = match keys.records.get_mut(pk) {
             Some((applied, _)) if *applied > seq => {
                 // Superseded: only the claims go.
-                for (field, value) in next.iter().filter(|(f, _)| unique(f)) {
+                for (field, value) in next_values.iter().filter(|(f, _)| unique(f)) {
                     self.values[self.value_shard(field, value)]
                         .lock()
                         .release(field, value, pk);
@@ -787,17 +797,14 @@ impl CollectionIndex {
                 *applied = seq;
                 values.take().unwrap_or_default()
             }
-            None => {
-                keys.records.insert(pk.to_vec(), (seq, None));
-                Vec::new()
-            }
+            None => Vec::new(),
         };
-        for (field, value) in prior.iter().filter(|e| !next.contains(e)) {
+        for (field, value) in prior.iter().filter(|e| !next_values.contains(e)) {
             self.values[self.entry_shard(field, value, pk)]
                 .lock()
                 .remove(field, value, pk);
         }
-        for entry @ (field, value) in next {
+        for entry @ (field, value) in next_values {
             let added = !prior.contains(entry);
             let is_unique = unique(field);
             if added || is_unique {
@@ -811,6 +818,7 @@ impl CollectionIndex {
                 }
             }
         }
+        keys.records.insert(pk.clone(), (seq, next));
     }
 }
 
@@ -884,7 +892,7 @@ impl IndexRegistry {
     pub(crate) fn by_name(&self, name: &str) -> Option<Arc<CollectionIndex>> {
         self.collections
             .iter()
-            .find(|e| e.value().name == name)
+            .find(|e| &*e.value().name == name)
             .map(|e| e.value().clone())
     }
 }
@@ -915,14 +923,33 @@ pub(crate) fn registry_for(lock: Option<Arc<tokio::sync::Mutex<()>>>) -> Arc<Ind
     registry
 }
 
+/// Whether `e` says the write was refused before it was queued (nothing can land).
+fn refused_before_queueing(e: &StorageError) -> bool {
+    matches!(
+        e,
+        StorageError::WriteBackpressure(_) | StorageError::WriteAbandoned(_)
+    )
+}
+
+/// Waits until `storage` has settled every write submitted before this call (landed or
+/// never will): retries [`StorageAdapter::barrier`] until it succeeds.
+async fn settle<S: StorageAdapter + ?Sized>(storage: &S) {
+    let mut backoff = std::time::Duration::from_millis(1);
+    while let Err(e) = storage.barrier().await {
+        tracing::warn!(error = %e, "storage barrier failed; retrying");
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(std::time::Duration::from_secs(1));
+    }
+}
+
 /// A write to collection `coll` that does not go through `IndexedStorage` (the name-based
 /// record API). Under the collection's `write` mutex it runs `refuse` (which fails if the
 /// catalog marks the collection as managed by `IndexedStorage`) and counts the write as in
 /// flight, so an `IndexedStorage` that loads the collection's indexes afterwards rebuilds
-/// them only once the write landed. It is submitted and awaited after the mutex is
-/// released.
+/// them only once the write settled. The write runs in a task of its own (cancel-safe);
+/// the mutex is released before it is submitted.
 pub(crate) async fn unindexed_write<S, F>(
-    storage: &S,
+    storage: Arc<S>,
     registry: &IndexRegistry,
     coll: CollectionId,
     name: &str,
@@ -938,12 +965,21 @@ where
     refuse.await?;
     index.in_flight.fetch_add(1, Ordering::SeqCst);
     drop(guard);
-    let acked = match storage.submit_batch(ops).await {
-        Ok(ack) => ack.await,
-        Err(e) => Err(e),
-    };
-    index.finish(0, &[], &mut [], true);
-    acked
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let acked = match storage.submit_batch(ops).await {
+            Ok(ack) => ack.await,
+            Err(e) => Err(e),
+        };
+        let unsettled = acked.as_ref().is_err_and(|e| !refused_before_queueing(e));
+        let _ = tx.send(acked);
+        if unsettled {
+            settle(&*storage).await;
+        }
+        index.end_in_flight();
+    });
+    rx.await
+        .map_err(|_| StorageError::Internal("the write task stopped unanswered".into()))?
 }
 
 // ---------------------------------------------------------------------------
@@ -952,8 +988,13 @@ where
 
 /// Builds the indexes of `coll` from its stored records unless they are loaded. The
 /// caller holds the collection's `write` mutex; a rebuild first waits for in-flight
-/// writes, so the scan sees every write that will ever be acknowledged before it, and no
-/// write registers meanwhile (an unloaded collection's writers take the mutex).
+/// writes (including failed ones a barrier has not settled yet), so the scan sees every
+/// write that will ever land before it, and no write registers meanwhile (an unloaded
+/// collection's writers take the mutex).
+///
+/// A stored record that does not decode as the collection's type fails the load, and so
+/// every query and write of the collection, with an error naming its key (also logged);
+/// delete or rewrite that key through the storage adapter to recover.
 async fn load_locked<S: StorageAdapter + ?Sized>(
     storage: &S,
     coll: CollectionId,
@@ -966,10 +1007,25 @@ async fn load_locked<S: StorageAdapter + ?Sized>(
     index.drain().await;
     let mut records = Vec::new();
     let prefix = collection_prefix(&[], coll);
-    // Key-only count first: an empty collection (every first use) needs no scan.
+    // A collection without indexes keeps no index state; an empty one needs no scan
+    // (key-only count first).
     if !spec.defs.is_empty() && storage.count_prefix(&prefix).await? > 0 {
         for (pk, bytes) in storage.scan_prefix(&prefix).await? {
-            records.push((pk, spec.stored_values(&bytes)?));
+            let values = spec.stored_values(&bytes).map_err(|e| {
+                let key = pk.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                tracing::error!(
+                    collection = &*index.name,
+                    key = %key,
+                    error = %e,
+                    "stored record does not decode; the collection's indexes cannot be built"
+                );
+                StorageError::Corruption(format!(
+                    "collection {}: the record at key {key} does not decode ({e}); its \
+                     indexes cannot be built until that key is deleted or rewritten",
+                    index.name
+                ))
+            })?;
+            records.push((Pk::from(pk), values));
         }
     }
     index.install(spec.defs, records);
@@ -1000,23 +1056,38 @@ pub(crate) struct NextRecord {
 
 /// One key's write: a put (`Some`) or a delete (`None`).
 pub(crate) struct PendingWrite {
-    pub(crate) pk: Vec<u8>,
+    pub(crate) pk: Pk,
     pub(crate) next: Option<NextRecord>,
+    /// The key's shard, computed once ([`commit`] sets it).
+    shard: usize,
+}
+
+impl PendingWrite {
+    pub(crate) fn new(pk: Vec<u8>, next: Option<NextRecord>) -> Self {
+        Self {
+            pk: Pk::from(pk),
+            next,
+            shard: 0,
+        }
+    }
 }
 
 /// The writes to one collection.
 pub(crate) struct CollectionWrites {
     pub(crate) coll: CollectionId,
-    pub(crate) name: String,
+    pub(crate) name: Arc<str>,
     pub(crate) spec: IndexSpec,
     pub(crate) writes: Vec<PendingWrite>,
 }
 
 /// What one committed key write did.
 pub(crate) struct Committed {
-    pub(crate) collection: String,
-    pub(crate) pk: Vec<u8>,
-    /// A record was stored under `pk` before the write.
+    pub(crate) collection: Arc<str>,
+    pub(crate) pk: Pk,
+    /// A record was stored under `pk` before the write: exact for a collection with
+    /// indexes; for one without, known only when the caller asked (`want_existed`,
+    /// best effort: read before the write registered) or a write to the key was in flight,
+    /// and `true` otherwise (so a delete reports itself).
     pub(crate) existed: bool,
     /// The bytes stored, `None` for a delete.
     pub(crate) data: Option<Arc<Vec<u8>>>,
@@ -1024,7 +1095,7 @@ pub(crate) struct Committed {
 
 struct Prepared {
     index: Arc<CollectionIndex>,
-    name: String,
+    name: Arc<str>,
     defs: &'static [IndexDef],
     writes: Vec<PendingWrite>,
     existed: Vec<bool>,
@@ -1045,11 +1116,7 @@ fn guard_for<'g, T>(guards: &'g mut [(usize, MutexGuard<'_, T>)], i: usize) -> &
 
 /// The shards one group's write touches: its keys', and its unique values'.
 fn shards_of(index: &CollectionIndex, group: &CollectionWrites) -> (Vec<usize>, Vec<usize>) {
-    let mut keys: Vec<usize> = group
-        .writes
-        .iter()
-        .map(|w| index.key_shard(&w.pk))
-        .collect();
+    let mut keys: Vec<usize> = group.writes.iter().map(|w| w.shard).collect();
     keys.sort_unstable();
     keys.dedup();
     let mut values: Vec<usize> = group
@@ -1069,35 +1136,49 @@ fn shards_of(index: &CollectionIndex, group: &CollectionWrites) -> (Vec<usize>, 
 /// then the shards of the keys and unique values it touches): works out which keys hold a
 /// record (in-flight writes first, then the indexes), refuses the whole write with
 /// [`StorageError::UniqueViolation`] if a unique value would be held twice (counting the
-/// values in-flight writes claim), and registers the write's claims and pending bytes.
-/// Then, outside every lock, it waits only for earlier in-flight writes to the same keys
-/// to be submitted, submits ([`StorageAdapter::submit_batch`]: one WAL frame) and awaits
-/// the acknowledgement, so writers to one collection share WAL syncs. Index entries change
-/// only once the write is acknowledged. A key written twice keeps its last write.
+/// values in-flight writes claim), and registers the write's claims and pending bytes. A
+/// collection without indexes only registers its keys (for per-key ordering). From there
+/// on the write runs in a task of its own, so dropping the caller's future cannot leave
+/// it half done: it waits only for earlier in-flight writes to the same keys to be
+/// submitted, submits ([`StorageAdapter::submit_batch`]: one WAL frame) and awaits the
+/// acknowledgement outside every lock, so writers to one collection share WAL syncs.
+/// Index entries change only once the write is acknowledged. A key written twice keeps
+/// its last write.
+///
+/// A write whose acknowledgement fails may still land (a WAL client timeout): the
+/// collection's indexes are dropped at once, and its claims are kept, and the indexes
+/// rebuilt, only after a storage barrier ([`StorageAdapter::barrier`]) has settled it.
 ///
 /// `held`: the read-modify-write hold the caller took on one of the collections
-/// ([`exclusive`]); released once the write is registered.
+/// ([`exclusive`]); released once the write is registered. `want_existed`: compute
+/// [`Committed::existed`] for collections without indexes (a read per key).
 pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
-    storage: &S,
+    storage: Arc<S>,
     registry: &IndexRegistry,
     mut groups: Vec<CollectionWrites>,
     held: Option<Exclusive>,
+    want_existed: bool,
 ) -> Result<Vec<Committed>, StorageError> {
-    groups.sort_by_key(|g| g.coll);
-    for group in &mut groups {
-        if group.writes.len() > 1 {
-            group.writes = last_write_per_key(std::mem::take(&mut group.writes));
-        }
+    if groups.len() > 1 {
+        groups.sort_by_key(|g| g.coll);
     }
     let indexes: Vec<Arc<CollectionIndex>> = groups
         .iter()
         .map(|g| registry.collection(g.coll, &g.name))
         .collect();
-    // A collection without indexes keeps no record set: read existence from storage.
+    for (group, index) in groups.iter_mut().zip(&indexes) {
+        if group.writes.len() > 1 {
+            group.writes = last_write_per_key(std::mem::take(&mut group.writes));
+        }
+        for write in &mut group.writes {
+            write.shard = index.key_shard(&write.pk);
+        }
+    }
+    // Best effort, for collections without indexes only when asked.
     let mut stored: Vec<Option<Vec<bool>>> = Vec::with_capacity(groups.len());
     for group in &groups {
-        stored.push(if group.spec.defs.is_empty() {
-            let keys = group.writes.iter().map(|w| w.pk.clone()).collect();
+        stored.push(if want_existed && group.spec.defs.is_empty() {
+            let keys = group.writes.iter().map(|w| w.pk.to_vec()).collect();
             Some(
                 storage
                     .get_many(keys)
@@ -1127,10 +1208,10 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
         for (group, index) in groups.iter().zip(&indexes) {
             if Some(group.coll) == held_coll {
                 // The caller holds `write`: load directly if a failed write unloaded it.
-                load_locked(storage, group.coll, group.spec, index).await?;
+                load_locked(&*storage, group.coll, group.spec, index).await?;
             } else if slow.contains(&group.coll) {
                 guards.push(index.write.clone().lock_owned().await);
-                load_locked(storage, group.coll, group.spec, index).await?;
+                load_locked(&*storage, group.coll, group.spec, index).await?;
             }
         }
         let metas: Vec<_> = indexes.iter().map(|i| i.meta.read()).collect();
@@ -1159,7 +1240,6 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
             .collect();
         let mut existed = Vec::with_capacity(groups.len());
         for (g, group) in groups.iter().enumerate() {
-            let index = &indexes[g];
             let indexed = !group.spec.defs.is_empty();
             existed.push(
                 group
@@ -1167,15 +1247,19 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                     .iter()
                     .enumerate()
                     .map(|(w, write)| {
-                        guard_for(&mut key_guards[g], index.key_shard(&write.pk))
-                            .exists(&write.pk, indexed)
-                            .or_else(|| stored[g].as_ref().map(|s| s[w]))
-                            .unwrap_or(false)
+                        let keys = guard_for(&mut key_guards[g], write.shard);
+                        match keys.pending.get(&write.pk) {
+                            Some(pending) => pending.data.is_some(),
+                            None if indexed => {
+                                matches!(keys.records.get(&write.pk), Some((_, Some(_))))
+                            }
+                            None => stored[g].as_ref().is_none_or(|s| s[w]),
+                        }
                     })
                     .collect::<Vec<bool>>(),
             );
             check_unique(
-                index,
+                &indexes[g],
                 &group.name,
                 group.spec.defs,
                 &mut value_guards[g],
@@ -1185,9 +1269,9 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
         let mut seqs = Vec::with_capacity(groups.len());
         for (g, group) in groups.iter().enumerate() {
             let index = &indexes[g];
-            let seq = index.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let seq = index.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
             for write in &group.writes {
-                let keys = guard_for(&mut key_guards[g], index.key_shard(&write.pk));
+                let keys = guard_for(&mut key_guards[g], write.shard);
                 let data = write.next.as_ref().map(|n| n.data.clone());
                 match keys.pending.get_mut(&write.pk) {
                     Some(pending) => {
@@ -1219,6 +1303,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
         break (existed, seqs);
     };
     // Registered: a read-modify-write's hold ends here, before the write is submitted.
+    // Nothing below awaits before the write task owns the registration.
     drop(held);
 
     let mut prepared = Vec::with_capacity(groups.len());
@@ -1234,11 +1319,14 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
     }
     let mut ops = Vec::new();
     for p in &prepared {
+        let indexed = !p.defs.is_empty();
         for (write, existed) in p.writes.iter().zip(&p.existed) {
-            // Deleting a key that holds nothing writes nothing.
-            if write.next.is_none() && *existed {
+            // A delete of a key known to hold nothing writes nothing; without indexes the
+            // key's state is not known, so the delete always goes out (ordered after any
+            // in-flight write to the key).
+            if write.next.is_none() && (*existed || !indexed) {
                 ops.push(WriteOp::Delete {
-                    key: write.pk.clone(),
+                    key: write.pk.to_vec(),
                 });
             }
         }
@@ -1247,28 +1335,56 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
         for write in &p.writes {
             if let Some(next) = &write.next {
                 ops.push(WriteOp::Put {
-                    key: write.pk.clone(),
+                    key: write.pk.to_vec(),
                     value: next.data.to_vec(),
                 });
             }
         }
     }
 
-    // Only an earlier write to one of the same keys must reach the log first.
-    let signal = SetOnDrop(submitted);
-    for prior in priors {
-        prior.wait().await;
-    }
-    let submit = storage.submit_batch(ops).await;
-    drop(signal);
-    let acked = match submit {
-        Ok(ack) => ack.await,
-        Err(e) => Err(e),
-    };
-    for p in &mut prepared {
-        p.index.finish(p.seq, p.defs, &mut p.writes, acked.is_ok());
-    }
-    acked?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        // Set on every path out of here, so later writes to the same keys never wait on
+        // a write that is not coming.
+        let signal = SetOnDrop(submitted);
+        for prior in priors {
+            prior.wait().await;
+        }
+        let submit = storage.submit_batch(ops).await;
+        drop(signal);
+        let acked = match submit {
+            Ok(ack) => ack.await,
+            Err(e) => Err(e),
+        };
+        match acked {
+            Ok(()) => {
+                for p in &mut prepared {
+                    p.index.finish(p.seq, p.defs, &mut p.writes, true);
+                }
+                let _ = tx.send(Ok(prepared));
+            }
+            Err(e) => {
+                let unsettled = !refused_before_queueing(&e);
+                if unsettled {
+                    // It may have landed, or land later: the indexes cannot be trusted
+                    // until a barrier has settled it, and its claims stay until then.
+                    for p in &prepared {
+                        p.index.unload();
+                    }
+                }
+                let _ = tx.send(Err(e));
+                if unsettled {
+                    settle(&*storage).await;
+                }
+                for p in &mut prepared {
+                    p.index.finish(p.seq, p.defs, &mut p.writes, false);
+                }
+            }
+        }
+    });
+    let prepared = rx
+        .await
+        .map_err(|_| StorageError::Internal("the write task stopped unanswered".into()))??;
 
     let mut done = Vec::new();
     for p in prepared {
@@ -1298,7 +1414,7 @@ fn unique_values<'w>(
 }
 
 fn last_write_per_key(writes: Vec<PendingWrite>) -> Vec<PendingWrite> {
-    let mut slot: HashMap<Vec<u8>, usize> = HashMap::with_capacity(writes.len());
+    let mut slot: HashMap<Pk, usize> = HashMap::with_capacity(writes.len());
     let mut out: Vec<PendingWrite> = Vec::with_capacity(writes.len());
     for write in writes {
         match slot.get(&write.pk) {
@@ -1313,9 +1429,12 @@ fn last_write_per_key(writes: Vec<PendingWrite>) -> Vec<PendingWrite> {
 }
 
 /// Fails if two records of the write would hold one unique value, or a record would take
-/// a value that a record outside the write holds or that an in-flight write claims. A
-/// value an in-flight write releases is still held until it is acknowledged: that write
-/// may fail. `values` holds the shards of every unique value of `writes`.
+/// a value that a record outside the write holds or that an in-flight write claims.
+///
+/// Conservative by design: a value an in-flight write moves **away** from is still held
+/// until that write is acknowledged (it may fail), so a concurrent writer of that value is
+/// refused, not admitted early. `values` holds the shards of every unique value of
+/// `writes`.
 fn check_unique(
     index: &CollectionIndex,
     collection: &str,
@@ -1340,14 +1459,14 @@ fn check_unique(
                 for (_, value) in next.values.iter().filter(|(f, _)| *f == def.field) {
                     if claimed
                         .insert(value, &write.pk)
-                        .is_some_and(|other| other != write.pk)
+                        .is_some_and(|other| *other != *write.pk)
                     {
                         return Err(violation(def.field));
                     }
                 }
             }
         }
-        writes.iter().map(|w| w.pk.as_slice()).collect()
+        writes.iter().map(|w| &*w.pk).collect()
     } else {
         HashSet::new()
     };
@@ -1458,9 +1577,11 @@ mod tests {
         let index = CollectionIndex::new("c");
         index.install(
             &[],
-            (0u8..5).map(|v| (vec![v], vec![("f", vec![v])])).collect(),
+            (0u8..5)
+                .map(|v| (Pk::from(vec![v]), vec![("f", vec![v])]))
+                .collect(),
         );
-        let range = |lo, hi| index.read(|fields| fields.range("f", lo, hi));
+        let range = |lo, hi| index.read(|fields| fields.range("f", lo, hi)).unwrap();
         assert_eq!(
             range(Bound::Unbounded, Bound::Unbounded),
             (0u8..5).map(|v| vec![v]).collect::<Vec<_>>(),
