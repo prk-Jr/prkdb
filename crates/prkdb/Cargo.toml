@@ -65,6 +65,7 @@ async-stream = "0.3"                                                   # Phase 2
 tracing-subscriber = { workspace = true }
 sysinfo = "0.37"
 seahash = "4.1.0"
+hashbrown = "0.15"                                                     # entry_ref: no key copy on an existing index value (Task 2.17)
 smallvec = "1"                                                         # Stack storage for the one-collection commit path (Task 2.17)
 foldhash = "0.1"                                                      # Seeded fast hashing for index shards (Task 2.17)
 crc32fast = "1.4"                                                      # Fast CRC32 checksums for checkpoint integrity

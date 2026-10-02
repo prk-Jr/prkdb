@@ -323,13 +323,88 @@ impl BuildHasher for Fast {
 }
 type FastMap<K, V> = HashMap<K, V, Fast>;
 
-/// value -> primary keys. Hashed: a write's entry moves and an equality lookup are O(1)
+/// value -> its entry: the keys indexed under it and the keys of in-flight writes that
+/// claim it (unique fields). Hashed: a write's entry moves and an equality lookup are O(1)
 /// whatever the collection's size. Range and prefix queries use a per-shard ordered view of
 /// a field's distinct values ([`ValueShard::ordered`]), built the first time the field is
 /// queried that way and maintained from then on, so writes to fields never range-queried
 /// pay nothing for it.
-type Postings = FastMap<Vec<u8>, FastSet<Pk>>;
+type Postings = hashbrown::HashMap<Vec<u8>, Entry, Fast>;
 type FastSet<T> = HashSet<T, Fast>;
+/// A field's distinct indexed values in one shard, in order.
+type OrderedValues = BTreeSet<Vec<u8>>;
+
+/// One value of one field. A claim and the entry it becomes on acknowledgement share the
+/// value's allocation; an entry with neither keys nor claims is removed.
+#[derive(Debug, Default)]
+struct Entry {
+    pks: PkSet,
+    claims: SmallVec<[Pk; 1]>,
+}
+
+/// A value's keys: one (every unique value, most others) without a set allocation.
+#[derive(Debug, Default)]
+enum PkSet {
+    #[default]
+    Empty,
+    One(Pk),
+    Many(FastSet<Pk>),
+}
+
+impl PkSet {
+    fn insert(&mut self, pk: &Pk) {
+        match self {
+            PkSet::Empty => *self = PkSet::One(pk.clone()),
+            PkSet::One(one) if one == pk => {}
+            PkSet::One(_) => {
+                let PkSet::One(one) = std::mem::take(self) else {
+                    unreachable!()
+                };
+                let mut set = FastSet::default();
+                set.insert(one);
+                set.insert(pk.clone());
+                *self = PkSet::Many(set);
+            }
+            PkSet::Many(set) => {
+                set.insert(pk.clone());
+            }
+        }
+    }
+
+    fn remove(&mut self, pk: &[u8]) {
+        match self {
+            PkSet::One(one) if **one == *pk => *self = PkSet::Empty,
+            PkSet::Many(set) => {
+                set.remove(pk);
+                if set.is_empty() {
+                    *self = PkSet::Empty;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, PkSet::Empty)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            PkSet::Empty => 0,
+            PkSet::One(_) => 1,
+            PkSet::Many(set) => set.len(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Pk> {
+        let (one, many) = match self {
+            PkSet::Empty => (None, None),
+            PkSet::One(pk) => (Some(pk), None),
+            PkSet::Many(set) => (None, Some(set.iter())),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
+}
 
 /// Shards per collection, for keys and for index values each. Writes to different keys and
 /// values take different locks, so concurrent writers to one collection do not queue on a
@@ -347,82 +422,137 @@ struct KeyShard {
     records: FastMap<Pk, (u64, Option<IndexValues>)>,
 }
 
-/// The index values of one shard: field -> value -> primary keys, and the unique values
-/// claimed by in-flight writes (value -> the claiming keys, one per write).
+/// The index values of one shard: field -> value -> entry (indexed keys and in-flight
+/// claims).
 #[derive(Debug, Default)]
 struct ValueShard {
-    postings: FastMap<&'static str, Postings>,
-    claims: FastMap<&'static str, FastMap<Vec<u8>, Vec<Pk>>>,
-    /// The shard's distinct values of each field a range or prefix query has used, in
-    /// order; kept in step with `postings` once present.
-    ordered: FastMap<&'static str, BTreeSet<Vec<u8>>>,
+    /// Per field (a handful: looked up by name, not hashed).
+    postings: SmallVec<[(&'static str, Postings); 4]>,
+    /// The shard's distinct indexed values of each field a range or prefix query has used,
+    /// in order; kept in step with `postings` once present.
+    ordered: SmallVec<[(&'static str, OrderedValues); 2]>,
 }
 
 impl ValueShard {
-    fn add(&mut self, field: &'static str, value: &[u8], pk: &Pk) {
-        let postings = self.postings.entry(field).or_default();
-        match postings.get_mut(value) {
-            Some(pks) => {
-                pks.insert(pk.clone());
-            }
+    fn postings(&self, field: &str) -> Option<&Postings> {
+        self.postings
+            .iter()
+            .find(|(f, _)| *f == field)
+            .map(|(_, p)| p)
+    }
+
+    fn postings_mut(&mut self, field: &str) -> Option<&mut Postings> {
+        self.postings
+            .iter_mut()
+            .find(|(f, _)| *f == field)
+            .map(|(_, p)| p)
+    }
+
+    fn ordered_mut(&mut self, field: &str) -> Option<&mut BTreeSet<Vec<u8>>> {
+        self.ordered
+            .iter_mut()
+            .find(|(f, _)| *f == field)
+            .map(|(_, o)| o)
+    }
+
+    /// `field`'s entry for `value`, created if missing.
+    fn entry(&mut self, field: &'static str, value: &[u8]) -> &mut Entry {
+        let at = match self.postings.iter().position(|(f, _)| *f == field) {
+            Some(at) => at,
             None => {
-                let mut pks = FastSet::default();
-                pks.insert(pk.clone());
-                postings.insert(value.to_vec(), pks);
-                if let Some(ordered) = self.ordered.get_mut(field) {
-                    ordered.insert(value.to_vec());
-                }
+                self.postings.push((field, Postings::default()));
+                self.postings.len() - 1
+            }
+        };
+        self.postings[at].1.entry_ref(value).or_default()
+    }
+
+    /// Indexes `pk` under `value`; `claimed`: `pk`'s own claim on it ends in the same step.
+    fn add(&mut self, field: &'static str, value: &[u8], pk: &Pk, claimed: bool) {
+        let entry = self.entry(field, value);
+        let was_empty = entry.pks.is_empty();
+        entry.pks.insert(pk);
+        if claimed {
+            if let Some(i) = entry.claims.iter().position(|h| h == pk) {
+                entry.claims.swap_remove(i);
+            }
+        }
+        if was_empty {
+            if let Some(ordered) = self.ordered_mut(field) {
+                ordered.insert(value.to_vec());
             }
         }
     }
 
     fn remove(&mut self, field: &str, value: &[u8], pk: &[u8]) {
-        if let Some(postings) = self.postings.get_mut(field) {
-            if let Some(pks) = postings.get_mut(value) {
-                pks.remove(pk);
-                if pks.is_empty() {
-                    postings.remove(value);
-                    if let Some(ordered) = self.ordered.get_mut(field) {
-                        ordered.remove(value);
-                    }
-                }
+        let Some(postings) = self.postings_mut(field) else {
+            return;
+        };
+        let Some(entry) = postings.get_mut(value) else {
+            return;
+        };
+        let had = !entry.pks.is_empty();
+        entry.pks.remove(pk);
+        let emptied = had && entry.pks.is_empty();
+        if entry.pks.is_empty() && entry.claims.is_empty() {
+            postings.remove(value);
+        }
+        if emptied {
+            if let Some(ordered) = self.ordered_mut(field) {
+                ordered.remove(value);
             }
         }
     }
 
     /// `field`'s ordered view in this shard, built from its postings on first use.
     fn ordered(&mut self, field: &'static str) -> &BTreeSet<Vec<u8>> {
-        let postings = &self.postings;
-        self.ordered.entry(field).or_insert_with(|| {
-            postings
-                .get(field)
-                .map(|p| p.keys().cloned().collect())
-                .unwrap_or_default()
-        })
+        let at = match self.ordered.iter().position(|(f, _)| *f == field) {
+            Some(at) => at,
+            None => {
+                let built: BTreeSet<Vec<u8>> = self
+                    .postings(field)
+                    .map(|p| {
+                        p.iter()
+                            .filter(|(_, e)| !e.pks.is_empty())
+                            .map(|(v, _)| v.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.ordered.push((field, built));
+                self.ordered.len() - 1
+            }
+        };
+        &self.ordered[at].1
     }
 
     fn claim(&mut self, field: &'static str, value: &[u8], pk: &Pk) {
-        let values = self.claims.entry(field).or_default();
-        match values.get_mut(value) {
-            Some(holders) => holders.push(pk.clone()),
-            None => {
-                values.insert(value.to_vec(), vec![pk.clone()]);
-            }
-        }
+        self.entry(field, value).claims.push(pk.clone());
     }
 
     fn release(&mut self, field: &str, value: &[u8], pk: &[u8]) {
-        let Some(values) = self.claims.get_mut(field) else {
+        let Some(postings) = self.postings_mut(field) else {
             return;
         };
-        if let Some(holders) = values.get_mut(value) {
-            if let Some(i) = holders.iter().position(|h| **h == *pk) {
-                holders.swap_remove(i);
-            }
-            if holders.is_empty() {
-                values.remove(value);
-            }
+        let Some(entry) = postings.get_mut(value) else {
+            return;
+        };
+        if let Some(i) = entry.claims.iter().position(|h| **h == *pk) {
+            entry.claims.swap_remove(i);
         }
+        if entry.pks.is_empty() && entry.claims.is_empty() {
+            postings.remove(value);
+        }
+    }
+
+    /// Drops every indexed key (a failed write), keeping in-flight claims.
+    fn clear_indexed(&mut self) {
+        for (_, postings) in self.postings.iter_mut() {
+            postings.retain(|_, entry| {
+                entry.pks = PkSet::Empty;
+                !entry.claims.is_empty()
+            });
+        }
+        self.ordered.clear();
     }
 
     /// Whether a key other than `pk`, and not one `rewritten` reports, holds or claims
@@ -435,15 +565,9 @@ impl ValueShard {
         rewritten: &impl Fn(&[u8]) -> bool,
     ) -> bool {
         let other = |h: &Pk| **h != *pk && !rewritten(h);
-        self.postings
-            .get(field)
+        self.postings(field)
             .and_then(|postings| postings.get(value))
-            .is_some_and(|pks| pks.iter().any(other))
-            || self
-                .claims
-                .get(field)
-                .and_then(|values| values.get(value))
-                .is_some_and(|pks| pks.iter().any(other))
+            .is_some_and(|entry| entry.pks.iter().any(other) || entry.claims.iter().any(other))
     }
 }
 
@@ -553,10 +677,9 @@ impl FieldIndexes<'_> {
     pub(crate) fn lookup(&self, field: &str, value: &[u8]) -> Vec<Vec<u8>> {
         let pick = |shard: &ValueShard| -> Vec<Vec<u8>> {
             shard
-                .postings
-                .get(field)
+                .postings(field)
                 .and_then(|postings| postings.get(value))
-                .map(|pks| pks.iter().map(|pk| pk.to_vec()).collect())
+                .map(|entry| entry.pks.iter().map(|pk| pk.to_vec()).collect())
                 .unwrap_or_default()
         };
         let mut pks = pick(&self.0.values[self.0.value_shard(field, value)].lock());
@@ -607,12 +730,12 @@ impl FieldIndexes<'_> {
                 .take_while(|v| go_on(v))
                 .cloned()
                 .collect();
-            let Some(postings) = shard.postings.get(field) else {
+            let Some(postings) = shard.postings(field) else {
                 continue;
             };
             for value in values {
-                if let Some(pks) = postings.get(&value) {
-                    entries.extend(pks.iter().map(|pk| (value.clone(), pk.to_vec())));
+                if let Some(entry) = postings.get(&value) {
+                    entries.extend(entry.pks.iter().map(|pk| (value.clone(), pk.to_vec())));
                 }
             }
         }
@@ -643,9 +766,11 @@ impl FieldIndexes<'_> {
         let mut entries = 0;
         for shard in self.0.values.iter() {
             for (field, postings) in &shard.lock().postings {
-                fields.insert(*field);
-                values.extend(postings.keys().map(|v| (*field, v.clone())));
-                entries += postings.values().map(HashSet::len).sum::<usize>();
+                for (value, entry) in postings.iter().filter(|(_, e)| !e.pks.is_empty()) {
+                    fields.insert(*field);
+                    values.insert((*field, value.clone()));
+                    entries += entry.pks.len();
+                }
             }
         }
         (fields.len(), values.len(), entries)
@@ -657,9 +782,9 @@ impl FieldIndexes<'_> {
         for shard in self.0.values.iter() {
             for (field, postings) in &shard.lock().postings {
                 let into = out.entry(field.to_string()).or_default();
-                for (value, pks) in postings {
+                for (value, entry) in postings.iter().filter(|(_, e)| !e.pks.is_empty()) {
                     let all = into.entry(value.clone()).or_default();
-                    all.extend(pks.iter().map(|pk| pk.to_vec()));
+                    all.extend(entry.pks.iter().map(|pk| pk.to_vec()));
                     all.sort_unstable();
                 }
             }
@@ -781,7 +906,7 @@ impl CollectionIndex {
         let mut values: Vec<ValueShard> = (0..SHARDS).map(|_| ValueShard::default()).collect();
         for (pk, record) in records {
             for (field, value) in &record {
-                values[self.value_shard(field, value)].add(field, value, &pk);
+                values[self.value_shard(field, value)].add(field, value, &pk, false);
             }
             keys[self.key_shard(&pk)]
                 .records
@@ -810,9 +935,7 @@ impl CollectionIndex {
             shard.lock().records.clear();
         }
         for shard in self.values.iter() {
-            let mut shard = shard.lock();
-            shard.postings.clear();
-            shard.ordered.clear();
+            shard.lock().clear_indexed();
         }
     }
 
@@ -894,9 +1017,8 @@ impl CollectionIndex {
                 // A unique value's entry and claim share a shard: one lock moves it.
                 let mut shard = self.values[self.value_shard(field, value)].lock();
                 if added {
-                    shard.add(field, value, pk);
-                }
-                if is_unique {
+                    shard.add(field, value, pk, is_unique);
+                } else {
                     shard.release(field, value, pk);
                 }
             }
