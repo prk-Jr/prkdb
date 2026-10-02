@@ -1199,6 +1199,8 @@ pub(crate) struct CollectionWrites {
     pub(crate) name: Arc<str>,
     pub(crate) spec: IndexSpec,
     pub(crate) writes: Vec<PendingWrite>,
+    /// The collection's indexes, if the caller has them (saves a registry lookup).
+    pub(crate) index: Option<Arc<CollectionIndex>>,
 }
 
 /// What one committed key write did.
@@ -1291,7 +1293,11 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
     }
     let indexes: PerGroup<Arc<CollectionIndex>> = groups
         .iter()
-        .map(|g| registry.collection(g.coll, &g.name))
+        .map(|g| {
+            g.index
+                .clone()
+                .unwrap_or_else(|| registry.collection(g.coll, &g.name))
+        })
         .collect();
     for (group, index) in groups.iter_mut().zip(&indexes) {
         if group.writes.len() > 1 {

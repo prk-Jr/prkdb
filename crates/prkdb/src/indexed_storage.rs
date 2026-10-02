@@ -3277,6 +3277,7 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
                     name: Arc::from(collection),
                     spec,
                     writes: vec![write],
+                    index: None,
                 }),
             }
         }
@@ -3331,6 +3332,9 @@ pub struct IndexedStorage<S: StorageAdapter> {
     /// Secondary field indexes and per-collection write locks, shared by every
     /// `IndexedStorage` over this storage ([`crate::index_maintenance`]).
     field_indexes: Arc<IndexRegistry>,
+    /// Per type: its collection id and indexes, once the collection exists and carries the
+    /// catalog's "managed" mark. Read without locks on every write.
+    resolved: papaya::HashMap<std::any::TypeId, (CollectionId, Arc<CollectionIndex>)>,
     /// Lock-free text indexes for full-text search
     /// Structure: collection_name -> field_name -> token -> primary_keys
     lock_free_text_indexes: Arc<DashMap<String, DashMap<String, DashMap<String, Vec<Vec<u8>>>>>>,
@@ -3349,6 +3353,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         Self {
             catalog: Arc::new(Catalog::new(storage.clone(), Vec::new())),
             field_indexes: im::registry_for(storage.allocation_lock()),
+            resolved: papaya::HashMap::new(),
             storage,
             indexes: Arc::new(RwLock::new(BTreeMap::new())),
             lock_free_text_indexes: Arc::new(DashMap::new()),
@@ -3482,22 +3487,48 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     /// Commits `writes` to `T`'s collection `coll`. `want_existed`: see [`im::commit`].
     async fn commit_one<T: Indexed + Collection>(
         &self,
-        coll: CollectionId,
+        (coll, index): (CollectionId, Arc<CollectionIndex>),
         writes: Vec<PendingWrite>,
         want_existed: bool,
     ) -> Result<Vec<Committed>, StorageError> {
-        let index = self.field_indexes.collection(coll, &T::persisted_name());
-        if !index.is_marked() {
-            self.catalog.mark_indexed(&index.name).await?;
-            index.set_marked();
-        }
         let group = CollectionWrites {
             coll,
             name: index.name.clone(),
             spec: IndexSpec::of::<T>(),
             writes,
+            index: Some(index),
         };
         self.commit_groups(vec![group], None, want_existed).await
+    }
+
+    /// `T`'s collection id and indexes, the collection allocated if `allocate`, and the
+    /// catalog's "managed" mark written; `None` if it does not exist and `allocate` is
+    /// false. Cached per type after the first call.
+    async fn resolve<T: Indexed + Collection>(
+        &self,
+        allocate: bool,
+    ) -> Result<Option<(CollectionId, Arc<CollectionIndex>)>, StorageError> {
+        let ty = std::any::TypeId::of::<T>();
+        if let Some(hit) = self.resolved.pin().get(&ty) {
+            return Ok(Some(hit.clone()));
+        }
+        let coll = if allocate {
+            self.catalog
+                .id_for_encoded::<T>(crate::catalog::ValueEncoding::Json)
+                .await?
+        } else {
+            match self.catalog.lookup_for::<T>().await? {
+                Some(coll) => coll,
+                None => return Ok(None),
+            }
+        };
+        let index = self.field_indexes.collection(coll, &T::persisted_name());
+        if !index.is_marked() {
+            self.catalog.mark_indexed(&index.name).await?;
+            index.set_marked();
+        }
+        self.resolved.pin().insert(ty, (coll, index.clone()));
+        Ok(Some((coll, index)))
     }
 
     /// Every record of `T`'s collection `coll` as the next write will see it: the stored
@@ -3539,6 +3570,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             name: Arc::from(T::persisted_name()),
             spec: IndexSpec::of::<T>(),
             writes,
+            index: None,
         }
     }
 
@@ -3603,15 +3635,12 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         records: impl IntoIterator<Item = &'r T>,
         want_existed: bool,
     ) -> Result<Vec<Committed>, StorageError> {
-        let coll = self
-            .catalog
-            .id_for_encoded::<T>(crate::catalog::ValueEncoding::Json)
-            .await?;
+        let resolved = self.resolve::<T>(true).await?.expect("allocated");
         let writes = records
             .into_iter()
-            .map(|record| Self::put_write(coll, record))
+            .map(|record| Self::put_write(resolved.0, record))
             .collect::<Result<Vec<_>, _>>()?;
-        self.commit_one::<T>(coll, writes, want_existed).await
+        self.commit_one::<T>(resolved, writes, want_existed).await
     }
 
     /// Deletes the records stored under `ids` as one write.
@@ -3619,15 +3648,20 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         &self,
         ids: impl IntoIterator<Item = &'r T::Id>,
     ) -> Result<Vec<Committed>, StorageError> {
-        let Some(coll) = self.catalog.lookup_for::<T>().await? else {
+        let Some(resolved) = self.resolve::<T>(false).await? else {
             // The collection was never written, so neither was any record of it.
             return Ok(Vec::new());
         };
         let writes = ids
             .into_iter()
-            .map(|id| Ok(PendingWrite::new(encode_record_key(&[], coll, id)?, None)))
+            .map(|id| {
+                Ok(PendingWrite::new(
+                    encode_record_key(&[], resolved.0, id)?,
+                    None,
+                ))
+            })
             .collect::<Result<Vec<_>, StorageError>>()?;
-        self.commit_one::<T>(coll, writes, false).await
+        self.commit_one::<T>(resolved, writes, false).await
     }
 
     /// Start a transaction for atomic operations

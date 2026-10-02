@@ -112,8 +112,34 @@ pub enum WriteOp {
 }
 
 /// Resolves when a write submitted with [`StorageAdapter::submit_batch`] is acknowledged.
-pub type WriteAck =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StorageError>> + Send>>;
+/// `Done` (already acknowledged, as a synchronous adapter's always is) costs no allocation.
+pub enum WriteAck {
+    Done,
+    Pending(std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StorageError>> + Send>>),
+}
+
+impl WriteAck {
+    /// An acknowledgement still to come.
+    pub fn pending(
+        ack: impl std::future::Future<Output = Result<(), StorageError>> + Send + 'static,
+    ) -> Self {
+        Self::Pending(Box::pin(ack))
+    }
+}
+
+impl std::future::Future for WriteAck {
+    type Output = Result<(), StorageError>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match self.get_mut() {
+            WriteAck::Done => std::task::Poll::Ready(Ok(())),
+            WriteAck::Pending(ack) => ack.as_mut().poll(cx),
+        }
+    }
+}
 
 #[async_trait]
 pub trait StorageAdapter: Send + Sync + 'static {
@@ -287,6 +313,14 @@ pub trait StorageAdapter: Send + Sync + 'static {
     }
 
     async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
+        // One op (the common case) straight through the single-key call.
+        if ops.len() == 1 {
+            match &ops[0] {
+                WriteOp::Put { key, value } => self.put(key, value).await?,
+                WriteOp::Delete { key } => self.delete(key).await?,
+            }
+            return Ok(WriteAck::Done);
+        }
         let mut deletes = Vec::new();
         let mut puts = Vec::new();
         for op in ops {
@@ -316,7 +350,7 @@ pub trait StorageAdapter: Send + Sync + 'static {
                 .await?
             }
         }
-        Ok(Box::pin(std::future::ready(Ok(()))))
+        Ok(WriteAck::Done)
     }
 
     /// Optional: get changes since a specific offset/version.

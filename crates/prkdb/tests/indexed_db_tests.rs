@@ -644,7 +644,7 @@ impl StorageAdapter for Gate {
             self.inner.submit_batch(ops).await?.await?;
         }
         let barrier = self.barrier.clone();
-        Ok(Box::pin(async move {
+        Ok(WriteAck::pending(async move {
             if fail {
                 return Err(StorageError::WriteNotConfirmed("injected".into()));
             }
@@ -878,15 +878,15 @@ mod late_acks {
                         inner.submit_batch(ops).await.unwrap().await.unwrap();
                         landing.fetch_sub(1, Ordering::SeqCst);
                     });
-                    Ok(Box::pin(async {
+                    Ok(WriteAck::pending(async {
                         Err(StorageError::WriteNotConfirmed("timeout".into()))
                     }))
                 }
-                SLOW_ACK => Ok(Box::pin(async move {
+                SLOW_ACK => Ok(WriteAck::pending(async move {
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     inner.submit_batch(ops).await?.await
                 })),
-                _ => Ok(Box::pin(async move {
+                _ => Ok(WriteAck::pending(async move {
                     if delay > 0 {
                         tokio::time::sleep(Duration::from_millis(delay)).await;
                     }

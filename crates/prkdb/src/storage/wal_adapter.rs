@@ -1683,7 +1683,7 @@ impl StorageAdapter for WalStorageAdapter {
     ) -> Result<prkdb_types::storage::WriteAck, StorageError> {
         use prkdb_types::storage::WriteOp;
         if ops.is_empty() {
-            return Ok(Box::pin(std::future::ready(Ok(()))));
+            return Ok(prkdb_types::storage::WriteAck::Done);
         }
         // Held until the ack, as `put` holds it for its whole write.
         let guard = self.inner.transaction_barrier.clone().read_owned().await;
@@ -1711,7 +1711,7 @@ impl StorageAdapter for WalStorageAdapter {
         };
         let ack = self.enqueue(&batch, None).await?;
         let this = self.clone();
-        Ok(Box::pin(async move {
+        Ok(prkdb_types::storage::WriteAck::pending(async move {
             let _guard = guard;
             let loc = ack.await?;
             this.refresh_cache(batch.ops, loc).await;
