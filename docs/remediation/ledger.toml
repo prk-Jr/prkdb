@@ -155,6 +155,18 @@ regression_tests = ["test:crates/prkdb/tests/tripwires.rs::key04_secondary_index
 changes = ["759ffe7", "478e872", "53523fc", "0828175", "4f9a937", "1a20f53", "f5fbbb6", "231f971", "e3defae", "e55dc92", "bf59112", "38cd2e8"]
 
 [[finding]]
+id = "KEY-06"
+title = "Catalog returned a cached collection id without checking the value encoding; CollectionHandle and IndexedStorage of one type wrote incompatible records"
+area = "keys"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["task-2.17-external-review-2026-10-02"]
+evidence = ["crates/prkdb/src/catalog.rs:205-216", "crates/prkdb/src/catalog.rs:246-257"]
+regression_tests = ["test:crates/prkdb/tests/key_codec.rs::indexed_storage_cannot_write_a_collection_handle_collection", "test:crates/prkdb/tests/key_codec.rs::collection_handle_cannot_write_an_indexed_storage_collection"]
+changes = ["96c935e"]
+
+[[finding]]
 id = "KEY-05"
 title = "Multi-raft collection catalog is node-local; name-addressed records on multi-raft use raw name:id keys"
 area = "keys"
