@@ -13,6 +13,9 @@ bincode = { workspace = true, features = ["serde", "derive"] }
 # Error handling
 thiserror = { workspace = true }
 
+# Shared write payloads (`WriteOp`), zero-copy between the index layer and an adapter
+bytes = "1.5"
+
 # Async traits (user approved)
 async-trait = { workspace = true }
 

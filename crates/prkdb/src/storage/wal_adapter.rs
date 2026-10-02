@@ -1396,8 +1396,11 @@ impl StorageAdapter for WalStorageAdapter {
             ops: ops
                 .into_iter()
                 .map(|op| match op {
-                    WriteOp::Put { key, value } => BatchOp::Put { key, value },
-                    WriteOp::Delete { key } => BatchOp::Delete { key },
+                    WriteOp::Put { key, value } => BatchOp::Put {
+                        key: key.into(),
+                        value: value.into(),
+                    },
+                    WriteOp::Delete { key } => BatchOp::Delete { key: key.into() },
                 })
                 .collect(),
         };

@@ -2511,6 +2511,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "smallvec",
  "sqlx",
  "subtle",
  "sysinfo",
@@ -2753,6 +2754,7 @@ version = "0.6.0"
 dependencies = [
  "async-trait",
  "bincode",
+ "bytes",
  "chrono",
  "dashmap",
  "serde",

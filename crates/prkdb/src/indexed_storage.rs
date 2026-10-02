@@ -3248,7 +3248,7 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
                     let write = PendingWrite::new(
                         encode_key(&[], coll, &id)?,
                         Some(NextRecord {
-                            data: Arc::new(data),
+                            data: bytes::Bytes::from(data),
                             values: index_values,
                         }),
                     );
@@ -3486,8 +3486,17 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         writes: Vec<PendingWrite>,
         want_existed: bool,
     ) -> Result<Vec<Committed>, StorageError> {
-        let group = Self::group::<T>(coll, writes);
-        self.catalog.mark_indexed(&group.name).await?;
+        let index = self.field_indexes.collection(coll, &T::persisted_name());
+        if !index.is_marked() {
+            self.catalog.mark_indexed(&index.name).await?;
+            index.set_marked();
+        }
+        let group = CollectionWrites {
+            coll,
+            name: index.name.clone(),
+            spec: IndexSpec::of::<T>(),
+            writes,
+        };
         self.commit_groups(vec![group], None, want_existed).await
     }
 
@@ -3579,7 +3588,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         Ok(PendingWrite::new(
             encode_record_key(&[], coll, record.id())?,
             Some(NextRecord {
-                data: Arc::new(serde_json::to_vec(record).map_err(|e| {
+                data: bytes::Bytes::from(serde_json::to_vec(record).map_err(|e| {
                     StorageError::Serialization(format!("Failed to serialize record: {}", e))
                 })?),
                 values: index_values_of(record)?,

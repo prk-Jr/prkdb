@@ -102,8 +102,13 @@ impl WritePathHealth {
 /// One operation of [`StorageAdapter::submit_batch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteOp {
-    Put { key: Vec<u8>, value: Vec<u8> },
-    Delete { key: Vec<u8> },
+    Put {
+        key: bytes::Bytes,
+        value: bytes::Bytes,
+    },
+    Delete {
+        key: bytes::Bytes,
+    },
 }
 
 /// Resolves when a write submitted with [`StorageAdapter::submit_batch`] is acknowledged.
@@ -290,11 +295,26 @@ pub trait StorageAdapter: Send + Sync + 'static {
                 WriteOp::Delete { key } => deletes.push(key),
             }
         }
-        if !deletes.is_empty() {
-            self.delete_many(deletes).await?;
+        // One op through the single-key call: no copy into an owned batch.
+        match deletes.len() {
+            0 => {}
+            1 => self.delete(&deletes[0]).await?,
+            _ => {
+                self.delete_many(deletes.into_iter().map(Vec::from).collect())
+                    .await?
+            }
         }
-        if !puts.is_empty() {
-            self.put_batch(puts).await?;
+        match puts.len() {
+            0 => {}
+            1 => self.put(&puts[0].0, &puts[0].1).await?,
+            _ => {
+                self.put_batch(
+                    puts.into_iter()
+                        .map(|(k, v)| (Vec::from(k), Vec::from(v)))
+                        .collect(),
+                )
+                .await?
+            }
         }
         Ok(Box::pin(std::future::ready(Ok(()))))
     }

@@ -699,8 +699,8 @@ impl PrkDb {
             return self.put(&key, value).await;
         }
         let op = prkdb_types::storage::WriteOp::Put {
-            key,
-            value: value.to_vec(),
+            key: key.into(),
+            value: bytes::Bytes::copy_from_slice(value),
         };
         self.unindexed_collection_write(name, op, true).await
     }
@@ -767,7 +767,7 @@ impl PrkDb {
         if self.partition_manager.is_some() {
             return self.delete(&key).await;
         }
-        let op = prkdb_types::storage::WriteOp::Delete { key };
+        let op = prkdb_types::storage::WriteOp::Delete { key: key.into() };
         self.unindexed_collection_write(name, op, false).await
     }
 

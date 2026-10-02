@@ -391,7 +391,7 @@ impl StorageAdapter for CollectionPartitionedAdapter {
         let sizes: Vec<(Vec<u8>, u64)> = ops
             .iter()
             .filter_map(|op| match op {
-                WriteOp::Put { key, value } => Some((key.clone(), value.len() as u64)),
+                WriteOp::Put { key, value } => Some((key.to_vec(), value.len() as u64)),
                 WriteOp::Delete { .. } => None,
             })
             .collect();
