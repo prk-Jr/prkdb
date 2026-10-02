@@ -150,10 +150,13 @@ fn encode_simple_json(json: &[u8]) -> Option<Vec<u8>> {
 pub(crate) fn encode_query_value<V: Serialize + ?Sized>(
     value: &V,
 ) -> Result<Vec<u8>, StorageError> {
-    let value = serde_json::to_value(value).map_err(|e| {
+    // Indexed fields arrive as JSON bytes. Preserve that serialization boundary here:
+    // to_value widens f32 to f64, whereas to_vec emits its shortest f32 decimal.
+    // Using different boundaries makes even a query for the same 0.1f32 miss.
+    let json = serde_json::to_vec(value).map_err(|e| {
         StorageError::Serialization(format!("Failed to serialize query value: {e}"))
     })?;
-    Ok(encode_value(&value))
+    encode_json_value(&json)
 }
 
 /// The bytes every encoded string starting with `prefix` starts with.
@@ -1608,12 +1611,11 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
     }
     let mut ops = Vec::with_capacity(prepared.iter().map(|p| p.writes.len()).sum());
     for p in &prepared {
-        let indexed = !p.defs.is_empty();
-        for (write, existed) in p.writes.iter().zip(&p.existed) {
-            // A delete of a key known to hold nothing writes nothing; without indexes the
-            // key's state is not known, so the delete always goes out (ordered after any
-            // in-flight write to the key).
-            if write.next.is_none() && (*existed || !indexed) {
+        for write in &p.writes {
+            // Pending bytes are speculative: an earlier delete can be refused before
+            // admission. Always submit the tombstone, ordered after earlier writes,
+            // rather than acknowledge a deletion derived from an unconfirmed absence.
+            if write.next.is_none() {
                 ops.push(WriteOp::Delete {
                     key: write.pk.clone(),
                 });
@@ -1858,6 +1860,21 @@ mod tests {
         assert_eq!(
             encode_json_value(&serde_json::to_vec(&1.5f32).unwrap()).unwrap(),
             key(1.5f64)
+        );
+    }
+
+    #[test]
+    fn nonexact_f32_json_and_query_values_encode_alike() {
+        for value in [0.1f32, -0.1f32, f32::MIN_POSITIVE, f32::MAX] {
+            assert_eq!(
+                encode_json_value(&serde_json::to_vec(&value).unwrap()).unwrap(),
+                key(value),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            encode_json_value(&serde_json::to_vec(&vec![0.1f32]).unwrap()).unwrap(),
+            key(vec![0.1f32])
         );
     }
 

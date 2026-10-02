@@ -1116,3 +1116,197 @@ async fn every_indexed_write_is_one_wal_frame() {
         .unwrap();
     one_frame("delete_where", frames());
 }
+
+/// Refuses one selected batch before admission, after its caller registered the write.
+/// Explicit polling holds its successor at the per-key submission barrier.
+struct RefuseDelete {
+    inner: InMemoryAdapter,
+    refuse_next: AtomicBool,
+    entered: AtomicBool,
+    release: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl StorageAdapter for RefuseDelete {
+    async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.get(key).await
+    }
+    async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+        self.inner.put(key, value).await
+    }
+    async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+        self.inner.delete(key).await
+    }
+    async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+        self.inner.scan_prefix(prefix).await
+    }
+    fn allocation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.inner.allocation_lock()
+    }
+    async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
+        if self.refuse_next.swap(false, Ordering::SeqCst) {
+            self.entered.store(true, Ordering::SeqCst);
+            self.release.acquire().await.unwrap().forget();
+            return Err(StorageError::WriteBackpressure(
+                "injected before admission".into(),
+            ));
+        }
+        self.inner.submit_batch(ops).await
+    }
+}
+
+#[tokio::test]
+async fn a_refused_pending_delete_does_not_skip_its_acknowledged_successor() {
+    let adapter = Arc::new(RefuseDelete {
+        inner: InMemoryAdapter::new(),
+        refuse_next: AtomicBool::new(false),
+        entered: AtomicBool::new(false),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let db = IndexedStorage::new(adapter.clone());
+    let original = acct(1, "r", "held@x");
+    db.insert(&original).await.unwrap();
+    adapter.refuse_next.store(true, Ordering::SeqCst);
+    let first = db.delete(&original);
+    tokio::pin!(first);
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(adapter.entered.load(Ordering::SeqCst));
+    let second = db.delete(&original);
+    tokio::pin!(second);
+    assert!(
+        futures::poll!(&mut second).is_pending(),
+        "successor waits for predecessor submission"
+    );
+    adapter.release.add_permits(1);
+    let (refused, deleted) = tokio::join!(first, second);
+    assert!(matches!(refused, Err(StorageError::WriteBackpressure(_))));
+    deleted.unwrap();
+    assert!(
+        db.get::<Account>(&1).await.unwrap().is_none(),
+        "acknowledged delete must remove the stored record"
+    );
+    db.insert(&acct(2, "r", "held@x")).await.unwrap();
+    assert_eq!(
+        db.query_by::<Account>("email", &"held@x").await.unwrap(),
+        vec![acct(2, "r", "held@x")]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_pending_delete_does_not_break_a_transaction_unique_transfer() {
+    let adapter = Arc::new(RefuseDelete {
+        inner: InMemoryAdapter::new(),
+        refuse_next: AtomicBool::new(false),
+        entered: AtomicBool::new(false),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let db = IndexedStorage::new(adapter.clone());
+    let original = acct(1, "r", "held@x");
+    db.insert(&original).await.unwrap();
+    adapter.refuse_next.store(true, Ordering::SeqCst);
+    let first = db.delete(&original);
+    tokio::pin!(first);
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(adapter.entered.load(Ordering::SeqCst));
+    let mut tx = db.transaction();
+    tx.delete(&original).unwrap();
+    tx.insert(&acct(2, "r", "held@x")).unwrap();
+    let transfer = tx.commit();
+    tokio::pin!(transfer);
+    assert!(futures::poll!(&mut transfer).is_pending());
+    adapter.release.add_permits(1);
+    let (refused, transferred) = tokio::join!(first, transfer);
+    assert!(matches!(refused, Err(StorageError::WriteBackpressure(_))));
+    transferred.unwrap();
+    assert!(
+        db.get::<Account>(&1).await.unwrap().is_none(),
+        "unique transfer must remove its old owner"
+    );
+    assert_eq!(
+        db.query_by::<Account>("email", &"held@x").await.unwrap(),
+        vec![acct(2, "r", "held@x")]
+    );
+    assert_eq!(db.count::<Account>().await.unwrap(), 1);
+}
+
+#[derive(Collection, Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct FloatReading {
+    #[id]
+    id: u64,
+    #[index]
+    value: f32,
+}
+
+#[tokio::test]
+async fn nonexact_f32_queries_find_the_same_stored_value() {
+    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    let record = FloatReading { id: 1, value: 0.1 };
+    db.insert(&record).await.unwrap();
+    assert_eq!(
+        db.query_by::<FloatReading>("value", &0.1f32).await.unwrap(),
+        vec![record.clone()]
+    );
+    assert_eq!(
+        db.query_range::<FloatReading>("value", &0.1f32, &0.2f32)
+            .await
+            .unwrap(),
+        vec![record]
+    );
+}
+
+#[tokio::test]
+async fn an_update_does_not_read_bytes_from_a_refused_pending_put() {
+    let adapter = Arc::new(RefuseDelete {
+        inner: InMemoryAdapter::new(),
+        refuse_next: AtomicBool::new(false),
+        entered: AtomicBool::new(false),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let db = IndexedStorage::new(adapter.clone());
+    let original = acct(1, "committed", "held@x");
+    db.insert(&original).await.unwrap();
+    let refused_record = acct(1, "never-admitted", "held@x");
+    adapter.refuse_next.store(true, Ordering::SeqCst);
+    let first = db.upsert(&refused_record);
+    tokio::pin!(first);
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(adapter.entered.load(Ordering::SeqCst));
+    let update = db.update::<Account, _>(&1, |record| record.role.push('!'));
+    tokio::pin!(update);
+    assert!(futures::poll!(&mut update).is_pending());
+    adapter.release.add_permits(1);
+    let (refused, updated) = tokio::join!(first, update);
+    assert!(matches!(refused, Err(StorageError::WriteBackpressure(_))));
+    assert_eq!(
+        updated.unwrap(),
+        Some(acct(1, "committed!", "held@x")),
+        "a mutation refused before admission cannot affect a later acknowledged read-modify-write"
+    );
+}
+
+#[tokio::test]
+async fn nonexact_f32_queries_find_records_after_reopen() {
+    let dir = tempdir().unwrap();
+    let record = FloatReading { id: 1, value: 0.1 };
+    {
+        let storage = Arc::new(WalStorageAdapter::new(wal(dir.path())).unwrap());
+        let db = IndexedStorage::new(storage.clone());
+        db.insert(&record).await.unwrap();
+        storage.flush().await.unwrap();
+    }
+    let db = IndexedStorage::new(Arc::new(
+        WalStorageAdapter::open_async(wal(dir.path()))
+            .await
+            .unwrap(),
+    ));
+    assert_eq!(
+        db.query_by::<FloatReading>("value", &0.1f32).await.unwrap(),
+        vec![record.clone()]
+    );
+    assert_eq!(
+        db.query_range_lockfree::<FloatReading>("value", &0.1f32, &0.1f32)
+            .await
+            .unwrap(),
+        vec![record]
+    );
+}
