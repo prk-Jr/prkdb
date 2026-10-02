@@ -79,7 +79,7 @@
 use crate::catalog::Catalog;
 use crate::index_maintenance::{
     self as im, encode_query_value, encode_string_prefix, index_values_of, CollectionIndex,
-    CollectionWrites, Committed, IndexRegistry, IndexSpec, IndexValues, NextRecord, PendingWrite,
+    CollectionWrites, IndexRegistry, IndexSpec, IndexValues, NextRecord, PendingWrite,
 };
 use crate::keys::{collection_prefix, encode_id, encode_key, encode_record_key, CollectionId};
 use crate::storage::WalStorageAdapter;
@@ -3233,7 +3233,7 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
     /// concurrent readers is still TXN-02's (Phase 3).
     pub async fn commit(mut self) -> Result<usize, StorageError> {
         let count = self.operations.len();
-        let mut groups: Vec<CollectionWrites> = Vec::new();
+        let mut groups: im::Groups = smallvec::SmallVec::new();
         for op in self.operations.drain(..) {
             let (collection, coll, spec, write) = match op {
                 TxOperation::Insert {
@@ -3276,7 +3276,7 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
                     coll,
                     name: Arc::from(collection),
                     spec,
-                    writes: vec![write],
+                    writes: smallvec::smallvec![write],
                     index: None,
                 }),
             }
@@ -3488,9 +3488,9 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     async fn commit_one<T: Indexed + Collection>(
         &self,
         (coll, index): (CollectionId, Arc<CollectionIndex>),
-        writes: Vec<PendingWrite>,
+        writes: im::Writes,
         want_existed: bool,
-    ) -> Result<Vec<Committed>, StorageError> {
+    ) -> Result<im::CommittedList, StorageError> {
         let group = CollectionWrites {
             coll,
             name: index.name.clone(),
@@ -3498,7 +3498,8 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             writes,
             index: Some(index),
         };
-        self.commit_groups(vec![group], None, want_existed).await
+        self.commit_groups(smallvec::smallvec![group], None, want_existed)
+            .await
     }
 
     /// `T`'s collection id and indexes, the collection allocated if `allocate`, and the
@@ -3561,10 +3562,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             .collect()
     }
 
-    fn group<T: Indexed + Collection>(
-        coll: CollectionId,
-        writes: Vec<PendingWrite>,
-    ) -> CollectionWrites {
+    fn group<T: Indexed + Collection>(coll: CollectionId, writes: im::Writes) -> CollectionWrites {
         CollectionWrites {
             coll,
             name: Arc::from(T::persisted_name()),
@@ -3580,10 +3578,10 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     /// or deleted record.
     async fn commit_groups(
         &self,
-        groups: Vec<CollectionWrites>,
+        groups: im::Groups,
         held: Option<im::Exclusive>,
         want_existed: bool,
-    ) -> Result<Vec<Committed>, StorageError> {
+    ) -> Result<im::CommittedList, StorageError> {
         let done = im::commit(
             self.storage.clone(),
             &self.field_indexes,
@@ -3634,12 +3632,12 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         &self,
         records: impl IntoIterator<Item = &'r T>,
         want_existed: bool,
-    ) -> Result<Vec<Committed>, StorageError> {
+    ) -> Result<im::CommittedList, StorageError> {
         let resolved = self.resolve::<T>(true).await?.expect("allocated");
         let writes = records
             .into_iter()
             .map(|record| Self::put_write(resolved.0, record))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<im::Writes, _>>()?;
         self.commit_one::<T>(resolved, writes, want_existed).await
     }
 
@@ -3647,10 +3645,10 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     async fn delete_ids<'r, T: Indexed + Collection + 'r>(
         &self,
         ids: impl IntoIterator<Item = &'r T::Id>,
-    ) -> Result<Vec<Committed>, StorageError> {
+    ) -> Result<im::CommittedList, StorageError> {
         let Some(resolved) = self.resolve::<T>(false).await? else {
             // The collection was never written, so neither was any record of it.
-            return Ok(Vec::new());
+            return Ok(im::CommittedList::new());
         };
         let writes = ids
             .into_iter()
@@ -3660,7 +3658,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
                     None,
                 ))
             })
-            .collect::<Result<Vec<_>, StorageError>>()?;
+            .collect::<Result<im::Writes, StorageError>>()?;
         self.commit_one::<T>(resolved, writes, false).await
     }
 
@@ -5059,8 +5057,12 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             .map_err(|e| StorageError::Deserialization(format!("Failed to deserialize: {}", e)))?;
         update_fn(&mut record);
         let write = Self::put_write(coll, &record)?;
-        self.commit_groups(vec![Self::group::<T>(coll, vec![write])], Some(held), false)
-            .await?;
+        self.commit_groups(
+            smallvec::smallvec![Self::group::<T>(coll, smallvec::smallvec![write])],
+            Some(held),
+            false,
+        )
+        .await?;
         Ok(Some(record))
     }
 
@@ -6113,7 +6115,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         };
         // Select and delete as one write, with no other write registering in between.
         let held = self.hold_collection::<T>(coll).await?;
-        let writes: Vec<PendingWrite> = self
+        let writes: im::Writes = self
             .scan_held::<T>(&held, coll)
             .await?
             .into_iter()
@@ -6122,8 +6124,12 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             .collect();
         let count = writes.len();
         if count > 0 {
-            self.commit_groups(vec![Self::group::<T>(coll, writes)], Some(held), false)
-                .await?;
+            self.commit_groups(
+                smallvec::smallvec![Self::group::<T>(coll, writes)],
+                Some(held),
+                false,
+            )
+            .await?;
         }
         Ok(count)
     }
@@ -6222,7 +6228,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         };
         // Select, change and write as one write, with no other write registering between.
         let held = self.hold_collection::<T>(coll).await?;
-        let mut writes = Vec::new();
+        let mut writes = im::Writes::new();
         for (_, mut record) in self.scan_held::<T>(&held, coll).await? {
             if predicate(&record) {
                 update_fn(&mut record);
@@ -6231,8 +6237,12 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         }
         let count = writes.len();
         if count > 0 {
-            self.commit_groups(vec![Self::group::<T>(coll, writes)], Some(held), false)
-                .await?;
+            self.commit_groups(
+                smallvec::smallvec![Self::group::<T>(coll, writes)],
+                Some(held),
+                false,
+            )
+            .await?;
         }
         Ok(count)
     }
