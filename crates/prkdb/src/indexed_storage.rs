@@ -3518,7 +3518,11 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
                 .id_for_encoded::<T>(crate::catalog::ValueEncoding::Json)
                 .await?
         } else {
-            match self.catalog.lookup_for::<T>().await? {
+            match self
+                .catalog
+                .lookup_for_encoded::<T>(crate::catalog::ValueEncoding::Json)
+                .await?
+            {
                 Some(coll) => coll,
                 None => return Ok(None),
             }

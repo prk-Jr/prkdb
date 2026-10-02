@@ -58,7 +58,7 @@ type TypeRegistry = DashMap<(Vec<u8>, String), (TypeId, &'static str)>;
 
 /// How the API that allocated a collection encodes its values, recorded in the forward
 /// entry so another API can refuse to write values the owner cannot read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ValueEncoding {
     /// Allocated by an API that does not say (the routing API, `Catalog::id_for`).
@@ -70,6 +70,14 @@ pub enum ValueEncoding {
 }
 
 impl ValueEncoding {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unspecified",
+            Self::Json => "JSON (IndexedStorage, HTTP, CLI)",
+            Self::Bincode => "bincode (CollectionHandle)",
+        }
+    }
+
     fn from_byte(byte: u8) -> Result<Self, StorageError> {
         match byte {
             0 => Ok(Self::Unspecified),
@@ -145,7 +153,7 @@ pub struct Catalog {
     names: DashMap<CollectionId, String>,
     /// Ids already resolved for a type in this catalog: the typed hot path (one
     /// `TypeId` hash, no name hashing, no registry check after the first use).
-    typed: DashMap<TypeId, CollectionId>,
+    typed: DashMap<(TypeId, ValueEncoding), CollectionId>,
     /// Forward entries already read (they never change once written).
     records: DashMap<String, CollectionRecord>,
     /// Names known to carry the `catalog/indexed/` mark (it is never removed).
@@ -212,10 +220,26 @@ impl Catalog {
         &self,
         encoding: ValueEncoding,
     ) -> Result<CollectionId, StorageError> {
-        if let Some(id) = self.typed.get(&TypeId::of::<C>()) {
+        if let Some(id) = self.typed.get(&(TypeId::of::<C>(), encoding)) {
             return Ok(*id);
         }
         self.id_for_type(
+            CollectionType::of::<C>().with_encoding(encoding),
+            &C::persisted_name(),
+        )
+        .await
+    }
+
+    /// As [`Self::lookup_for`], refusing a collection whose recorded value encoding is not
+    /// `encoding` (as [`Self::id_for_encoded`] does).
+    pub(crate) async fn lookup_for_encoded<C: Collection>(
+        &self,
+        encoding: ValueEncoding,
+    ) -> Result<Option<CollectionId>, StorageError> {
+        if let Some(id) = self.typed.get(&(TypeId::of::<C>(), encoding)) {
+            return Ok(Some(*id));
+        }
+        self.lookup_type(
             CollectionType::of::<C>().with_encoding(encoding),
             &C::persisted_name(),
         )
@@ -226,7 +250,10 @@ impl Catalog {
     /// name another type already resolved over this storage (module docs).
     pub async fn id_for<C: Collection>(&self) -> Result<CollectionId, StorageError> {
         // Hot path first: no persisted-name computation (an allocation for manual impls).
-        if let Some(id) = self.typed.get(&TypeId::of::<C>()) {
+        if let Some(id) = self
+            .typed
+            .get(&(TypeId::of::<C>(), ValueEncoding::Unspecified))
+        {
             return Ok(*id);
         }
         self.id_for_type(CollectionType::of::<C>(), &C::persisted_name())
@@ -235,7 +262,10 @@ impl Catalog {
 
     /// As [`Self::id_for`], without allocating: `None` if `C` was never written.
     pub async fn lookup_for<C: Collection>(&self) -> Result<Option<CollectionId>, StorageError> {
-        if let Some(id) = self.typed.get(&TypeId::of::<C>()) {
+        if let Some(id) = self
+            .typed
+            .get(&(TypeId::of::<C>(), ValueEncoding::Unspecified))
+        {
             return Ok(Some(*id));
         }
         self.lookup_type(CollectionType::of::<C>(), &C::persisted_name())
@@ -247,13 +277,14 @@ impl Catalog {
         ty: CollectionType,
         name: &str,
     ) -> Result<CollectionId, StorageError> {
-        if let Some(id) = self.typed.get(&ty.id) {
+        if let Some(id) = self.typed.get(&(ty.id, ty.encoding)) {
             return Ok(*id);
         }
         self.claim(ty, name)?;
         let id = self.allocate(name, ty.name, ty.encoding).await?;
         self.check_recorded_type(ty, name).await?;
-        self.typed.insert(ty.id, id);
+        self.check_encoding(name, ty.encoding).await?;
+        self.typed.insert((ty.id, ty.encoding), id);
         Ok(id)
     }
 
@@ -262,7 +293,7 @@ impl Catalog {
         ty: CollectionType,
         name: &str,
     ) -> Result<Option<CollectionId>, StorageError> {
-        if let Some(id) = self.typed.get(&ty.id) {
+        if let Some(id) = self.typed.get(&(ty.id, ty.encoding)) {
             return Ok(Some(*id));
         }
         self.claim(ty, name)?;
@@ -270,8 +301,42 @@ impl Catalog {
             return Ok(None);
         };
         self.check_recorded_type(ty, name).await?;
-        self.typed.insert(ty.id, id);
+        self.check_encoding(name, ty.encoding).await?;
+        self.typed.insert((ty.id, ty.encoding), id);
         Ok(Some(id))
+    }
+
+    /// Refuses `requested` if the collection's persisted entry records a different value
+    /// encoding (KEY-06): the entry is authoritative, across catalogs, APIs and reopens, so
+    /// `CollectionHandle` (bincode) and `IndexedStorage` (JSON) of one type cannot both
+    /// write its records. An unspecified side (a name-based allocation, or a caller that
+    /// does not say) is not checked.
+    async fn check_encoding(
+        &self,
+        name: &str,
+        requested: ValueEncoding,
+    ) -> Result<(), StorageError> {
+        if requested == ValueEncoding::Unspecified {
+            return Ok(());
+        }
+        let Some(record) = self.recorded(name).await? else {
+            return Ok(());
+        };
+        if record.encoding == ValueEncoding::Unspecified || record.encoding == requested {
+            return Ok(());
+        }
+        let owner = if record.type_name.is_empty() {
+            "the name-based API".to_string()
+        } else {
+            format!("type {}", record.type_name)
+        };
+        Err(StorageError::Validation(format!(
+            "collection {name} stores {} values (allocated by {owner}); this API writes {} \
+             values, which the owner could not read. Use one API per collection, or pin a \
+             different name with #[collection(name = \"...\")]",
+            record.encoding.describe(),
+            requested.describe()
+        )))
     }
 
     /// Claims `name` (in this namespace, over this storage) for `ty`, or refuses if a
