@@ -580,6 +580,8 @@ struct Pending {
     data: Option<bytes::Bytes>,
     submitted: Arc<Submitted>,
     count: usize,
+    /// One of them deletes the key (so the last to finish drops any deletion marker).
+    deletes: bool,
 }
 
 /// Set once a registered write has been submitted to storage (its log position fixed), or
@@ -963,8 +965,10 @@ impl CollectionIndex {
             if let Some(pending) = keys.pending.get_mut(&write.pk) {
                 pending.count -= 1;
                 if pending.count == 0 {
+                    let deletes = pending.deletes;
                     keys.pending.remove(&write.pk);
-                    if matches!(keys.records.get(&write.pk), Some((_, None))) {
+                    // Only a delete leaves a deletion marker to drop.
+                    if deletes && matches!(keys.records.get(&write.pk), Some((_, None))) {
                         keys.records.remove(&write.pk);
                     }
                 }
@@ -988,9 +992,12 @@ impl CollectionIndex {
         next: Option<IndexValues>,
         unique: &impl Fn(&str) -> bool,
     ) {
+        use std::collections::hash_map::Entry as MapEntry;
         let next_values = next.as_deref().unwrap_or_default();
-        let prior = match keys.records.get_mut(pk) {
-            Some((applied, _)) if *applied > seq => {
+        // One hash for the read and the write of the key's record.
+        let mut record = keys.records.entry(pk.clone());
+        let prior = match &mut record {
+            MapEntry::Occupied(o) if o.get().0 > seq => {
                 // Superseded: only the claims go.
                 for (field, value) in next_values.iter().filter(|(f, _)| unique(f)) {
                     self.values[self.value_shard(field, value)]
@@ -999,11 +1006,8 @@ impl CollectionIndex {
                 }
                 return;
             }
-            Some((applied, values)) => {
-                *applied = seq;
-                values.take().unwrap_or_default()
-            }
-            None => Vec::new(),
+            MapEntry::Occupied(o) => o.get_mut().1.take().unwrap_or_default(),
+            MapEntry::Vacant(_) => Vec::new(),
         };
         for (field, value) in prior.iter().filter(|e| !next_values.contains(e)) {
             self.values[self.value_shard(field, value)]
@@ -1023,7 +1027,14 @@ impl CollectionIndex {
                 }
             }
         }
-        keys.records.insert(pk.clone(), (seq, next));
+        match record {
+            MapEntry::Occupied(mut o) => {
+                o.insert((seq, next));
+            }
+            MapEntry::Vacant(v) => {
+                v.insert((seq, next));
+            }
+        }
     }
 }
 
@@ -1315,12 +1326,19 @@ impl PendingWrite {
     }
 }
 
+/// A commit's writes to one collection; one, usually, kept on the stack.
+pub(crate) type Writes = SmallVec<[PendingWrite; 1]>;
+/// A commit's collections; one, usually.
+pub(crate) type Groups = SmallVec<[CollectionWrites; 1]>;
+/// What a commit did, per key; one, usually.
+pub(crate) type CommittedList = SmallVec<[Committed; 1]>;
+
 /// The writes to one collection.
 pub(crate) struct CollectionWrites {
     pub(crate) coll: CollectionId,
     pub(crate) name: Arc<str>,
     pub(crate) spec: IndexSpec,
-    pub(crate) writes: Vec<PendingWrite>,
+    pub(crate) writes: Writes,
     /// The collection's indexes, if the caller has them (saves a registry lookup).
     pub(crate) index: Option<Arc<CollectionIndex>>,
 }
@@ -1342,7 +1360,7 @@ struct Prepared {
     index: Arc<CollectionIndex>,
     name: Arc<str>,
     defs: &'static [IndexDef],
-    writes: Vec<PendingWrite>,
+    writes: Writes,
     existed: SmallVec<[bool; 4]>,
     seq: u64,
 }
@@ -1406,10 +1424,10 @@ fn shards_of(index: &CollectionIndex, group: &CollectionWrites) -> (Shards, Shar
 pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
     storage: Arc<S>,
     registry: &IndexRegistry,
-    mut groups: Vec<CollectionWrites>,
+    mut groups: Groups,
     held: Option<Exclusive>,
     want_existed: bool,
-) -> Result<Vec<Committed>, StorageError> {
+) -> Result<CommittedList, StorageError> {
     if groups.len() > 1 {
         groups.sort_by_key(|g| g.coll);
     }
@@ -1493,26 +1511,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
             .zip(&shards)
             .map(|(i, (_, v))| lock_all(&i.values, v))
             .collect();
-        let mut existed: PerGroup<SmallVec<[bool; 4]>> = SmallVec::new();
         for (g, group) in groups.iter().enumerate() {
-            let indexed = !group.spec.defs.is_empty();
-            existed.push(
-                group
-                    .writes
-                    .iter()
-                    .enumerate()
-                    .map(|(w, write)| {
-                        let keys = guard_for(&mut key_guards[g], write.shard);
-                        match keys.pending.get(&write.pk) {
-                            Some(pending) => pending.data.is_some(),
-                            None if indexed => {
-                                matches!(keys.records.get(&write.pk), Some((_, Some(_))))
-                            }
-                            None => stored[g].as_ref().is_none_or(|s| s[w]),
-                        }
-                    })
-                    .collect(),
-            );
             check_unique(
                 &indexes[g],
                 &group.name,
@@ -1522,31 +1521,45 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
             )?;
         }
         let mut seqs: PerGroup<u64> = SmallVec::new();
+        let mut existed: PerGroup<SmallVec<[bool; 4]>> = SmallVec::new();
         for (g, group) in groups.iter().enumerate() {
             let index = &indexes[g];
+            let indexed = !group.spec.defs.is_empty();
             let seq = index.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            for write in &group.writes {
-                let keys = guard_for(&mut key_guards[g], write.shard);
+            let mut group_existed = SmallVec::new();
+            for (w, write) in group.writes.iter().enumerate() {
+                let KeyShard { pending, records } = guard_for(&mut key_guards[g], write.shard);
                 let data = write.next.as_ref().map(|n| n.data.clone());
-                match keys.pending.get_mut(&write.pk) {
-                    Some(pending) => {
+                // One hash: whether the key holds a record (an in-flight write to it
+                // first, then the indexes) and its registration.
+                let held = match pending.entry(write.pk.clone()) {
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        let pending = o.get_mut();
+                        let held = pending.data.is_some();
                         priors.push(std::mem::replace(&mut pending.submitted, submitted.clone()));
                         pending.seq = seq;
+                        pending.deletes |= data.is_none();
                         pending.data = data;
                         pending.count += 1;
+                        held
                     }
-                    None => {
-                        keys.pending.insert(
-                            write.pk.clone(),
-                            Pending {
-                                seq,
-                                data,
-                                submitted: submitted.clone(),
-                                count: 1,
-                            },
-                        );
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        let held = if indexed {
+                            matches!(records.get(&write.pk), Some((_, Some(_))))
+                        } else {
+                            stored[g].as_ref().is_none_or(|s| s[w])
+                        };
+                        v.insert(Pending {
+                            seq,
+                            deletes: data.is_none(),
+                            data,
+                            submitted: submitted.clone(),
+                            count: 1,
+                        });
+                        held
                     }
-                }
+                };
+                group_existed.push(held);
                 for (field, value) in unique_values(group.spec.defs, write) {
                     guard_for(&mut value_guards[g], index.value_shard(field, value))
                         .claim(field, value, &write.pk);
@@ -1554,6 +1567,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
             }
             index.in_flight.fetch_add(1, Ordering::SeqCst);
             seqs.push(seq);
+            existed.push(group_existed);
         }
         break (existed, seqs);
     };
@@ -1641,7 +1655,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
     })
     .await?;
 
-    let mut done = Vec::with_capacity(prepared.iter().map(|p| p.writes.len()).sum());
+    let mut done: CommittedList = SmallVec::new();
     for p in prepared {
         for (write, existed) in p.writes.into_iter().zip(p.existed) {
             done.push(Committed {
@@ -1668,9 +1682,9 @@ fn unique_values<'w>(
     })
 }
 
-fn last_write_per_key(writes: Vec<PendingWrite>) -> Vec<PendingWrite> {
+fn last_write_per_key(writes: Writes) -> Writes {
     let mut slot: HashMap<Pk, usize> = HashMap::with_capacity(writes.len());
-    let mut out: Vec<PendingWrite> = Vec::with_capacity(writes.len());
+    let mut out: Writes = SmallVec::with_capacity(writes.len());
     for write in writes {
         match slot.get(&write.pk) {
             Some(&i) => out[i] = write,
