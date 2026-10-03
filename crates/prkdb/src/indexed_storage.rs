@@ -3149,9 +3149,10 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
     pub fn insert<T: Indexed + Collection>(&mut self, record: &T) -> Result<(), StorageError> {
         let collection_name = T::persisted_name();
         let id = encode_id(record.id())?;
-        let data = serde_json::to_vec(record).map_err(|e| {
+        let mut data = serde_json::to_vec(record).map_err(|e| {
             StorageError::Serialization(format!("Failed to serialize record: {}", e))
         })?;
+        data.shrink_to_fit();
 
         self.operations.push(TxOperation::Insert {
             collection: collection_name.into_owned(),
@@ -3437,8 +3438,14 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         loop {
             // `None`: a failed write dropped the indexes since they were loaded; load them
             // again rather than answer from an empty index.
-            if let Some(keys) = index.read(|fields| (f.take().expect("read once"))(fields)) {
-                return Ok((Some(index), keys));
+            if let Some(keys) = index.read(|fields| {
+                f.take()
+                    .ok_or_else(|| {
+                        StorageError::Internal("index query callback was already consumed".into())
+                    })
+                    .map(|f| f(fields))
+            }) {
+                return Ok((Some(index), keys?));
             }
             self.field_index::<T>().await?;
         }
@@ -3619,7 +3626,11 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
                         data: c
                             .data
                             .as_ref()
-                            .expect("event eligibility retained the payload")
+                            .ok_or_else(|| {
+                                StorageError::Internal(
+                                    "acknowledged insertion has no retained event payload".into(),
+                                )
+                            })?
                             .to_vec(),
                     },
                     im::WriteKind::Delete if c.existed => ChangeEvent::Deleted {
@@ -3638,12 +3649,15 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         coll: CollectionId,
         record: &T,
     ) -> Result<PendingWrite, StorageError> {
+        let mut data = serde_json::to_vec(record).map_err(|e| {
+            StorageError::Serialization(format!("Failed to serialize record: {}", e))
+        })?;
+        // Normalize once before either Retain or Transfer owns serializer bytes.
+        data.shrink_to_fit();
         Ok(PendingWrite::new(
             encode_record_key(&[], coll, record.id())?,
             Some(NextRecord {
-                data: bytes::Bytes::from(serde_json::to_vec(record).map_err(|e| {
-                    StorageError::Serialization(format!("Failed to serialize record: {}", e))
-                })?),
+                data: bytes::Bytes::from(data),
                 values: index_values_of(record)?,
             }),
         ))
@@ -3656,7 +3670,11 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         records: impl IntoIterator<Item = &'r T>,
         want_existed: bool,
     ) -> Result<im::CommittedList, StorageError> {
-        let resolved = self.resolve::<T>(true).await?.expect("allocated");
+        let resolved = self.resolve::<T>(true).await?.ok_or_else(|| {
+            StorageError::Internal(
+                "allocating indexed collection lookup returned no collection".into(),
+            )
+        })?;
         let writes = records
             .into_iter()
             .map(|record| Self::put_write(resolved.0, record))
@@ -4799,7 +4817,11 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     where
         T: Indexed + Collection + prkdb_types::Timestamped,
     {
-        let (coll, index) = self.resolve::<T>(true).await?.expect("allocated");
+        let (coll, index) = self.resolve::<T>(true).await?.ok_or_else(|| {
+            StorageError::Internal(
+                "allocating indexed collection lookup returned no collection".into(),
+            )
+        })?;
         let pk = encode_record_key(&[], coll, record.id())?;
         let held = im::reserve(
             &*self.storage,
@@ -6990,6 +7012,29 @@ mod tests {
         pub role: Role,
         #[index(unique)]
         pub email: String,
+    }
+
+    #[test]
+    fn put_write_compacts_payload_capacity_before_retention_policy_selection() {
+        for len in [0, 128, 1024, 8192] {
+            let record = TestUser {
+                id: "1".into(),
+                role: Role::User,
+                email: "x".repeat(len),
+            };
+            let write = IndexedStorage::<crate::storage::InMemoryAdapter>::put_write(
+                CollectionId(1),
+                &record,
+            )
+            .unwrap();
+            let data: Vec<u8> = write.next.unwrap().data.into();
+            assert_eq!(data, serde_json::to_vec(&record).unwrap());
+            assert_eq!(
+                data.capacity(),
+                data.len(),
+                "input payload must be compact before Retain/Transfer selection"
+            );
+        }
     }
 
     async fn create_test_storage() -> (tempfile::TempDir, Arc<WalStorageAdapter>) {

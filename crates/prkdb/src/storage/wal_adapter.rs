@@ -101,7 +101,7 @@ impl WalStorageAdapterBuilder {
 #[cfg(test)]
 pub(crate) mod fault_injection {
     use prkdb_core::vfs::{LockGuard, OpenMode, Vfs, VfsFile};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -207,11 +207,43 @@ pub(crate) mod fault_injection {
         disarm(Fault::WriterStall, dir);
     }
 
+    fn writer_entries() -> &'static Mutex<HashMap<PathBuf, std::sync::mpsc::Sender<()>>> {
+        static ENTRIES: OnceLock<Mutex<HashMap<PathBuf, std::sync::mpsc::Sender<()>>>> =
+            OnceLock::new();
+        ENTRIES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn barrier_entries() -> &'static Mutex<HashMap<PathBuf, tokio::sync::oneshot::Sender<()>>> {
+        static ENTRIES: OnceLock<Mutex<HashMap<PathBuf, tokio::sync::oneshot::Sender<()>>>> =
+            OnceLock::new();
+        ENTRIES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn observe_barrier(dir: &Path) -> tokio::sync::oneshot::Receiver<()> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        barrier_entries()
+            .lock()
+            .unwrap()
+            .insert(dir.to_owned(), sender);
+        receiver
+    }
+
+    pub fn barrier_entered(dir: &Path) {
+        if let Some(sender) = barrier_entries().lock().unwrap().remove(dir) {
+            let _ = sender.send(());
+        }
+    }
+
     /// Blocks while a stall is armed for `dir`.
     fn wait_while_stalled(dir: &Path) {
         let stalled = registry(Fault::WriterStall)
             .lock()
             .expect("fault registry lock");
+        if stalled.contains(dir) {
+            if let Some(sender) = writer_entries().lock().unwrap().remove(dir) {
+                let _ = sender.send(());
+            }
+        }
         let _released = stall_cleared()
             .wait_while(stalled, |set| set.contains(dir))
             .expect("fault registry lock");
@@ -222,6 +254,15 @@ pub(crate) mod fault_injection {
     pub struct StallGuard(PathBuf);
 
     impl StallGuard {
+        pub fn new_observed(dir: &Path) -> (Self, std::sync::mpsc::Receiver<()>) {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            writer_entries()
+                .lock()
+                .unwrap()
+                .insert(dir.to_owned(), sender);
+            (Self::new(dir), receiver)
+        }
+
         pub fn new(dir: impl Into<PathBuf>) -> Self {
             let dir = dir.into();
             stall_writer_at(dir.clone());
@@ -232,6 +273,8 @@ pub(crate) mod fault_injection {
     impl Drop for StallGuard {
         fn drop(&mut self) {
             clear_writer_stall(&self.0);
+            writer_entries().lock().unwrap().remove(&self.0);
+            barrier_entries().lock().unwrap().remove(&self.0);
         }
     }
 
@@ -1711,6 +1754,8 @@ impl StorageAdapter for WalStorageAdapter {
     /// appends ahead of it. A poisoned or closed log publishes nothing more, so those
     /// answers settle the earlier writes too.
     async fn barrier(&self) -> Result<(), StorageError> {
+        #[cfg(test)]
+        fault_injection::barrier_entered(&self.inner.config.wal.log_dir);
         let bound = self.inner.bounds.client_bound;
         match tokio::time::timeout(bound, self.inner.wal.sync()).await {
             Ok(Ok(_) | Err(WalError::Poisoned(_)) | Err(WalError::Closed)) => Ok(()),
@@ -3121,27 +3166,161 @@ mod tests {
         .await;
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn a_settlement_barrier_uses_the_configured_client_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let config = liveness_config(dir.path(), 5, 65_536);
         let adapter = WalStorageAdapter::new_with_config(config).unwrap();
         let bound = adapter.inner.bounds.client_bound;
-        let stall = fault_injection::StallGuard::new(dir.path());
-        let error = adapter.put(b"barrier-key", b"value").await.unwrap_err();
-        assert!(matches!(error, StorageError::WriteNotConfirmed(_)));
-        let start = std::time::Instant::now();
-        let result =
-            tokio::time::timeout(bound + Duration::from_millis(250), adapter.barrier()).await;
+        tokio::time::pause();
+        let (stall, entered) = fault_injection::StallGuard::new_observed(dir.path());
+        let write = adapter.put(b"barrier-key", b"value");
+        tokio::pin!(write);
+        let write_deadline = tokio::time::sleep(bound);
+        tokio::pin!(write_deadline);
+        assert!(futures::poll!(&mut write_deadline).is_pending());
+        assert!(futures::poll!(&mut write).is_pending());
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("real writer entered stalled write_at before clock advancement");
+        tokio::time::advance(bound - Duration::from_millis(1)).await;
+        assert!(futures::poll!(&mut write).is_pending());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        write_deadline.await;
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            futures::poll!(&mut write),
+            std::task::Poll::Ready(Err(StorageError::WriteNotConfirmed(_)))
+        ));
+        let barrier = adapter.barrier();
+        tokio::pin!(barrier);
+        let barrier_deadline = tokio::time::sleep(bound);
+        tokio::pin!(barrier_deadline);
+        assert!(futures::poll!(&mut barrier_deadline).is_pending());
+        assert!(futures::poll!(&mut barrier).is_pending());
+        tokio::time::advance(bound - Duration::from_millis(1)).await;
+        assert!(futures::poll!(&mut barrier).is_pending());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        barrier_deadline.await;
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            futures::poll!(&mut barrier),
+            std::task::Poll::Ready(Err(StorageError::WriteNotConfirmed(_)))
+        ));
         drop(stall);
-        let error = result
-            .expect("settlement must use the adapter's configured client bound")
-            .expect_err("a stalled writer has not settled earlier writes");
-        assert!(
-            matches!(error, StorageError::WriteNotConfirmed(_)),
-            "{error}"
+        tokio::time::resume();
+        adapter.barrier().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_real_wal_settlement_deadline_quarantines_indexed_storage_waits() {
+        use crate::indexed_storage::IndexedStorage;
+        #[derive(prkdb_macros::Collection, serde::Serialize, serde::Deserialize, Clone, Debug)]
+        struct DeadlineRecord {
+            #[id]
+            id: u64,
+            #[index]
+            role: String,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = liveness_config(dir.path(), 5, 65_536);
+        {
+            let adapter = Arc::new(WalStorageAdapter::new_with_config(config.clone()).unwrap());
+            let db = IndexedStorage::new(adapter.clone());
+            db.insert(&DeadlineRecord {
+                id: 1,
+                role: "original".into(),
+            })
+            .await
+            .unwrap();
+            let bound = adapter.inner.bounds.client_bound;
+            tokio::time::pause();
+            let (stall, entered) = fault_injection::StallGuard::new_observed(dir.path());
+            let settlement_entered = fault_injection::observe_barrier(dir.path());
+            let record = DeadlineRecord {
+                id: 1,
+                role: "late".into(),
+            };
+            let write = db.insert(&record);
+            tokio::pin!(write);
+            assert!(futures::poll!(&mut write).is_pending());
+            entered
+                .recv_timeout(Duration::from_secs(5))
+                .expect("real writer entered before clock advancement");
+            tokio::time::advance(bound).await;
+            assert!(matches!(
+                write.await,
+                Err(StorageError::WriteNotConfirmed(_))
+            ));
+            settlement_entered
+                .await
+                .expect("one settlement timer was registered");
+            let configured_deadline = tokio::time::sleep(bound);
+            tokio::pin!(configured_deadline);
+            assert!(futures::poll!(&mut configured_deadline).is_pending());
+            let callbacks = AtomicU64::new(0);
+            let key = db.update::<DeadlineRecord, _>(&1, |_| {
+                callbacks.fetch_add(1, Ordering::SeqCst);
+            });
+            let bulk = db.update_where::<DeadlineRecord, _, _>(
+                |_| true,
+                |_| {
+                    callbacks.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+            let query = db.query_by::<DeadlineRecord>("role", &"original");
+            tokio::pin!(key, bulk, query);
+            assert!(futures::poll!(&mut key).is_pending());
+            assert!(futures::poll!(&mut bulk).is_pending());
+            assert!(futures::poll!(&mut query).is_pending());
+            tokio::time::advance(bound - Duration::from_millis(1)).await;
+            assert!(futures::poll!(&mut key).is_pending());
+            assert!(futures::poll!(&mut bulk).is_pending());
+            assert!(futures::poll!(&mut query).is_pending());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            // The exact configured sleep uses the same timer wheel as timeout;
+            // completion must already be observable when that timer fires.
+            configured_deadline.await;
+            tokio::task::yield_now().await;
+            for result in [
+                futures::poll!(&mut key).map(|r| r.map(|_| ())),
+                futures::poll!(&mut bulk).map(|r| r.map(|_| ())),
+                futures::poll!(&mut query).map(|r| r.map(|_| ())),
+            ] {
+                assert!(
+                    matches!(result, std::task::Poll::Ready(Err(StorageError::Internal(ref message))) if message.contains("quarantined") && message.contains("reopen"))
+                );
+            }
+            assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+            assert!(matches!(
+                db.insert(&DeadlineRecord {
+                    id: 2,
+                    role: "refused".into()
+                })
+                .await,
+                Err(StorageError::Internal(_))
+            ));
+            drop(stall);
+            tokio::time::resume();
+            adapter.barrier().await.unwrap();
+            assert!(matches!(
+                db.get::<DeadlineRecord>(&1).await,
+                Err(StorageError::Internal(_))
+            ));
+        }
+        let reopened = IndexedStorage::new(Arc::new(
+            WalStorageAdapter::new_with_config(config).unwrap(),
+        ));
+        assert_eq!(
+            reopened
+                .get::<DeadlineRecord>(&1)
+                .await
+                .unwrap()
+                .unwrap()
+                .role,
+            "late"
         );
-        assert!(start.elapsed() >= bound);
+        assert!(reopened.get::<DeadlineRecord>(&2).await.unwrap().is_none());
     }
 
     /// Acceptance 4: with admission exhausted and the writer stalled, a new write waits up

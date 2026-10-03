@@ -376,12 +376,9 @@ impl PkSet {
         match self {
             PkSet::Empty => *self = PkSet::One(pk.clone()),
             PkSet::One(one) if one == pk => {}
-            PkSet::One(_) => {
-                let PkSet::One(one) = std::mem::take(self) else {
-                    unreachable!()
-                };
+            PkSet::One(one) => {
                 let mut set = FastSet::default();
-                set.insert(one);
+                set.insert(std::mem::take(one));
                 set.insert(pk.clone());
                 *self = PkSet::Many(set);
             }
@@ -931,7 +928,9 @@ impl CollectionIndex {
             biased;
             _ = quarantine => {
                 self.check_healthy()?;
-                unreachable!("only quarantine signals this notification")
+                Err(StorageError::Internal(format!(
+                    "collection {} received a quarantine signal without a reason; reopen the database", self.name
+                )))
             }
             result = future => {
                 self.check_healthy()?;
@@ -1205,10 +1204,13 @@ impl Drop for Exclusive {
                     }
                 }
             }
-            self.owner
-                .as_ref()
-                .expect("key hold owns reservation")
-                .set();
+            if let Some(owner) = &self.owner {
+                owner.set();
+            } else {
+                self.index.quarantine(&StorageError::Internal(
+                    "key hold lost its reservation owner; reopen the database".into(),
+                ));
+            }
         } else {
             self.index.meta.write().exclusive = false;
         }
@@ -1249,16 +1251,20 @@ pub(crate) async fn reserve<S: StorageAdapter + ?Sized>(
                 )));
             }
             let mut guards = lock_all(&index.keys, &shards);
-            let blocked = keys.iter().find_map(|pk| {
-                guard_for(&mut guards, index.key_shard(pk))
+            let mut blocked = None;
+            for pk in &keys {
+                blocked = guard_for(&mut guards, index.key_shard(pk))?
                     .reservations
                     .as_ref()
                     .and_then(|reservations| reservations.get(pk))
-                    .cloned()
-            });
+                    .cloned();
+                if blocked.is_some() {
+                    break;
+                }
+            }
             if blocked.is_none() {
                 for pk in &keys {
-                    let shard = guard_for(&mut guards, index.key_shard(pk));
+                    let shard = guard_for(&mut guards, index.key_shard(pk))?;
                     shard
                         .reservations
                         .get_or_insert_with(FastMap::default)
@@ -1428,7 +1434,9 @@ async fn healthy_wait_all<F: std::future::Future>(
     );
     tokio::select! {
         biased;
-        result = quarantined => Err(result.expect_err("quarantine observers never succeed")),
+        result = quarantined => Err(result.err().unwrap_or_else(|| StorageError::Internal(
+            "quarantine observer completed without an error; reopen the database".into()
+        ))),
         result = future => {
             for index in indexes {
                 index.check_healthy()?;
@@ -1715,11 +1723,14 @@ fn lock_all<'a, T>(shards: &'a [Mutex<T>], indices: &[usize]) -> Guards<'a, T> {
     indices.iter().map(|&i| (i, shards[i].lock())).collect()
 }
 
-fn guard_for<'g, T>(guards: &'g mut [(usize, MutexGuard<'_, T>)], i: usize) -> &'g mut T {
+fn guard_for<'g, T>(
+    guards: &'g mut [(usize, MutexGuard<'_, T>)],
+    i: usize,
+) -> Result<&'g mut T, StorageError> {
     let at = guards
         .binary_search_by_key(&i, |(j, _)| *j)
-        .expect("shard locked");
-    &mut guards[at].1
+        .map_err(|_| StorageError::Internal(format!("missing locked index shard {i}")))?;
+    Ok(&mut guards[at].1)
 }
 
 /// The shards one group's write touches: its keys', and its unique values'.
@@ -1790,6 +1801,24 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
         }
     }
     let mut holds: Vec<Exclusive> = held.into_iter().collect();
+    // A supplied hold must cover the entire matching group before any canonical
+    // existence read. Re-reserving an overlapping partial hold would self-deadlock.
+    for (group, index) in groups.iter().zip(&indexes) {
+        if let Some(hold) = holds.iter().find(|hold| hold.coll == group.coll) {
+            if !Arc::ptr_eq(&hold.index, index)
+                || hold.keys.as_ref().is_some_and(|keys| {
+                    group
+                        .writes
+                        .iter()
+                        .any(|write| !keys.iter().any(|key| key == &write.pk))
+                })
+            {
+                return Err(StorageError::Internal(format!(
+                    "input hold does not cover every target key in collection {}; write was not registered", group.name
+                )));
+            }
+        }
+    }
     if want_existed {
         // Exact prior existence requires the same outcome fence as a callback. Reserve
         // whole groups in collection order; no pending state or unique claims are changed.
@@ -1895,18 +1924,23 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
             .collect();
         // Check ALL target reservations before any unique claims or registration. A
         // caller's key hold authorizes exactly its owned keys, never a different hold.
-        reservation_wait = groups.iter().enumerate().find_map(|(g, group)| {
-            group.writes.iter().find_map(|write| {
-                let owner = guard_for(&mut key_guards[g], write.shard)
+        'reservations: for (g, group) in groups.iter().enumerate() {
+            for write in &group.writes {
+                let owner = guard_for(&mut key_guards[g], write.shard)?
                     .reservations
                     .as_ref()
-                    .and_then(|reservations| reservations.get(&write.pk))?;
-                (!holds
-                    .iter()
-                    .any(|hold| hold.coll == group.coll && hold.owns(&write.pk, owner)))
-                .then(|| (g, owner.clone()))
-            })
-        });
+                    .and_then(|reservations| reservations.get(&write.pk));
+                if let Some(owner) = owner {
+                    if !holds
+                        .iter()
+                        .any(|hold| hold.coll == group.coll && hold.owns(&write.pk, owner))
+                    {
+                        reservation_wait = Some((g, owner.clone()));
+                        break 'reservations;
+                    }
+                }
+            }
+        }
         if reservation_wait.is_some() {
             // Contention wait, not a commit retry: no callback or submission occurred.
             drop(key_guards);
@@ -1939,7 +1973,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                     records,
                     in_flight,
                     ..
-                } = guard_for(&mut key_guards[g], write.shard);
+                } = guard_for(&mut key_guards[g], write.shard)?;
                 *in_flight += 1;
                 let present = write.next.is_some();
                 // One hash: whether the key holds a record (an in-flight write to it
@@ -1981,7 +2015,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                 };
                 group_existed.push(held);
                 for (field, value) in unique_values(group.spec.defs, write) {
-                    guard_for(&mut value_guards[g], index.value_shard(field, value))
+                    guard_for(&mut value_guards[g], index.value_shard(field, value))?
                         .claim(field, value, &write.pk);
                 }
             }
@@ -2022,13 +2056,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                     key: write.pk.clone(),
                     value: match payloads {
                         PayloadRetention::Retain => next.data.clone(),
-                        PayloadRetention::Transfer => {
-                            // Reclaim the unique serializer buffer, but do not turn its
-                            // spare capacity into persistent storage/cache payload state.
-                            let mut data: Vec<u8> = std::mem::take(&mut next.data).into();
-                            data.shrink_to_fit();
-                            data.into()
-                        }
+                        PayloadRetention::Transfer => std::mem::take(&mut next.data),
                     },
                 });
             }
@@ -2216,7 +2244,7 @@ fn check_unique(
     let is_rewritten = |pk: &[u8]| rewritten.contains(pk);
     for write in writes {
         for (field, value) in unique_values(defs, write) {
-            if guard_for(values, index.value_shard(field, value)).held_by_other(
+            if guard_for(values, index.value_shard(field, value))?.held_by_other(
                 field,
                 value,
                 &write.pk,
@@ -2232,6 +2260,120 @@ fn check_unique(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct InputReadCounter {
+        inner: crate::storage::InMemoryAdapter,
+        reads: AtomicUsize,
+        submissions: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl StorageAdapter for InputReadCounter {
+        async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(key).await
+        }
+        async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+            self.inner.put(key, value).await
+        }
+        async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+            self.inner.delete(key).await
+        }
+        async fn submit_batch(
+            &self,
+            ops: Vec<WriteOp>,
+        ) -> Result<prkdb_types::storage::WriteAck, StorageError> {
+            self.submissions.fetch_add(1, Ordering::SeqCst);
+            self.inner.submit_batch(ops).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partial_key_hold_refuses_the_entire_group_before_canonical_reads_or_registration() {
+        let storage = Arc::new(InputReadCounter::default());
+        let registry = IndexRegistry::default();
+        let coll = CollectionId(1);
+        let spec = IndexSpec {
+            defs: &[],
+            values_of: |_| Ok(Vec::new()),
+        };
+        let held = reserve(
+            &*storage,
+            &registry,
+            coll,
+            "partial",
+            spec,
+            vec![bytes::Bytes::from_static(b"a")],
+        )
+        .await
+        .unwrap();
+        let writes = (*b"ab")
+            .into_iter()
+            .map(|key| {
+                PendingWrite::new(
+                    vec![key],
+                    Some(NextRecord {
+                        data: bytes::Bytes::from_static(b"{}"),
+                        values: Vec::new(),
+                    }),
+                )
+            })
+            .collect();
+        let result = commit(
+            storage.clone(),
+            &registry,
+            smallvec::smallvec![CollectionWrites {
+                coll,
+                name: Arc::from("partial"),
+                spec,
+                writes,
+                index: None,
+            }],
+            Some(held),
+            true,
+            PayloadRetention::Transfer,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(StorageError::Internal(_))),
+            "an input hold must cover every target before any canonical read or registration"
+        );
+        assert_eq!(storage.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(storage.submissions.load(Ordering::SeqCst), 0);
+        assert!(registry
+            .collection(coll, "partial")
+            .keys
+            .iter()
+            .all(|shard| {
+                let shard = shard.lock();
+                shard.pending.is_empty() && shard.reservations.is_none()
+            }));
+    }
+
+    #[tokio::test]
+    async fn a_spurious_quarantine_signal_returns_internal_without_panicking() {
+        use futures::FutureExt;
+        let index = CollectionIndex::new("signal");
+        let waiting =
+            std::panic::AssertUnwindSafe(index.healthy_wait(std::future::pending::<()>()))
+                .catch_unwind();
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        index.quarantined.notify_waiters();
+        assert!(matches!(waiting.await, Ok(Err(StorageError::Internal(_)))));
+    }
+
+    #[test]
+    fn a_missing_shard_guard_does_not_panic() {
+        let mut guards: Guards<'_, KeyShard> = SmallVec::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = guard_for(&mut guards, 0);
+        }));
+        assert!(
+            result.is_ok(),
+            "an internal guard invariant must return a typed error"
+        );
+    }
 
     #[tokio::test]
     async fn cancelled_submitted_wait_releases_notification_registration() {

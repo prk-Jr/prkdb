@@ -1577,6 +1577,46 @@ mod acknowledged_rmw {
     }
 
     #[tokio::test]
+    async fn bulk_predicates_include_a_late_landed_write_only_after_settlement() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        a.next.store(3, Ordering::SeqCst);
+        assert!(matches!(
+            db.insert(&acct(1, "late", "a@x")).await,
+            Err(StorageError::WriteNotConfirmed(_))
+        ));
+        let callbacks = AtomicUsize::new(0);
+        let bulk = db.update_where::<Account, _, _>(
+            |r| r.role == "late",
+            |r| {
+                callbacks.fetch_add(1, Ordering::SeqCst);
+                r.role.push('!');
+            },
+        );
+        tokio::pin!(bulk);
+        assert!(futures::poll!(&mut bulk).is_pending());
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        a.barrier_gate.add_permits(1);
+        assert_eq!(bulk.await.unwrap(), 1);
+        assert_eq!(callbacks.load(Ordering::SeqCst), 1);
+        assert_eq!(db.get::<Account>(&1).await.unwrap().unwrap().role, "late!");
+        assert_eq!(
+            db.query_by::<Account>("role", &"late!")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(db
+            .query_by::<Account>("role", &"original")
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(a.barriers.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn a_panicking_settlement_barrier_wakes_key_bulk_and_read_waits() {
         let a = Outcomes::new();
         let db = IndexedStorage::new(a.clone());
@@ -1733,6 +1773,27 @@ mod acknowledged_rmw {
                 db.get::<Account>(&id).await.unwrap().unwrap().role,
                 "inserted!"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn transaction_payloads_compact_once_before_retention_policy_selection() {
+        for subscribed in [false, true] {
+            let a = Outcomes::new();
+            let db = IndexedStorage::new(a.clone());
+            let _receiver = subscribed.then(|| db.watch());
+            let record = acct(1, &"x".repeat(1024), "transaction@x");
+            let mut tx = db.transaction();
+            tx.insert(&record).unwrap();
+            tx.commit().await.unwrap();
+            assert_eq!(db.get::<Account>(&1).await.unwrap(), Some(record));
+            for &(len, capacity) in a.payload_capacity.lock().unwrap().iter() {
+                assert_eq!(
+                    capacity, len,
+                    "transaction cache must retain record length only"
+                );
+            }
+            assert_eq!(*a.payload_ownership.lock().unwrap(), vec![!subscribed]);
         }
     }
 
