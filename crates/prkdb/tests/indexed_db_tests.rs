@@ -1540,6 +1540,42 @@ mod acknowledged_rmw {
         assert_eq!(result.unwrap().unwrap().role, "landed!");
     }
 
+    #[derive(Default)]
+    struct WakeCounter(AtomicUsize);
+
+    impl futures::task::ArcWake for WakeCounter {
+        fn wake_by_ref(counter: &Arc<Self>) {
+            counter.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn key_outcome_waiters_are_not_woken_by_unrelated_key_completion() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        a.next.store(2, Ordering::SeqCst);
+        let record = acct(1, "predecessor", "a@x");
+        let predecessor = db.insert(&record);
+        tokio::pin!(predecessor);
+        assert!(futures::poll!(&mut predecessor).is_pending());
+        let mut input = Box::pin(db.update::<Account, _>(&1, |r| r.role.push('!')));
+        let wakes = Arc::new(WakeCounter::default());
+        let waker = futures::task::waker(wakes.clone());
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(std::future::Future::poll(input.as_mut(), &mut context).is_pending());
+        let before = wakes.0.load(Ordering::SeqCst);
+        db.insert(&acct(2, "unrelated", "b@x")).await.unwrap();
+        assert_eq!(
+            wakes.0.load(Ordering::SeqCst),
+            before,
+            "unrelated completion must not wake or rescan this reserved key"
+        );
+        a.ack_gate.add_permits(1);
+        assert_eq!(input.await.unwrap().unwrap().role, "predecessor!");
+        predecessor.await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_panicking_settlement_barrier_wakes_key_bulk_and_read_waits() {
         let a = Outcomes::new();

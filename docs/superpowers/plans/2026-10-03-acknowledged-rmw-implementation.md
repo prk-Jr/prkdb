@@ -10,9 +10,11 @@
 
 ## Current checkpoint status
 
-Verified Phase 2 was integrated normally at 0dee8b3. The maintainer subsequently authorized Claude's M1/M2 and LOW review fixes before integration. M1 eager completion ownership is committed at 1acf2c3 with two behavioral RED witnesses, 43 focused passing tests, all-target prkdb Clippy and independent ownership approval. The next settlement-panic correction is currently uncommitted: its gated regression observed RED, then all 44 integration fixtures and the name-write retained-count invariant passed; independent review is pending. Root's L4 operator/tracking documentation is committed separately at 00207ee and 3b211fb.
+The maintainer requested pause during the M2 focused verification command. Source is frozen; no further implementation, full gates, builds, probes or timing may start until resume. M1 eager completion ownership (1acf2c3) and indexed/name settlement-panic guard (a3f557a) are committed and independently approved. Root's L4 documentation/tracking commits 00207ee and 3b211fb are preserved.
 
-M2 lazy exact-key waits, remaining LOWs, missing bulk/real-WAL acceptance, final assembled-source full gate, rebuilt binaries and complete performance/Linux acceptance remain required. The original Fast single-writer retention is a recorded 92.631859% failure against the unchanged 95% floor. No optimized-source timings exist. Root has not granted a timing window. Historical sections below preserve older source and gate/probe milestones; they are not current pending instructions. Temporary examples/instrumentation are absent and original evidence is preserved.
+The approved M2 lazy exact-key draft is buildable and will be committed as a partial checkpoint: its unrelated-key wake and cancelled-waiter witnesses observed behavioral RED, then 45 focused integration tests and four unit invariants passed. Independent M2 review, M2-specific Clippy and final assembled-source gate are not run. L1 unfair reservation documentation is present in reserve/this plan, but final acceptance review remains open. L2/L3/L5/L6 and missing bulk late-landed/real-WAL quarantine tests remain unimplemented. The approved dev-only Tokio test-util dependency has not been added.
+
+Original Fast single-writer retention remains 92.631859%, failing the unchanged 95% floor; Durable >=97% is unchanged. No optimized-source timings exist. Original complete Criterion, invalid exact-baseline same-key outcomes and all probe evidence are preserved. Final matched feature/toolchain binaries and quiet full 40+40/30+30 measurements plus Linux gates remain outstanding. Historical sections below are archival evidence, not current pending instructions.
 
 ## Scope and ownership
 
@@ -152,3 +154,12 @@ After deterministic RED, implement the smallest refinement, run focused regressi
 
 
 Independent settlement correction review approved im.rs SHA256 961a98908ca76a98945a6526b47483d10f2a08916dd9c042e10656490c2a7164 and tests 5e8d2faa1788d0c295a58e0ee75ff58e8b5a2f0f7e675c1eb6930b866be3d055 with no remaining actionable finding in this narrow change. The M1 settlement-panic follow-up is now fixed by the next checkpoint commit; M2/LOW and complete final gates remain open.
+
+
+### Requested-pause M2 partial checkpoint
+
+Before the maintainer's pause request, key_outcome_waiters_are_not_woken_by_unrelated_key_completion observed RED with one unexpected unrelated wake (/tmp/prkdb-perkey-m2-key-wake-red.log). cancelled_submitted_wait_releases_notification_registration observed RED with one retained registration; set-before-wait and empty-reservation invariants already passed (/tmp/prkdb-perkey-m2-wait-invariants-before.log). Initial fixture pinning compilation was corrected before claiming behavioral RED.
+
+The draft adds lazy Pending.drained signals captured under the existing reserve shard guards only for actual pending targets. Empty reserves skip drain entirely. Bulk/reload takes one pending-key snapshot and separately drains name-based writes; indexed finish signals only key count-zero, after releasing shard locks, without collection broadcasts. Submitted waiter registration now uses cancellation RAII and a completed fast check. reserve explicitly documents no FIFO/starvation guarantee. Existing key/bulk namespace ordering and quarantine selection remain unchanged. This draft is not independently reviewed or accepted.
+
+The already-running bounded command finished after the pause request: cargo nextest run -p prkdb --test indexed_db_tests -E 'test(acknowledged_rmw) or test(an_update_does_not_read_bytes_from_a_refused_pending_put)' --no-fail-fast passed 45/45 (/tmp/prkdb-perkey-m2-green.log); cargo nextest run -p prkdb --lib -E 'test(cancelled_submitted_wait) or test(a_completed_signal) or test(an_empty_key_reservation) or test(a_name_write_settlement_panic)' --no-fail-fast passed 4/4 (/tmp/prkdb-perkey-m2-wait-invariants-green.log). No new command was started afterward beyond saving/checking/committing this checkpoint. Next after explicit resume is independent M2 review and targeted Clippy, then test-first remaining LOW/missing acceptance, final full gate and complete performance/Linux acceptance. Conventional partial commit: perf: checkpoint lazy indexed outcome notifications.

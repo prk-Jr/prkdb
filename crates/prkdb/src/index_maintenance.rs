@@ -606,6 +606,8 @@ struct Pending {
     present: bool,
     submitted: Arc<Submitted>,
     count: usize,
+    /// Allocated only when canonical input/rebuild waits for this key's outcomes.
+    drained: Option<Arc<Submitted>>,
     /// One of them deletes the key (so the last to finish drops any deletion marker).
     deletes: bool,
 }
@@ -633,7 +635,17 @@ impl Submitted {
     }
 
     async fn wait(&self) {
+        if self.done.load(Ordering::Acquire) {
+            return;
+        }
+        struct Waiting<'a>(&'a AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         self.waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&self.waiters);
         loop {
             // Created before the check: `notify_waiters` wakes it even if not yet polled.
             let notified = self.notify.notified();
@@ -642,7 +654,6 @@ impl Submitted {
             }
             notified.await;
         }
-        self.waiters.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -929,9 +940,29 @@ impl CollectionIndex {
         }
     }
 
-    /// Waits for all registered predecessors, or only those of reserved `keys`.
-    async fn drain(&self, keys: Option<&[Pk]>) -> Result<(), StorageError> {
-        // An RAII counter also handles cancellation of a waiting input/reload.
+    /// A namespace/write hold prevents new registration while this stable snapshot
+    /// settles. Per-key signals avoid collection-wide wakes and repeated shard scans.
+    async fn drain(&self) -> Result<(), StorageError> {
+        self.check_healthy()?;
+        let mut outcomes: SmallVec<[Arc<Submitted>; 1]> = SmallVec::new();
+        for shard in &self.keys {
+            for pending in shard.lock().pending.values_mut() {
+                outcomes.push(
+                    pending
+                        .drained
+                        .get_or_insert_with(|| Arc::new(Submitted::default()))
+                        .clone(),
+                );
+            }
+        }
+        for outcome in outcomes {
+            self.healthy_wait(outcome.wait()).await?;
+        }
+        // Only name-based writes use the collection-wide counter/notification. The
+        // caller owns write, so no new name write can enter after this snapshot.
+        if self.in_flight.load(Ordering::Acquire) == 0 {
+            return self.check_healthy();
+        }
         struct Waiting<'a>(&'a AtomicUsize);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
@@ -943,19 +974,7 @@ impl CollectionIndex {
         loop {
             let notified = self.drained.notified();
             self.check_healthy()?;
-            let ready = match keys {
-                Some(keys) => keys.iter().all(|pk| {
-                    !self.keys[self.key_shard(pk)]
-                        .lock()
-                        .pending
-                        .contains_key(pk)
-                }),
-                None => {
-                    self.in_flight.load(Ordering::SeqCst) == 0
-                        && self.keys.iter().all(|shard| shard.lock().in_flight == 0)
-                }
-            };
-            if ready {
+            if self.in_flight.load(Ordering::SeqCst) == 0 {
                 return Ok(());
             }
             self.healthy_wait(notified).await?;
@@ -1055,10 +1074,12 @@ impl CollectionIndex {
                     }
                 }
             }
+            let mut drained = None;
             if let Some(pending) = keys.pending.get_mut(&write.pk) {
                 pending.count -= 1;
                 if pending.count == 0 {
                     let deletes = pending.deletes;
+                    drained = pending.drained.take();
                     keys.pending.remove(&write.pk);
                     // Only a delete leaves a deletion marker to drop.
                     if deletes && matches!(keys.records.get(&write.pk), Some((_, None))) {
@@ -1068,8 +1089,8 @@ impl CollectionIndex {
             }
             keys.in_flight -= 1;
             drop(keys);
-            if self.draining.load(Ordering::SeqCst) > 0 {
-                self.drained.notify_waiters();
+            if let Some(drained) = drained {
+                drained.set();
             }
         }
     }
@@ -1196,6 +1217,8 @@ impl Drop for Exclusive {
 
 /// Reserve every target key atomically before waiting for existing outcomes. This never
 /// holds the collection write mutex while waiting for key outcomes or canonical I/O.
+/// Exact-key contenders race for reservations after a release: there is no FIFO or
+/// starvation guarantee under sustained same-key contention.
 pub(crate) async fn reserve<S: StorageAdapter + ?Sized>(
     storage: &S,
     registry: &IndexRegistry,
@@ -1215,6 +1238,7 @@ pub(crate) async fn reserve<S: StorageAdapter + ?Sized>(
     shards.sort_unstable();
     shards.dedup();
     let owner = Arc::new(Submitted::default());
+    let mut outcomes: SmallVec<[Arc<Submitted>; 1]> = SmallVec::new();
     loop {
         let blocked = {
             let meta = index.meta.read();
@@ -1234,10 +1258,19 @@ pub(crate) async fn reserve<S: StorageAdapter + ?Sized>(
             });
             if blocked.is_none() {
                 for pk in &keys {
-                    guard_for(&mut guards, index.key_shard(pk))
+                    let shard = guard_for(&mut guards, index.key_shard(pk));
+                    shard
                         .reservations
                         .get_or_insert_with(FastMap::default)
                         .insert(pk.clone(), owner.clone());
+                    if let Some(pending) = shard.pending.get_mut(pk) {
+                        outcomes.push(
+                            pending
+                                .drained
+                                .get_or_insert_with(|| Arc::new(Submitted::default()))
+                                .clone(),
+                        );
+                    }
                 }
             }
             blocked
@@ -1257,7 +1290,10 @@ pub(crate) async fn reserve<S: StorageAdapter + ?Sized>(
         _namespace: NamespaceGuard::Shared { _guard: namespace },
         _guard: None,
     };
-    index.drain(held.keys.as_deref()).await?;
+    // Empty outcome snapshots do not allocate a waiter or touch the global counter.
+    for outcome in outcomes {
+        index.healthy_wait(outcome.wait()).await?;
+    }
     // An uncertain predecessor unloaded the collection. Its outcome has settled; rebuild
     // under recovery's separate mutex without upgrading the held namespace gate.
     loaded(storage, registry, coll, name, spec).await?;
@@ -1286,7 +1322,7 @@ pub(crate) async fn exclusive<S: StorageAdapter + ?Sized>(
         _namespace: NamespaceGuard::Exclusive { _guard: namespace },
         _guard: Some(guard),
     };
-    index.drain(None).await?;
+    index.drain().await?;
     load_locked(storage, coll, spec, &index).await?;
     Ok(held)
 }
@@ -1542,7 +1578,7 @@ async fn load_locked<S: StorageAdapter + ?Sized>(
     if index.is_loaded() {
         return Ok(());
     }
-    index.drain(None).await?;
+    index.drain().await?;
     let mut records = Vec::new();
     let prefix = collection_prefix(&[], coll);
     // A collection without indexes keeps no index state; an empty one needs no scan
@@ -1938,6 +1974,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                             present,
                             submitted: submitted.clone(),
                             count: 1,
+                            drained: None,
                         });
                         held
                     }
@@ -2195,6 +2232,59 @@ fn check_unique(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_submitted_wait_releases_notification_registration() {
+        let signal = Submitted::default();
+        let mut waiting = Box::pin(signal.wait());
+        assert!(futures::poll!(&mut waiting).is_pending());
+        assert_eq!(signal.waiters.load(Ordering::SeqCst), 1);
+        drop(waiting);
+        assert_eq!(
+            signal.waiters.load(Ordering::SeqCst),
+            0,
+            "cancelled outcome wait must release its notification registration"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_completed_signal_cannot_lose_a_set_before_wait_notification() {
+        let signal = Submitted::default();
+        signal.set();
+        let waiting = signal.wait();
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_ready());
+        assert_eq!(signal.waiters.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_empty_key_reservation_completes_without_waiting() {
+        let storage = crate::storage::InMemoryAdapter::new();
+        let registry = IndexRegistry::default();
+        let coll = CollectionId(1);
+        let held = reserve(
+            &storage,
+            &registry,
+            coll,
+            "empty",
+            IndexSpec {
+                defs: &[],
+                values_of: |_| Ok(Vec::new()),
+            },
+            vec![bytes::Bytes::from_static(b"empty-key")],
+        );
+        tokio::pin!(held);
+        assert!(matches!(
+            futures::poll!(&mut held),
+            std::task::Poll::Ready(Ok(_))
+        ));
+        let index = registry.collection(coll, "empty");
+        assert_eq!(index.draining.load(Ordering::SeqCst), 0);
+        assert!(index
+            .keys
+            .iter()
+            .all(|shard| shard.lock().reservations.is_none()));
+    }
 
     #[derive(Default)]
     struct PanickingNameBarrier {
