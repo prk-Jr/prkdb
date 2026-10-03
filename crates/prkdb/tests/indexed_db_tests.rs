@@ -1332,6 +1332,7 @@ mod acknowledged_rmw {
         barriers: AtomicUsize,
         submissions: AtomicUsize,
         payload_ownership: std::sync::Mutex<Vec<bool>>,
+        payload_capacity: std::sync::Mutex<Vec<(usize, usize)>>,
         late: std::sync::Mutex<Option<Vec<WriteOp>>>,
     }
 
@@ -1354,6 +1355,7 @@ mod acknowledged_rmw {
                 barriers: AtomicUsize::new(0),
                 submissions: AtomicUsize::new(0),
                 payload_ownership: std::sync::Mutex::new(Vec::new()),
+                payload_capacity: std::sync::Mutex::new(Vec::new()),
                 late: std::sync::Mutex::new(None),
             })
         }
@@ -1393,7 +1395,7 @@ mod acknowledged_rmw {
         fn allocation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
             self.inner.allocation_lock()
         }
-        async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
+        async fn submit_batch(&self, mut ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
             self.payload_ownership
                 .lock()
                 .unwrap()
@@ -1401,6 +1403,17 @@ mod acknowledged_rmw {
                     WriteOp::Put { value, .. } => Some(value.is_unique()),
                     WriteOp::Delete { .. } => None,
                 }));
+            // Observe the same ownership conversion the WAL performs before caching.
+            for op in &mut ops {
+                if let WriteOp::Put { value, .. } = op {
+                    let owned: Vec<u8> = std::mem::take(value).into();
+                    self.payload_capacity
+                        .lock()
+                        .unwrap()
+                        .push((owned.len(), owned.capacity()));
+                    *value = owned.into();
+                }
+            }
             self.submissions.fetch_add(1, Ordering::SeqCst);
             match self.next.swap(0, Ordering::SeqCst) {
                 1 => {
@@ -1507,6 +1520,32 @@ mod acknowledged_rmw {
         a.ack_gate.add_permits(1);
         let (_, result) = tokio::join!(slow, blocked);
         assert_eq!(result.unwrap().unwrap().role, "landed!");
+    }
+
+    #[tokio::test]
+    async fn transferred_payloads_keep_cached_record_capacity_at_record_length() {
+        for subscribed in [false, true] {
+            let a = Outcomes::new();
+            let db = IndexedStorage::new(a.clone());
+            let _receiver = subscribed.then(|| db.watch());
+            for (id, payload_len) in [0, 128, 1024, 8192].into_iter().enumerate() {
+                let record = acct(id as u64, &"x".repeat(payload_len), &format!("{id}@x"));
+                db.insert(&record).await.unwrap();
+                assert_eq!(db.get::<Account>(&record.id).await.unwrap(), Some(record));
+            }
+            for &(len, capacity) in a.payload_capacity.lock().unwrap().iter() {
+                assert_eq!(
+                    capacity, len,
+                    "cached record data must not retain serializer scratch capacity"
+                );
+            }
+            assert!(a
+                .payload_ownership
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|unique| *unique != subscribed));
+        }
     }
 
     #[tokio::test]

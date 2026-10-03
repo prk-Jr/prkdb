@@ -1947,7 +1947,13 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                     key: write.pk.clone(),
                     value: match payloads {
                         PayloadRetention::Retain => next.data.clone(),
-                        PayloadRetention::Transfer => std::mem::take(&mut next.data),
+                        PayloadRetention::Transfer => {
+                            // Reclaim the unique serializer buffer, but do not turn its
+                            // spare capacity into persistent storage/cache payload state.
+                            let mut data: Vec<u8> = std::mem::take(&mut next.data).into();
+                            data.shrink_to_fit();
+                            data.into()
+                        }
                     },
                 });
             }
