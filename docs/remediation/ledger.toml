@@ -822,7 +822,7 @@ regression_tests = ["script:scripts/wal_fast_rule.py", "script:scripts/check_per
 # thirteen/six exact scoped mutations; the assembled Linux inventory still needs
 # remeasurement. Neither these local replays nor the successful standalone
 # remediation gate establish that the programme phase gate is complete.
-changes = ["72d1c75", "a7a4c8c", "5c83909", "8474c33", "5b0ac78", "a1c13d6", "3443964", "4894e77", "2d0bfb5"]
+changes = ["72d1c75", "a7a4c8c", "5c83909", "8474c33", "5b0ac78", "a1c13d6", "3443964", "4894e77", "2d0bfb5", "bbde1f1585cd2fe25b3cba0e162e14908c37c5cb"]
 
 [[finding]]
 id = "TST-13"
@@ -1205,8 +1205,8 @@ phase = 2
 status = "in_progress"
 sources = ["task-2.17-codex-review-2026-10-02"]
 evidence = ["crates/prkdb/src/index_maintenance.rs:1048-1110", "crates/prkdb/src/indexed_storage.rs:5039-5079", "crates/prkdb/tests/indexed_db_tests.rs::an_update_does_not_read_bytes_from_a_refused_pending_put (RED committed in e8f9009)", "Task 2.17 settlement contract: after an admitted WAL write acknowledgement reaches client_bound, one barrier attempt uses the same client_bound. Two timed-out intervals quarantine affected collections; dependent reads and writes fail until reopen. Admission, predecessor waits and scheduling are outside this two-interval description; a late write may still land. Operator recovery: docs/guide/indexed-write-recovery.md"]
-regression_tests = ["test:crates/prkdb/tests/indexed_db_tests.rs::an_update_does_not_read_bytes_from_a_refused_pending_put"]
-changes = []
+regression_tests = ["test:crates/prkdb/tests/indexed_db_tests.rs::an_update_does_not_read_bytes_from_a_refused_pending_put", "test:crates/prkdb/tests/indexed_db_tests.rs::acknowledged_rmw::bulk_predicates_include_a_late_landed_write_only_after_settlement", "test:crates/prkdb/tests/indexed_db_tests.rs::acknowledged_rmw::a_panicking_settlement_barrier_wakes_key_bulk_and_read_waits", "test:crates/prkdb/src/index_maintenance.rs::tests::a_partial_key_hold_refuses_the_entire_group_before_canonical_reads_or_registration", "test:crates/prkdb/src/storage/wal_adapter.rs::tests::a_settlement_barrier_uses_the_configured_client_deadline", "test:crates/prkdb/src/storage/wal_adapter.rs::tests::a_real_wal_settlement_deadline_quarantines_indexed_storage_waits"]
+changes = ["86bcea1f7172214c638b55bf79b22dcfd09c5a33", "e2cd3de7443452dff617c3621e3146d574a3f834", "ff8616b0cef184946497f003c506a2019a6e5b1c", "1acf2c3964dd0e3161411c5529cdcd9bba764162", "a3f557a32fe066def83f6887934817f701590b24", "cfbf5a1f68b11645a2f9dc74228a62b3878b4360", "bd0ccd9dffe80214f9ba067cb959587f4d347dad"]
 
 [[finding]]
 id = "KEY-09"

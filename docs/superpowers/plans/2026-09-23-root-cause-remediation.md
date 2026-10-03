@@ -6003,6 +6003,9 @@ Note §11.
   - `iai`: `bench_stream_append_100` and `bench_stream_read_100` with their floors in
     `check_perf_gate_floors.sh`.
 - [ ] **Step 2: Probe and decision record.**
+  - Carried over from the Step 1 review: the 3.0x/10.0x stream floors are provisional codec-based plausibility checks; record first Linux instruction counts before calibration, preserving the unchanged regression rule. All comparisons use explicit uncompressed stream/reference workloads.
+  - A T4 verdict requires segment reclamation during the measured append window; `T4 UNJUDGEABLE` rows are missing evidence, not passes.
+  - T5 requires a separately measured, matched 1 GiB stream/keyed reopen pair; `wal-bench` does not run `recovery_bench` and currently cannot establish T5. Acceptance: raw reopen times and a truthful T5 verdict. Fixing/evidence commit: open.
   - Linux probe `probe=wal-bench` (maintainer-approved push per D10).
   - Decision record with raw rows and the T1–T5 verdicts. A miss goes to the maintainer with
     the cause and is not tuned away.
@@ -7027,6 +7030,8 @@ exit "$fail"
 ---
 
 ### Task 2.25: Phase 2 durable baseline and gate
+
+**Current bounded health slice:** `381a26cb1a8edbda425bc38ef5eaf1e7c5a1e3a8` catches six current `health_snapshot` survivors with unchanged production code. The exact elapsed `>` to `>=` equality mutation remains open: acceptance requires a deterministic exact-boundary witness or an individual equivalence proof, followed by the unchanged assembled Linux mutation gate. Do not treat the six local catches as a new full inventory.
 
 **Carried over from the d8248e5 Linux CI review:** run 37029506251's ten WAL-core
 mutation shards reported 106 surviving mutations (77 log, 18 segment, 5 compression,
