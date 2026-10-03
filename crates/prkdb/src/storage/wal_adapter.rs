@@ -541,7 +541,14 @@ impl Drop for InFlight {
 type ValueCache = ShardedLruCache<Vec<u8>, (Lsn, Vec<u8>)>;
 
 /// Refreshes `cache` from a committed frame's ops (see [`WalStorageAdapter::write`]).
-async fn refresh_cache(cache: &ValueCache, ops: Vec<BatchOp>, loc: RecordLoc) {
+async fn refresh_cache(cache: &ValueCache, mut ops: Vec<BatchOp>, loc: RecordLoc) {
+    if ops.len() == 1 {
+        match ops.pop().expect("one operation") {
+            BatchOp::Put { key, value } => cache.put(key, (loc.lsn, value)).await,
+            BatchOp::Delete { key } => cache.remove(&key).await,
+        }
+        return;
+    }
     let mut deleted = Vec::new();
     let mut written = Vec::new();
     for op in ops {
@@ -1922,6 +1929,95 @@ mod tests {
     use std::env;
     use std::fs;
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn single_op_cache_refresh_keeps_lsn_lru_and_delete_semantics() {
+        let cache = ValueCache::with_shard_count(2, 1);
+        let loc = |lsn| RecordLoc {
+            lsn,
+            segment: 1,
+            offset: 0,
+            payload_len: 0,
+        };
+        let put = |key: &[u8], value: &[u8]| BatchOp::Put {
+            key: key.to_vec(),
+            value: value.to_vec(),
+        };
+        refresh_cache(&cache, vec![put(b"a", b"one")], loc(10)).await;
+        refresh_cache(&cache, vec![put(b"b", b"two")], loc(20)).await;
+        assert_eq!(cache.get(&b"a".to_vec()).await, Some((10, b"one".to_vec())));
+        refresh_cache(&cache, vec![put(b"c", b"three")], loc(30)).await;
+        assert_eq!(
+            cache.get(&b"b".to_vec()).await,
+            None,
+            "the least-recently-used key must be evicted"
+        );
+        assert_eq!(cache.get(&b"a".to_vec()).await, Some((10, b"one".to_vec())));
+        refresh_cache(&cache, vec![put(b"a", b"updated")], loc(40)).await;
+        assert_eq!(
+            cache.get(&b"a".to_vec()).await,
+            Some((40, b"updated".to_vec()))
+        );
+        refresh_cache(
+            &cache,
+            vec![BatchOp::Delete { key: b"c".to_vec() }],
+            loc(50),
+        )
+        .await;
+        assert_eq!(cache.get(&b"c".to_vec()).await, None);
+        assert_eq!(cache.len().await, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn single_op_submission_refreshes_cache_only_after_acknowledgement() {
+        use prkdb_types::storage::WriteOp;
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = WalStorageAdapter::new(WalConfig {
+            log_dir: dir.path().to_path_buf(),
+            ..WalConfig::test_config()
+        })
+        .unwrap();
+        adapter.put(b"cached", b"original").await.unwrap();
+        let original = adapter.inner.cache.get(&b"cached".to_vec()).await.unwrap();
+        let stall = fault_injection::StallGuard::new(dir.path());
+        let ack = adapter
+            .submit_batch(vec![WriteOp::Put {
+                key: bytes::Bytes::from_static(b"cached"),
+                value: bytes::Bytes::from_static(b"updated"),
+            }])
+            .await
+            .unwrap();
+        assert_eq!(
+            adapter.inner.cache.get(&b"cached".to_vec()).await,
+            Some(original.clone())
+        );
+        assert_eq!(
+            adapter.get(b"cached").await.unwrap(),
+            Some(b"original".to_vec())
+        );
+        let mut transaction = Box::pin(adapter.acquire_transaction_write_guard());
+        let mut context = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            std::future::Future::poll(transaction.as_mut(), &mut context).is_pending(),
+            "the transaction barrier must remain held through acknowledgement and cache refresh"
+        );
+        drop(stall);
+        ack.await.unwrap();
+        let updated = adapter.inner.cache.get(&b"cached".to_vec()).await.unwrap();
+        assert!(updated.0 > original.0);
+        assert_eq!(updated.1, b"updated");
+        let guard = transaction.await;
+        drop(guard);
+        let ack = adapter
+            .submit_batch(vec![WriteOp::Delete {
+                key: bytes::Bytes::from_static(b"cached"),
+            }])
+            .await
+            .unwrap();
+        ack.await.unwrap();
+        assert_eq!(adapter.inner.cache.get(&b"cached".to_vec()).await, None);
+        assert_eq!(adapter.get(b"cached").await.unwrap(), None);
+    }
 
     /// STO-09: `builder(..).with_cache_capacity(n)` reaches `new_with_config`, which used
     /// to hard-code 100,000 entries and ignore the knob.

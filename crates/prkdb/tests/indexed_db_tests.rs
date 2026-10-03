@@ -1331,6 +1331,7 @@ mod acknowledged_rmw {
         fail_barrier: AtomicBool,
         barriers: AtomicUsize,
         submissions: AtomicUsize,
+        payload_ownership: std::sync::Mutex<Vec<bool>>,
         late: std::sync::Mutex<Option<Vec<WriteOp>>>,
     }
 
@@ -1352,6 +1353,7 @@ mod acknowledged_rmw {
                 fail_barrier: AtomicBool::new(false),
                 barriers: AtomicUsize::new(0),
                 submissions: AtomicUsize::new(0),
+                payload_ownership: std::sync::Mutex::new(Vec::new()),
                 late: std::sync::Mutex::new(None),
             })
         }
@@ -1392,6 +1394,13 @@ mod acknowledged_rmw {
             self.inner.allocation_lock()
         }
         async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
+            self.payload_ownership
+                .lock()
+                .unwrap()
+                .extend(ops.iter().filter_map(|op| match op {
+                    WriteOp::Put { value, .. } => Some(value.is_unique()),
+                    WriteOp::Delete { .. } => None,
+                }));
             self.submissions.fetch_add(1, Ordering::SeqCst);
             match self.next.swap(0, Ordering::SeqCst) {
                 1 => {
@@ -1498,6 +1507,259 @@ mod acknowledged_rmw {
         a.ack_gate.add_permits(1);
         let (_, result) = tokio::join!(slow, blocked);
         assert_eq!(result.unwrap().unwrap().role, "landed!");
+    }
+
+    #[tokio::test]
+    async fn unsubscribed_writes_transfer_unique_payloads_and_preserve_mixed_bulk_bytes() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert_batch(&[acct(1, "one", "a@x"), acct(2, "two", "b@x")])
+            .await
+            .unwrap();
+        assert!(
+            a.payload_ownership
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|unique| *unique),
+            "unsubscribed storage must own the payload buffers"
+        );
+        assert_eq!(
+            db.update_where::<Account, _, _>(|_| true, |r| r.role.push('!'))
+                .await
+                .unwrap(),
+            2
+        );
+        let mut tx = db.transaction();
+        tx.delete(&acct(1, "ignored", "ignored@x")).unwrap();
+        tx.insert(&acct(3, "three", "c@x")).unwrap();
+        tx.commit().await.unwrap();
+        assert!(db.get::<Account>(&1).await.unwrap().is_none());
+        assert_eq!(
+            db.get::<Account>(&2).await.unwrap(),
+            Some(acct(2, "two!", "b@x"))
+        );
+        assert_eq!(
+            db.get::<Account>(&3).await.unwrap(),
+            Some(acct(3, "three", "c@x"))
+        );
+        assert_eq!(
+            db.upsert_batch(&[acct(2, "replacement", "b@x"), acct(4, "four", "d@x")])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_by::<Account>("role", &"replacement")
+                .await
+                .unwrap(),
+            vec![acct(2, "replacement", "b@x")]
+        );
+        assert!(a
+            .payload_ownership
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|unique| *unique));
+        assert_eq!(db.count::<Account>().await.unwrap(), 3);
+    }
+
+    fn assert_inserted_event(
+        receiver: &mut tokio::sync::broadcast::Receiver<prkdb::indexed_storage::ChangeEvent>,
+        record: &Account,
+    ) {
+        match receiver.try_recv().unwrap() {
+            prkdb::indexed_storage::ChangeEvent::Inserted { data, .. } => {
+                assert_eq!(serde_json::from_slice::<Account>(&data).unwrap(), *record)
+            }
+            event => panic!("expected full inserted payload, got {event:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn subscribed_writes_retain_every_payload_in_mixed_and_bulk_events() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        let mut receiver = db.watch();
+        db.insert_batch(&[acct(1, "one", "a@x"), acct(2, "two", "b@x")])
+            .await
+            .unwrap();
+        assert_inserted_event(&mut receiver, &acct(1, "one", "a@x"));
+        assert_inserted_event(&mut receiver, &acct(2, "two", "b@x"));
+        assert_eq!(
+            db.update_where::<Account, _, _>(|_| true, |r| r.role.push('!'))
+                .await
+                .unwrap(),
+            2
+        );
+        let mut updated = Vec::new();
+        for _ in 0..2 {
+            match receiver.try_recv().unwrap() {
+                prkdb::indexed_storage::ChangeEvent::Inserted { data, .. } => {
+                    updated.push(serde_json::from_slice::<Account>(&data).unwrap())
+                }
+                event => panic!("expected bulk payload, got {event:?}"),
+            }
+        }
+        updated.sort_by_key(|r| r.id);
+        assert_eq!(
+            updated,
+            vec![acct(1, "one!", "a@x"), acct(2, "two!", "b@x")]
+        );
+        let mut tx = db.transaction();
+        tx.delete(&acct(1, "ignored", "ignored@x")).unwrap();
+        tx.insert(&acct(3, "three", "c@x")).unwrap();
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            prkdb::indexed_storage::ChangeEvent::Deleted { .. }
+        ));
+        assert_inserted_event(&mut receiver, &acct(3, "three", "c@x"));
+        assert!(
+            a.payload_ownership
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|unique| !*unique),
+            "subscribed writes retain result payloads"
+        );
+        assert_eq!(
+            db.get::<Account>(&3).await.unwrap(),
+            Some(acct(3, "three", "c@x"))
+        );
+    }
+
+    #[tokio::test]
+    async fn payload_retention_uses_the_pre_admission_subscriber_snapshot() {
+        for subscribed in [false, true] {
+            let a = Outcomes::new();
+            let db = IndexedStorage::new(a.clone());
+            db.insert(&acct(9, "warm", "warm@x")).await.unwrap();
+            a.payload_ownership.lock().unwrap().clear();
+            let prior_receiver = subscribed.then(|| db.watch());
+            a.next.store(2, Ordering::SeqCst);
+            let candidate = acct(1, "complete payload", "a@x");
+            let write = db.insert(&candidate);
+            tokio::pin!(write);
+            assert!(futures::poll!(&mut write).is_pending());
+            drop(prior_receiver);
+            let mut late_receiver = db.watch();
+            assert_eq!(*a.payload_ownership.lock().unwrap(), vec![!subscribed]);
+            a.ack_gate.add_permits(1);
+            write.await.unwrap();
+            if subscribed {
+                assert_inserted_event(&mut late_receiver, &candidate);
+            } else {
+                assert!(matches!(
+                    late_receiver.try_recv(),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                ));
+            }
+            assert_eq!(
+                db.get::<Account>(&1).await.unwrap(),
+                Some(candidate.clone())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn transferred_payload_survives_cancellation_before_submission() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        a.payload_ownership.lock().unwrap().clear();
+        a.next.store(1, Ordering::SeqCst);
+        let refused_record = acct(1, "refused", "a@x");
+        let refused = db.insert(&refused_record);
+        tokio::pin!(refused);
+        assert!(futures::poll!(&mut refused).is_pending());
+        let submitted = a.submissions.load(Ordering::SeqCst);
+        let accepted = acct(1, "cancelled-before-submit", "a@x");
+        {
+            let cancelled = db.insert(&accepted);
+            tokio::pin!(cancelled);
+            assert!(futures::poll!(&mut cancelled).is_pending());
+        }
+        assert_eq!(a.submissions.load(Ordering::SeqCst), submitted);
+        a.refused_gate.add_permits(1);
+        assert!(matches!(
+            refused.await,
+            Err(StorageError::WriteBackpressure(_))
+        ));
+        let updated = db
+            .update::<Account, _>(&1, |r| r.role.push('!'))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated, acct(1, "cancelled-before-submit!", "a@x"));
+        assert!(a
+            .payload_ownership
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|unique| *unique));
+    }
+
+    #[tokio::test]
+    async fn payload_bytes_survive_post_submit_cancellation_with_and_without_subscribers() {
+        for subscribed in [false, true] {
+            let a = Outcomes::new();
+            let db = IndexedStorage::new(a.clone());
+            db.insert(&acct(1, "original", "a@x")).await.unwrap();
+            a.payload_ownership.lock().unwrap().clear();
+            let _receiver = subscribed.then(|| db.watch());
+            a.next.store(2, Ordering::SeqCst);
+            let accepted = acct(1, "cancelled-after-submit", "a@x");
+            {
+                let cancelled = db.insert(&accepted);
+                tokio::pin!(cancelled);
+                assert!(futures::poll!(&mut cancelled).is_pending());
+            }
+            assert_eq!(*a.payload_ownership.lock().unwrap(), vec![!subscribed]);
+            a.ack_gate.add_permits(1);
+            let updated = db
+                .update::<Account, _>(&1, |r| r.role.push('!'))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(updated, acct(1, "cancelled-after-submit!", "a@x"));
+            assert!(a
+                .payload_ownership
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|unique| *unique == !subscribed));
+        }
+    }
+
+    #[tokio::test]
+    async fn transferred_payload_survives_uncertain_mixed_frame_settlement() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert_batch(&[acct(1, "original", "a@x"), acct(2, "delete", "b@x")])
+            .await
+            .unwrap();
+        a.payload_ownership.lock().unwrap().clear();
+        a.next.store(3, Ordering::SeqCst);
+        let mut tx = db.transaction();
+        tx.delete(&acct(2, "ignored", "ignored@x")).unwrap();
+        tx.insert(&acct(1, "late full payload", "a@x")).unwrap();
+        assert!(matches!(
+            tx.commit().await,
+            Err(StorageError::WriteNotConfirmed(_))
+        ));
+        assert_eq!(*a.payload_ownership.lock().unwrap(), vec![true]);
+        let query = db.query_by::<Account>("role", &"late full payload");
+        tokio::pin!(query);
+        assert!(futures::poll!(&mut query).is_pending());
+        a.barrier_gate.add_permits(1);
+        assert_eq!(
+            query.await.unwrap(),
+            vec![acct(1, "late full payload", "a@x")]
+        );
+        assert!(db.get::<Account>(&2).await.unwrap().is_none());
+        assert_eq!(db.count::<Account>().await.unwrap(), 1);
+        assert_eq!(a.barriers.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

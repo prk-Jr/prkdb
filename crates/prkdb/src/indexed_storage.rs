@@ -3602,22 +3602,31 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             groups,
             held,
             want_existed,
+            if emit_events {
+                im::PayloadRetention::Retain
+            } else {
+                im::PayloadRetention::Transfer
+            },
         )
         .await?;
         if emit_events {
             for c in &done {
                 // Ignore send errors: a subscriber may have gone since the count.
-                let _ = self.change_tx.send(match &c.data {
-                    Some(data) => ChangeEvent::Inserted {
+                let _ = self.change_tx.send(match c.kind {
+                    im::WriteKind::Put => ChangeEvent::Inserted {
                         collection: c.collection.to_string(),
                         id: id_of(&c.pk),
-                        data: data.to_vec(),
+                        data: c
+                            .data
+                            .as_ref()
+                            .expect("event eligibility retained the payload")
+                            .to_vec(),
                     },
-                    None if c.existed => ChangeEvent::Deleted {
+                    im::WriteKind::Delete if c.existed => ChangeEvent::Deleted {
                         collection: c.collection.to_string(),
                         id: id_of(&c.pk),
                     },
-                    None => continue,
+                    im::WriteKind::Delete => continue,
                 });
             }
         }

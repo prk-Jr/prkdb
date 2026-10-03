@@ -1596,6 +1596,20 @@ pub(crate) struct CollectionWrites {
     pub(crate) index: Option<Arc<CollectionIndex>>,
 }
 
+/// Whether the result needs payload bytes after storage owns the operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PayloadRetention {
+    Retain,
+    Transfer,
+}
+
+/// Operation identity is independent of optional retained result bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteKind {
+    Put,
+    Delete,
+}
+
 /// What one committed key write did.
 pub(crate) struct Committed {
     pub(crate) collection: Arc<str>,
@@ -1604,7 +1618,8 @@ pub(crate) struct Committed {
     /// reserved and all earlier outcomes settled. Admission-only blind writes may retain
     /// speculative existence; callers never expose that as an exact count or effect event.
     pub(crate) existed: bool,
-    /// The bytes stored, `None` for a delete.
+    pub(crate) kind: WriteKind,
+    /// Stored bytes retained for the result only when requested; identity is `kind`.
     pub(crate) data: Option<bytes::Bytes>,
 }
 
@@ -1672,13 +1687,15 @@ fn shards_of(index: &CollectionIndex, group: &CollectionWrites) -> (Shards, Shar
 /// `held`: the caller's exact key reservation or bulk namespace hold; released after
 /// registration once the detached tail owns bookkeeping. `want_existed`: fence all
 /// target keys and compute canonical [`Committed::existed`], using get_many for unindexed
-/// collections.
+/// collections. `payloads` independently selects whether to retain stored bytes in the
+/// result or transfer their ownership to storage; it never changes operation identity.
 pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
     storage: Arc<S>,
     registry: &IndexRegistry,
     mut groups: Groups,
     held: Option<Exclusive>,
     want_existed: bool,
+    payloads: PayloadRetention,
 ) -> Result<CommittedList, StorageError> {
     if groups.len() > 1 {
         groups.sort_by_key(|g| g.coll);
@@ -1923,12 +1940,15 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
             }
         }
     }
-    for p in &prepared {
-        for write in &p.writes {
-            if let Some(next) = &write.next {
+    for p in &mut prepared {
+        for write in &mut p.writes {
+            if let Some(next) = &mut write.next {
                 ops.push(WriteOp::Put {
                     key: write.pk.clone(),
-                    value: next.data.clone(),
+                    value: match payloads {
+                        PayloadRetention::Retain => next.data.clone(),
+                        PayloadRetention::Transfer => std::mem::take(&mut next.data),
+                    },
                 });
             }
         }
@@ -2018,7 +2038,15 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                 collection: p.name.clone(),
                 pk: write.pk,
                 existed,
-                data: write.next.map(|n| n.data),
+                kind: if write.next.is_some() {
+                    WriteKind::Put
+                } else {
+                    WriteKind::Delete
+                },
+                data: match payloads {
+                    PayloadRetention::Retain => write.next.map(|n| n.data),
+                    PayloadRetention::Transfer => None,
+                },
             });
         }
     }
