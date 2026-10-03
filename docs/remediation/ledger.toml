@@ -1204,7 +1204,7 @@ severity = "high"
 phase = 2
 status = "in_progress"
 sources = ["task-2.17-codex-review-2026-10-02"]
-evidence = ["crates/prkdb/src/index_maintenance.rs:1048-1110", "crates/prkdb/src/indexed_storage.rs:5039-5079", "crates/prkdb/tests/indexed_db_tests.rs::an_update_does_not_read_bytes_from_a_refused_pending_put (RED committed in e8f9009)"]
+evidence = ["crates/prkdb/src/index_maintenance.rs:1048-1110", "crates/prkdb/src/indexed_storage.rs:5039-5079", "crates/prkdb/tests/indexed_db_tests.rs::an_update_does_not_read_bytes_from_a_refused_pending_put (RED committed in e8f9009)", "Task 2.17 settlement contract: after an admitted WAL write acknowledgement reaches client_bound, one barrier attempt uses the same client_bound. Two timed-out intervals quarantine affected collections; dependent reads and writes fail until reopen. Admission, predecessor waits and scheduling are outside this two-interval description; a late write may still land. Operator recovery: docs/guide/indexed-write-recovery.md"]
 regression_tests = ["test:crates/prkdb/tests/indexed_db_tests.rs::an_update_does_not_read_bytes_from_a_refused_pending_put"]
 changes = []
 
