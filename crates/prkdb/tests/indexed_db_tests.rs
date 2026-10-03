@@ -1441,6 +1441,18 @@ mod acknowledged_rmw {
                         ))
                     }))
                 }
+                5 => {
+                    self.inner.submit_batch(ops).await?.await?;
+                    panic!("injected panic after storage accepted the frame");
+                }
+                6 => {
+                    self.inner.submit_batch(ops).await?.await?;
+                    let gate = self.ack_gate.clone();
+                    Ok(WriteAck::pending(async move {
+                        gate.acquire().await.unwrap().forget();
+                        panic!("injected acknowledgement panic");
+                    }))
+                }
                 _ => self.inner.submit_batch(ops).await,
             }
         }
@@ -1520,6 +1532,110 @@ mod acknowledged_rmw {
         a.ack_gate.add_permits(1);
         let (_, result) = tokio::join!(slow, blocked);
         assert_eq!(result.unwrap().unwrap().role, "landed!");
+    }
+
+    #[tokio::test]
+    async fn inline_and_suspended_tail_panics_quarantine_unknown_accepted_frames() {
+        for mode in [5, 6] {
+            let a = Outcomes::new();
+            let db = IndexedStorage::new(a.clone());
+            db.insert(&acct(1, "original", "a@x")).await.unwrap();
+            a.next.store(mode, Ordering::SeqCst);
+            let record = acct(1, "accepted", "a@x");
+            let write = db.insert(&record);
+            tokio::pin!(write);
+            let error = if mode == 6 {
+                assert!(futures::poll!(&mut write).is_pending());
+                a.ack_gate.add_permits(1);
+                write.await.unwrap_err()
+            } else {
+                write.await.unwrap_err()
+            };
+            assert!(matches!(error, StorageError::Internal(ref context)
+                if context.contains("outcome unknown") && context.contains("reopen")));
+            let callbacks = AtomicUsize::new(0);
+            let submitted = a.submissions.load(Ordering::SeqCst);
+            let dependent = db
+                .update::<Account, _>(&1, |_| {
+                    callbacks.fetch_add(1, Ordering::SeqCst);
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(dependent, StorageError::Internal(ref context)
+                if context.contains("quarantined") && context.contains("reopen")));
+            assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+            assert_eq!(a.submissions.load(Ordering::SeqCst), submitted);
+            assert_eq!(a.barriers.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unpolled_registered_ack_tail_does_not_block_a_same_key_callback() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        a.next.store(2, Ordering::SeqCst);
+        let replacement = acct(1, "replacement", "a@x");
+        let registered = db.insert(&replacement);
+        tokio::pin!(registered);
+        assert!(futures::poll!(&mut registered).is_pending());
+        a.ack_gate.add_permits(1);
+        // Keep the registered caller alive without polling it again. Its ready
+        // storage acknowledgement must complete bookkeeping independently.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            db.update::<Account, _>(&1, |r| r.role.push('!')),
+        )
+        .await
+        .expect("registered tails must progress without further caller polling")
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.role, "replacement!");
+        registered.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn buffered_eight_inserts_allow_bulk_updates_in_the_stream_loop_body() {
+        use futures::{stream, StreamExt};
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(0, "original", "0@x")).await.unwrap();
+        let mut inserts = stream::iter(1..=8)
+            .map(|id| {
+                let db = &db;
+                let a = &a;
+                async move {
+                    a.next.store(2, Ordering::SeqCst);
+                    db.insert(&acct(id, "inserted", &format!("{id}@x"))).await
+                }
+            })
+            .buffered(8);
+        let next = inserts.next();
+        tokio::pin!(next);
+        assert!(futures::poll!(&mut next).is_pending());
+        assert_eq!(a.submissions.load(Ordering::SeqCst), 9);
+        // Release the first yielded item separately, then make every other ack
+        // ready while the stream's caller is inside its bulk-update loop body.
+        a.ack_gate.add_permits(1);
+        next.await.unwrap().unwrap();
+        a.ack_gate.add_permits(7);
+        let changed = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            db.update_where::<Account, _, _>(|_| true, |r| r.role.push('!')),
+        )
+        .await
+        .expect("buffered registered tails must settle while the loop body awaits bulk")
+        .unwrap();
+        assert_eq!(changed, 9);
+        while let Some(result) = inserts.next().await {
+            result.unwrap();
+        }
+        for id in 1..=8 {
+            assert_eq!(
+                db.get::<Account>(&id).await.unwrap().unwrap().role,
+                "inserted!"
+            );
+        }
     }
 
     #[tokio::test]

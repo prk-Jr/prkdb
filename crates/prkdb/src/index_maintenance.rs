@@ -1425,59 +1425,84 @@ where
     index.healthy_wait(refuse).await??;
     index.in_flight.fetch_add(1, Ordering::SeqCst);
     drop(guard);
-    DetachOnDrop::new(async move {
-        let acked = match storage.submit_batch(ops).await {
-            Ok(ack) => ack.await,
-            Err(e) => Err(e),
-        };
-        if acked.as_ref().is_err_and(|e| !refused_before_queueing(e)) {
-            tokio::spawn(async move {
-                match settle(&*storage).await {
-                    Ok(()) => index.end_in_flight(),
-                    Err(error) => index.quarantine(&error),
-                }
-            });
-        } else {
-            index.end_in_flight();
-        }
-        acked
-    })
+    let completion_indexes = smallvec::smallvec![index.clone()];
+    StartedTail::start(
+        async move {
+            let acked = match storage.submit_batch(ops).await {
+                Ok(ack) => ack.await,
+                Err(e) => Err(e),
+            };
+            if acked.as_ref().is_err_and(|e| !refused_before_queueing(e)) {
+                tokio::spawn(async move {
+                    match settle(&*storage).await {
+                        Ok(()) => index.end_in_flight(),
+                        Err(error) => index.quarantine(&error),
+                    }
+                });
+            } else {
+                index.end_in_flight();
+            }
+            acked
+        },
+        completion_indexes,
+    )
+    .await
+    .finish()
     .await
 }
 
-/// Runs a write's tail (submit, acknowledgement, bookkeeping) in the caller's task, and,
-/// if the caller drops it first, finishes it in a task of its own: a write's bookkeeping
-/// always completes, and the common path costs no task spawn.
-struct DetachOnDrop<F: std::future::Future<Output: Send + 'static> + Send + 'static>(
-    Option<std::pin::Pin<Box<F>>>,
-);
-
-impl<F: std::future::Future<Output: Send + 'static> + Send + 'static> DetachOnDrop<F> {
-    fn new(f: F) -> Self {
-        Self(Some(Box::pin(f)))
-    }
+/// Starts every registered tail before its caller can suspend elsewhere. Ready tails
+/// finish inline; a suspended tail owns exactly one independent completion task. Dropping
+/// its handle detaches that task, without another spawn or an additional queue. Generic
+/// adapters retain their own acknowledgement/liveness contracts; WAL bounds are unchanged.
+enum StartedTail<T> {
+    Ready(Result<T, StorageError>),
+    Running(tokio::task::JoinHandle<Result<T, StorageError>>),
 }
 
-impl<F: std::future::Future<Output: Send + 'static> + Send + 'static> std::future::Future
-    for DetachOnDrop<F>
-{
-    type Output = F::Output;
-
-    fn poll(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<F::Output> {
-        let fut = self.0.as_mut().expect("polled after completion");
-        let out = std::task::ready!(fut.as_mut().poll(cx));
-        self.0 = None;
-        std::task::Poll::Ready(out)
+impl<T: Send + 'static> StartedTail<T> {
+    async fn start<F>(future: F, indexes: PerGroup<Arc<CollectionIndex>>) -> Self
+    where
+        F: std::future::Future<Output = Result<T, StorageError>> + Send + 'static,
+    {
+        use futures::FutureExt;
+        let guarded = async move {
+            match std::panic::AssertUnwindSafe(future).catch_unwind().await {
+                Ok(result) => result,
+                Err(_) => {
+                    // Storage may have accepted the write before panicking. Keep its
+                    // unresolved counts/claims fenced and refuse dependent operations.
+                    let error = StorageError::Internal(
+                        "registered write completion panicked; outcome unknown; reopen the database".into(),
+                    );
+                    for index in indexes {
+                        index.quarantine(&error);
+                    }
+                    Err(error)
+                }
+            }
+        };
+        let mut future = Box::pin(guarded);
+        // This wrapper always returns Ready: it cannot leave registration ownership
+        // dormant in a caller that stops polling before its detached task starts.
+        match futures::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(future.as_mut(), cx))
+        })
+        .await
+        {
+            std::task::Poll::Ready(result) => Self::Ready(result),
+            std::task::Poll::Pending => Self::Running(tokio::spawn(future)),
+        }
     }
-}
 
-impl<F: std::future::Future<Output: Send + 'static> + Send + 'static> Drop for DetachOnDrop<F> {
-    fn drop(&mut self) {
-        if let Some(rest) = self.0.take() {
-            tokio::spawn(rest);
+    async fn finish(self) -> Result<T, StorageError> {
+        match self {
+            Self::Ready(result) => result,
+            Self::Running(task) => task.await.map_err(|error| {
+                StorageError::Internal(format!(
+                    "registered write completion task failed ({error}); outcome unknown; reopen the database"
+                ))
+            })?,
         }
     }
 }
@@ -1918,6 +1943,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
     // Registered: a read-modify-write's hold ends here, before the write is submitted.
     // Nothing below awaits before the write task owns the registration.
     let mut prepared: PerGroup<Prepared> = SmallVec::new();
+    let completion_indexes = indexes.clone();
     for ((group, index), existed) in groups.into_iter().zip(indexes).zip(existed) {
         prepared.push(Prepared {
             index,
@@ -1960,82 +1986,86 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
         }
     }
 
-    let tail = DetachOnDrop::new(async move {
-        // Set on every path out of here, so later writes to the same keys never wait on
-        // a write that is not coming.
-        let signal = SetOnDrop(submitted);
-        let ready = async {
-            for prior in priors {
-                if prepared.len() == 1 {
-                    prepared[0].index.healthy_wait(prior.wait()).await?;
-                } else {
-                    futures::future::try_join_all(
-                        prepared.iter().map(|p| p.index.healthy_wait(prior.wait())),
-                    )
-                    .await?;
+    let tail = StartedTail::start(
+        async move {
+            // Set on every path out of here, so later writes to the same keys never wait on
+            // a write that is not coming.
+            let signal = SetOnDrop(submitted);
+            let ready = async {
+                for prior in priors {
+                    if prepared.len() == 1 {
+                        prepared[0].index.healthy_wait(prior.wait()).await?;
+                    } else {
+                        futures::future::try_join_all(
+                            prepared.iter().map(|p| p.index.healthy_wait(prior.wait())),
+                        )
+                        .await?;
+                    }
                 }
+                for p in &prepared {
+                    p.index.check_healthy()?;
+                }
+                Ok::<(), StorageError>(())
             }
-            for p in &prepared {
-                p.index.check_healthy()?;
-            }
-            Ok::<(), StorageError>(())
-        }
-        .await;
-        if let Err(error) = ready {
-            // This tail has never called submit: only its own definitely unsubmitted
-            // claims/counts may be released. Uncertain predecessors remain fenced.
-            for p in &mut prepared {
-                p.index.finish(p.defs, &mut p.writes, false);
-            }
-            return Err(error);
-        }
-        let submit = storage.submit_batch(ops).await;
-        drop(signal);
-        let acked = match submit {
-            Ok(ack) => ack.await,
-            Err(e) => Err(e),
-        };
-        match acked {
-            Ok(()) => {
+            .await;
+            if let Err(error) = ready {
+                // This tail has never called submit: only its own definitely unsubmitted
+                // claims/counts may be released. Uncertain predecessors remain fenced.
                 for p in &mut prepared {
-                    p.index.finish(p.defs, &mut p.writes, true);
+                    p.index.finish(p.defs, &mut p.writes, false);
                 }
-                Ok(prepared)
+                return Err(error);
             }
-            Err(e) => {
-                if refused_before_queueing(&e) {
+            let submit = storage.submit_batch(ops).await;
+            drop(signal);
+            let acked = match submit {
+                Ok(ack) => ack.await,
+                Err(e) => Err(e),
+            };
+            match acked {
+                Ok(()) => {
                     for p in &mut prepared {
-                        p.index.finish(p.defs, &mut p.writes, false);
+                        p.index.finish(p.defs, &mut p.writes, true);
                     }
-                } else {
-                    // It may have landed, or land later: the indexes cannot be trusted
-                    // until a barrier has settled it, and its claims stay until then.
-                    for p in &prepared {
-                        p.index.unload();
-                    }
-                    tokio::spawn(async move {
-                        match settle(&*storage).await {
-                            Ok(()) => {
-                                for p in &mut prepared {
-                                    p.index.finish(p.defs, &mut p.writes, false);
-                                }
-                            }
-                            Err(error) => {
-                                for p in &prepared {
-                                    p.index.quarantine(&error);
-                                }
-                            }
-                        }
-                    });
+                    Ok(prepared)
                 }
-                Err(e)
+                Err(e) => {
+                    if refused_before_queueing(&e) {
+                        for p in &mut prepared {
+                            p.index.finish(p.defs, &mut p.writes, false);
+                        }
+                    } else {
+                        // It may have landed, or land later: the indexes cannot be trusted
+                        // until a barrier has settled it, and its claims stay until then.
+                        for p in &prepared {
+                            p.index.unload();
+                        }
+                        tokio::spawn(async move {
+                            match settle(&*storage).await {
+                                Ok(()) => {
+                                    for p in &mut prepared {
+                                        p.index.finish(p.defs, &mut p.writes, false);
+                                    }
+                                }
+                                Err(error) => {
+                                    for p in &prepared {
+                                        p.index.quarantine(&error);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Err(e)
+                }
             }
-        }
-    });
-    // The detached tail owns all bookkeeping before releasing pre-registration holds.
+        },
+        completion_indexes,
+    )
+    .await;
+    // The started tail owns all bookkeeping before releasing pre-registration holds.
     // Later blind writes keep admission-only pipelining while another key can reserve.
     drop(holds);
-    let prepared = tail.await?;
+    let prepared = tail.finish().await?;
 
     let mut done: CommittedList = SmallVec::new();
     for p in prepared {
