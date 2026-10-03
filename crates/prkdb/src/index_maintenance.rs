@@ -19,7 +19,7 @@
 //! works out which keys hold a record (in-flight writes first, then the indexes), checks
 //! the unique fields of the records it is about to store against the indexes **and the
 //! unique values in-flight writes claim** (spec §8: fail before mutation), and records its
-//! own claims and its keys' pending bytes. A unique value's entries and claims live in one
+//! own claims and its keys' pending outcomes. A unique value's entries and claims live in one
 //! shard, so its check and its claim happen under one lock: two writers of one value cannot
 //! both pass. The write is then submitted ([`StorageAdapter::submit_batch`]: one WAL frame,
 //! its place in the log fixed when the call returns) and its acknowledgement awaited
@@ -37,10 +37,11 @@
 //! (submit, acknowledgement, bookkeeping) completes even if the caller drops its future.
 //! Unique checks are conservative: a value an in-flight write moves away from stays held
 //! until that write is acknowledged. A collection without indexes registers only its keys,
-//! for per-key ordering and for read-modify-writes. A read-modify-write (`update`, `update_where`,
-//! `delete_where`) holds the collection's async `write` mutex from its read until its
-//! write is registered ([`Exclusive`]), and reads the pending bytes of an in-flight write
-//! to the same key before storage, which does not have them yet.
+//! for per-key ordering and for read-modify-writes. A key RMW reserves its complete input
+//! key set under the shard locks, waits every registered predecessor outcome, and reads
+//! canonical storage. Shared namespace gates permit independent-key progress; bulk RMW
+//! owns the exclusive namespace gate before the write mutex and drains the collection.
+//! Failed bounded settlement quarantines the collection until reopen.
 //!
 //! The locks and indexes are shared by every `IndexedStorage` over one storage (keyed by
 //! the storage's [`allocation_lock`](StorageAdapter::allocation_lock), as the catalog's
@@ -144,6 +145,22 @@ fn encode_simple_json(json: &[u8]) -> Option<Vec<u8>> {
         }
         _ => None,
     }
+}
+
+/// Reuses a plain string's serializer buffer only when its capacity already matches
+/// the encoded key length. Other scalars retain the existing right-sized encoding;
+/// serializer scratch capacity must not become retained index state.
+fn encode_owned_json_value(mut json: Vec<u8>) -> Result<Vec<u8>, StorageError> {
+    if json.first() == Some(&b'"') && json.len() >= 2 && json.last() == Some(&b'"') {
+        let body = &json[1..json.len() - 1];
+        if !body.contains(&b'\\') && !body.contains(&0) && json.capacity() == json.len() + 1 {
+            json[0] = TAG_STR;
+            json.truncate(json.len() - 1);
+            json.extend_from_slice(&[0x00, 0x01]);
+            return Ok(json);
+        }
+    }
+    encode_json_value(&json)
 }
 
 /// The index key of a query value: the same encoding as [`encode_json_value`].
@@ -251,7 +268,7 @@ pub(crate) fn index_values_of<T: Indexed>(record: &T) -> Result<IndexValues, Sto
     record
         .index_values()
         .into_iter()
-        .map(|(field, json)| Ok((field, encode_json_value(&json)?)))
+        .map(|(field, json)| Ok((field, encode_owned_json_value(json)?)))
         .collect()
 }
 
@@ -420,6 +437,8 @@ const SHARDS: usize = 256;
 #[derive(Debug, Default)]
 struct KeyShard {
     pending: FastMap<Pk, Pending>,
+    /// Allocated only while an RMW reserves keys in this shard.
+    reservations: Option<FastMap<Pk, Arc<Submitted>>>,
     /// Registered writes to this shard's keys not yet finished (a rebuild waits for every
     /// shard's to reach zero). Counted under the shard's lock: no shared counter that every
     /// writer of the collection would bounce between cores.
@@ -581,10 +600,10 @@ impl ValueShard {
 /// The in-flight (registered, not yet finished) writes to one key.
 #[derive(Debug)]
 struct Pending {
-    /// The latest of them: its sequence number, the bytes it stores (`None`: delete), and
+    /// The latest of them: its sequence number, whether it puts a record, and
     /// whether it has been submitted to storage yet.
     seq: u64,
-    data: Option<bytes::Bytes>,
+    present: bool,
     submitted: Arc<Submitted>,
     count: usize,
     /// One of them deletes the key (so the last to finish drops any deletion marker).
@@ -641,6 +660,7 @@ impl Drop for SetOnDrop {
 struct Meta {
     loaded: bool,
     exclusive: bool,
+    quarantine: Option<String>,
 }
 
 /// One collection's indexes and in-flight writes.
@@ -655,6 +675,9 @@ struct Meta {
 pub(crate) struct CollectionIndex {
     pub(crate) name: Arc<str>,
     write: Arc<tokio::sync::Mutex<()>>,
+    namespace: Arc<tokio::sync::RwLock<()>>,
+    quarantined: tokio::sync::Notify,
+    quarantine_set: std::sync::atomic::AtomicBool,
     meta: RwLock<Meta>,
     keys: Box<[Mutex<KeyShard>]>,
     values: Box<[Mutex<ValueShard>]>,
@@ -807,6 +830,9 @@ impl CollectionIndex {
         Self {
             name: Arc::from(name),
             write: Arc::new(tokio::sync::Mutex::new(())),
+            namespace: Arc::new(tokio::sync::RwLock::new(())),
+            quarantined: tokio::sync::Notify::new(),
+            quarantine_set: std::sync::atomic::AtomicBool::new(false),
             meta: RwLock::new(Meta::default()),
             keys: (0..SHARDS).map(|_| Mutex::default()).collect(),
             values: (0..SHARDS).map(|_| Mutex::default()).collect(),
@@ -857,45 +883,83 @@ impl CollectionIndex {
         self.meta.read().loaded
     }
 
-    /// The bytes the latest in-flight write to `pk` stores: `Some(None)` for a delete,
-    /// `None` if no write to `pk` is in flight. A read-modify-write reads this before
-    /// storage, which does not have the write yet.
-    pub(crate) fn pending_record(&self, pk: &[u8]) -> Option<Option<Vec<u8>>> {
-        self.keys[self.key_shard(pk)]
-            .lock()
-            .pending
-            .get(pk)
-            .map(|p| p.data.as_ref().map(|d| d.to_vec()))
-    }
-
-    /// Every key with a write in flight and the bytes its latest one stores.
-    pub(crate) fn pending_records(&self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-        let mut out = Vec::new();
-        for shard in self.keys.iter() {
-            out.extend(
-                shard
-                    .lock()
-                    .pending
-                    .iter()
-                    .map(|(pk, p)| (pk.to_vec(), p.data.as_ref().map(|d| d.to_vec()))),
-            );
+    /// A quarantined collection retains its unresolved mutations until reopen.
+    pub(crate) fn check_healthy(&self) -> Result<(), StorageError> {
+        if !self.quarantine_set.load(Ordering::Acquire) {
+            return Ok(());
         }
-        out
+        if let Some(reason) = &self.meta.read().quarantine {
+            return Err(StorageError::Internal(format!(
+                "collection {} quarantined ({reason}); dependent write \
+                 was not submitted; reopen the database",
+                self.name
+            )));
+        }
+        Ok(())
     }
 
-    /// Waits until no write to this collection is in flight.
-    async fn drain(&self) {
+    fn quarantine(&self, error: &StorageError) {
+        {
+            let mut meta = self.meta.write();
+            meta.loaded = false;
+            meta.quarantine.get_or_insert_with(|| error.to_string());
+            self.quarantine_set.store(true, Ordering::Release);
+        }
+        self.quarantined.notify_waiters();
+        self.drained.notify_waiters();
+    }
+
+    /// Every dependent asynchronous wait is interrupted by quarantine.
+    pub(crate) async fn healthy_wait<F: std::future::Future>(
+        &self,
+        future: F,
+    ) -> Result<F::Output, StorageError> {
+        let quarantine = self.quarantined.notified();
+        self.check_healthy()?;
+        tokio::select! {
+            biased;
+            _ = quarantine => {
+                self.check_healthy()?;
+                unreachable!("only quarantine signals this notification")
+            }
+            result = future => {
+                self.check_healthy()?;
+                Ok(result)
+            }
+        }
+    }
+
+    /// Waits for all registered predecessors, or only those of reserved `keys`.
+    async fn drain(&self, keys: Option<&[Pk]>) -> Result<(), StorageError> {
+        // An RAII counter also handles cancellation of a waiting input/reload.
+        struct Waiting<'a>(&'a AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         self.draining.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&self.draining);
         loop {
             let notified = self.drained.notified();
-            if self.in_flight.load(Ordering::SeqCst) == 0
-                && self.keys.iter().all(|shard| shard.lock().in_flight == 0)
-            {
-                break;
+            self.check_healthy()?;
+            let ready = match keys {
+                Some(keys) => keys.iter().all(|pk| {
+                    !self.keys[self.key_shard(pk)]
+                        .lock()
+                        .pending
+                        .contains_key(pk)
+                }),
+                None => {
+                    self.in_flight.load(Ordering::SeqCst) == 0
+                        && self.keys.iter().all(|shard| shard.lock().in_flight == 0)
+                }
+            };
+            if ready {
+                return Ok(());
             }
-            notified.await;
+            self.healthy_wait(notified).await?;
         }
-        self.draining.fetch_sub(1, Ordering::SeqCst);
     }
 
     fn end_in_flight(&self) {
@@ -908,6 +972,24 @@ impl CollectionIndex {
 
     /// Replaces the indexes with `records` (a rebuild); no write is in flight.
     fn install(&self, defs: &[IndexDef], records: Vec<(Pk, IndexValues)>) {
+        if !defs.is_empty() && records.is_empty() && self.fields.get().is_none() {
+            let mut meta = self.meta.write();
+            if meta.quarantine.is_some() {
+                return;
+            }
+            // An empty canonical first load has never admitted an indexed write:
+            // registration requires loaded metadata and field definitions. The shards
+            // are therefore still their pristine defaults. Recovery after established
+            // fields always takes the full clearing path below, even for no rows.
+            if !meta.loaded && self.fields.get().is_none() {
+                let _ = self
+                    .unique
+                    .set(defs.iter().filter(|d| d.unique).map(|d| d.field).collect());
+                let _ = self.fields.set(defs.iter().map(|d| d.field).collect());
+                meta.loaded = true;
+                return;
+            }
+        }
         let _ = self
             .unique
             .set(defs.iter().filter(|d| d.unique).map(|d| d.field).collect());
@@ -923,6 +1005,9 @@ impl CollectionIndex {
                 .insert(pk, (0, Some(record)));
         }
         let mut meta = self.meta.write();
+        if meta.quarantine.is_some() {
+            return;
+        }
         for (shard, fresh) in self.keys.iter().zip(keys) {
             let mut shard = shard.lock();
             shard.records = fresh.records;
@@ -937,7 +1022,7 @@ impl CollectionIndex {
 
     /// Drops the indexes after a failed write (its frame may or may not be in the log);
     /// they are rebuilt from storage once no write is in flight. In-flight writes' claims
-    /// and pending bytes stay.
+    /// and pending outcomes stay.
     fn unload(&self) {
         let mut meta = self.meta.write();
         meta.loaded = false;
@@ -982,9 +1067,8 @@ impl CollectionIndex {
                 }
             }
             keys.in_flight -= 1;
-            let drained = keys.in_flight == 0;
             drop(keys);
-            if drained && self.draining.load(Ordering::SeqCst) > 0 {
+            if self.draining.load(Ordering::SeqCst) > 0 {
                 self.drained.notify_waiters();
             }
         }
@@ -1051,32 +1135,136 @@ impl CollectionIndex {
     }
 }
 
-/// A read-modify-write's hold on one collection, from before its read until its write is
-/// registered: no other write registers meanwhile (they wait for `write`), so what it read
-/// (storage overlaid with the in-flight writes) is what its write replaces. Writes already
-/// in flight are not waited for: they are ordered before it, and their pending bytes are
-/// what it reads. [`commit`] releases it as soon as the write is registered, before the
-/// write is submitted.
+/// Namespace gates separate bulk selection from independent key input reservations.
+enum NamespaceGuard {
+    Shared {
+        _guard: tokio::sync::OwnedRwLockReadGuard<()>,
+    },
+    Exclusive {
+        _guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    },
+}
+
+/// RAII ownership from canonical input preparation through mutation registration.
+/// `keys == None` is a bulk hold; otherwise only these exact keys are reserved.
 pub(crate) struct Exclusive {
     index: Arc<CollectionIndex>,
     coll: CollectionId,
-    _guard: tokio::sync::OwnedMutexGuard<()>,
+    keys: Option<Vec<Pk>>,
+    owner: Option<Arc<Submitted>>,
+    _namespace: NamespaceGuard,
+    _guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl Exclusive {
-    /// The held collection's indexes.
     pub(crate) fn index(&self) -> &CollectionIndex {
         &self.index
+    }
+
+    fn owns(&self, pk: &[u8], owner: &Arc<Submitted>) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|ours| Arc::ptr_eq(ours, owner))
+            && self
+                .keys
+                .as_ref()
+                .is_some_and(|keys| keys.iter().any(|key| &**key == pk))
     }
 }
 
 impl Drop for Exclusive {
     fn drop(&mut self) {
-        self.index.meta.write().exclusive = false;
+        if let Some(keys) = &self.keys {
+            for pk in keys {
+                let mut shard = self.index.keys[self.index.key_shard(pk)].lock();
+                if let Some(reservations) = &mut shard.reservations {
+                    reservations.remove(pk);
+                    if reservations.is_empty() {
+                        shard.reservations = None;
+                    }
+                }
+            }
+            self.owner
+                .as_ref()
+                .expect("key hold owns reservation")
+                .set();
+        } else {
+            self.index.meta.write().exclusive = false;
+        }
     }
 }
 
-/// Takes collection `coll` for a read-modify-write (see [`Exclusive`]), its indexes loaded.
+/// Reserve every target key atomically before waiting for existing outcomes. This never
+/// holds the collection write mutex while waiting for key outcomes or canonical I/O.
+pub(crate) async fn reserve<S: StorageAdapter + ?Sized>(
+    storage: &S,
+    registry: &IndexRegistry,
+    coll: CollectionId,
+    name: &str,
+    spec: IndexSpec,
+    mut keys: Vec<Pk>,
+) -> Result<Exclusive, StorageError> {
+    let index = registry.collection(coll, name);
+    let namespace = index
+        .healthy_wait(index.namespace.clone().read_owned())
+        .await?;
+    loaded(storage, registry, coll, name, spec).await?;
+    keys.sort_unstable();
+    keys.dedup();
+    let mut shards: Shards = keys.iter().map(|pk| index.key_shard(pk)).collect();
+    shards.sort_unstable();
+    shards.dedup();
+    let owner = Arc::new(Submitted::default());
+    loop {
+        let blocked = {
+            let meta = index.meta.read();
+            if let Some(reason) = &meta.quarantine {
+                return Err(StorageError::Internal(format!(
+                    "collection {name} quarantined ({reason}); \
+                    dependent write was not submitted; reopen the database"
+                )));
+            }
+            let mut guards = lock_all(&index.keys, &shards);
+            let blocked = keys.iter().find_map(|pk| {
+                guard_for(&mut guards, index.key_shard(pk))
+                    .reservations
+                    .as_ref()
+                    .and_then(|reservations| reservations.get(pk))
+                    .cloned()
+            });
+            if blocked.is_none() {
+                for pk in &keys {
+                    guard_for(&mut guards, index.key_shard(pk))
+                        .reservations
+                        .get_or_insert_with(FastMap::default)
+                        .insert(pk.clone(), owner.clone());
+                }
+            }
+            blocked
+        };
+        if let Some(blocked) = blocked {
+            index.healthy_wait(blocked.wait()).await?;
+        } else {
+            break;
+        }
+    }
+    // Establish ownership before any await, including a cancellation during drain.
+    let held = Exclusive {
+        index: index.clone(),
+        coll,
+        keys: Some(keys),
+        owner: Some(owner),
+        _namespace: NamespaceGuard::Shared { _guard: namespace },
+        _guard: None,
+    };
+    index.drain(held.keys.as_deref()).await?;
+    // An uncertain predecessor unloaded the collection. Its outcome has settled; rebuild
+    // under recovery's separate mutex without upgrading the held namespace gate.
+    loaded(storage, registry, coll, name, spec).await?;
+    Ok(held)
+}
+
+/// Bulk selection acquires namespace exclusivity before the recovery/write mutex.
 pub(crate) async fn exclusive<S: StorageAdapter + ?Sized>(
     storage: &S,
     registry: &IndexRegistry,
@@ -1085,15 +1273,22 @@ pub(crate) async fn exclusive<S: StorageAdapter + ?Sized>(
     spec: IndexSpec,
 ) -> Result<Exclusive, StorageError> {
     let index = registry.collection(coll, name);
-    let guard = index.write.clone().lock_owned().await;
-    load_locked(storage, coll, spec, &index).await?;
-    // Under `meta` for writing: registrations in progress (holding it shared) finish first.
+    let namespace = index
+        .healthy_wait(index.namespace.clone().write_owned())
+        .await?;
+    let guard = index.healthy_wait(index.write.clone().lock_owned()).await?;
     index.meta.write().exclusive = true;
-    Ok(Exclusive {
-        index,
+    let held = Exclusive {
+        index: index.clone(),
         coll,
-        _guard: guard,
-    })
+        keys: None,
+        owner: None,
+        _namespace: NamespaceGuard::Exclusive { _guard: namespace },
+        _guard: Some(guard),
+    };
+    index.drain(None).await?;
+    load_locked(storage, coll, spec, &index).await?;
+    Ok(held)
 }
 
 /// The indexes of every collection over one storage.
@@ -1160,14 +1355,50 @@ fn refused_before_queueing(e: &StorageError) -> bool {
     )
 }
 
-/// Waits until `storage` has settled every write submitted before this call (landed or
-/// never will): retries [`StorageAdapter::barrier`] until it succeeds.
-async fn settle<S: StorageAdapter + ?Sized>(storage: &S) {
-    let mut backoff = std::time::Duration::from_millis(1);
-    while let Err(e) = storage.barrier().await {
-        tracing::warn!(error = %e, "storage barrier failed; retrying");
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(std::time::Duration::from_secs(1));
+/// This assurance is added only by input preparation, before invoking a callback.
+pub(crate) fn callback_not_run(error: StorageError) -> StorageError {
+    match error {
+        StorageError::Internal(context) if context.contains("quarantined") => {
+            StorageError::Internal(format!("{context}; callback did not run"))
+        }
+        error => error,
+    }
+}
+
+/// One bounded settlement attempt; an error means the outcome remains unknown.
+async fn settle<S: StorageAdapter + ?Sized>(storage: &S) -> Result<(), StorageError> {
+    storage.barrier().await
+}
+
+/// A pre-registration dependency belongs to every target collection. Waiting on one
+/// collection must still refuse promptly if any other target becomes quarantined.
+async fn healthy_wait_all<F: std::future::Future>(
+    indexes: &[Arc<CollectionIndex>],
+    future: F,
+) -> Result<F::Output, StorageError> {
+    if indexes.len() == 1 {
+        return indexes[0].healthy_wait(future).await;
+    }
+    for index in indexes {
+        index.check_healthy()?;
+    }
+    if indexes.is_empty() {
+        return Ok(future.await);
+    }
+    let quarantined = futures::future::try_join_all(
+        indexes
+            .iter()
+            .map(|index| index.healthy_wait(std::future::pending::<()>())),
+    );
+    tokio::select! {
+        biased;
+        result = quarantined => Err(result.expect_err("quarantine observers never succeed")),
+        result = future => {
+            for index in indexes {
+                index.check_healthy()?;
+            }
+            Ok(result)
+        }
     }
 }
 
@@ -1190,8 +1421,8 @@ where
     F: std::future::Future<Output = Result<(), StorageError>>,
 {
     let index = registry.collection(coll, name);
-    let guard = index.write.clone().lock_owned().await;
-    refuse.await?;
+    let guard = index.healthy_wait(index.write.clone().lock_owned()).await?;
+    index.healthy_wait(refuse).await??;
     index.in_flight.fetch_add(1, Ordering::SeqCst);
     drop(guard);
     DetachOnDrop::new(async move {
@@ -1201,8 +1432,10 @@ where
         };
         if acked.as_ref().is_err_and(|e| !refused_before_queueing(e)) {
             tokio::spawn(async move {
-                settle(&*storage).await;
-                index.end_in_flight();
+                match settle(&*storage).await {
+                    Ok(()) => index.end_in_flight(),
+                    Err(error) => index.quarantine(&error),
+                }
             });
         } else {
             index.end_in_flight();
@@ -1268,16 +1501,17 @@ async fn load_locked<S: StorageAdapter + ?Sized>(
     spec: IndexSpec,
     index: &CollectionIndex,
 ) -> Result<(), StorageError> {
+    index.check_healthy()?;
     if index.is_loaded() {
         return Ok(());
     }
-    index.drain().await;
+    index.drain(None).await?;
     let mut records = Vec::new();
     let prefix = collection_prefix(&[], coll);
     // A collection without indexes keeps no index state; an empty one needs no scan
     // (key-only count first).
-    if !spec.defs.is_empty() && storage.count_prefix(&prefix).await? > 0 {
-        for (pk, bytes) in storage.scan_prefix(&prefix).await? {
+    if !spec.defs.is_empty() && index.healthy_wait(storage.count_prefix(&prefix)).await?? > 0 {
+        for (pk, bytes) in index.healthy_wait(storage.scan_prefix(&prefix)).await?? {
             let values = spec.stored_values(&bytes).map_err(|e| {
                 let key = pk.iter().map(|b| format!("{b:02x}")).collect::<String>();
                 tracing::error!(
@@ -1295,8 +1529,9 @@ async fn load_locked<S: StorageAdapter + ?Sized>(
             records.push((Pk::from(pk), values));
         }
     }
+    index.check_healthy()?;
     index.install(spec.defs, records);
-    Ok(())
+    index.check_healthy()
 }
 
 /// The loaded indexes of `coll`, for a read.
@@ -1308,8 +1543,9 @@ pub(crate) async fn loaded<S: StorageAdapter + ?Sized>(
     spec: IndexSpec,
 ) -> Result<Arc<CollectionIndex>, StorageError> {
     let index = registry.collection(coll, name);
+    index.check_healthy()?;
     if !index.is_loaded() {
-        let _write = index.write.lock().await;
+        let _write = index.healthy_wait(index.write.lock()).await?;
         load_locked(storage, coll, spec, &index).await?;
     }
     Ok(index)
@@ -1364,10 +1600,9 @@ pub(crate) struct CollectionWrites {
 pub(crate) struct Committed {
     pub(crate) collection: Arc<str>,
     pub(crate) pk: Pk,
-    /// A record was stored under `pk` before the write: exact for a collection with
-    /// indexes; for one without, known only when the caller asked (`want_existed`,
-    /// best effort: read before the write registered) or a write to the key was in flight,
-    /// and `true` otherwise (so a delete reports itself).
+    /// A record existed before the write. Exact when requested: affected keys were
+    /// reserved and all earlier outcomes settled. Admission-only blind writes may retain
+    /// speculative existence; callers never expose that as an exact count or effect event.
     pub(crate) existed: bool,
     /// The bytes stored, `None` for a delete.
     pub(crate) data: Option<bytes::Bytes>,
@@ -1421,9 +1656,9 @@ fn shards_of(index: &CollectionIndex, group: &CollectionWrites) -> (Shards, Shar
 /// then the shards of the keys and unique values it touches): works out which keys hold a
 /// record (in-flight writes first, then the indexes), refuses the whole write with
 /// [`StorageError::UniqueViolation`] if a unique value would be held twice (counting the
-/// values in-flight writes claim), and registers the write's claims and pending bytes. A
+/// values in-flight writes claim), and registers the write's claims and pending outcomes. A
 /// collection without indexes only registers its keys (for per-key ordering). From there
-/// on the write runs in a task of its own, so dropping the caller's future cannot leave
+/// on the write tail completes even if the caller drops its future, so cancellation cannot leave
 /// it half done: it waits only for earlier in-flight writes to the same keys to be
 /// submitted, submits ([`StorageAdapter::submit_batch`]: one WAL frame) and awaits the
 /// acknowledgement outside every lock, so writers to one collection share WAL syncs.
@@ -1434,9 +1669,10 @@ fn shards_of(index: &CollectionIndex, group: &CollectionWrites) -> (Shards, Shar
 /// collection's indexes are dropped at once, and its claims are kept, and the indexes
 /// rebuilt, only after a storage barrier ([`StorageAdapter::barrier`]) has settled it.
 ///
-/// `held`: the read-modify-write hold the caller took on one of the collections
-/// ([`exclusive`]); released once the write is registered. `want_existed`: compute
-/// [`Committed::existed`] for collections without indexes (a read per key).
+/// `held`: the caller's exact key reservation or bulk namespace hold; released after
+/// registration once the detached tail owns bookkeeping. `want_existed`: fence all
+/// target keys and compute canonical [`Committed::existed`], using get_many for unindexed
+/// collections.
 pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
     storage: Arc<S>,
     registry: &IndexRegistry,
@@ -1463,15 +1699,36 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
             write.shard = index.key_shard(&write.pk);
         }
     }
-    // Best effort, for collections without indexes only when asked.
+    let mut holds: Vec<Exclusive> = held.into_iter().collect();
+    if want_existed {
+        // Exact prior existence requires the same outcome fence as a callback. Reserve
+        // whole groups in collection order; no pending state or unique claims are changed.
+        for group in &groups {
+            if !holds.iter().any(|hold| hold.coll == group.coll) {
+                holds.push(
+                    healthy_wait_all(
+                        &indexes,
+                        reserve(
+                            &*storage,
+                            registry,
+                            group.coll,
+                            &group.name,
+                            group.spec,
+                            group.writes.iter().map(|write| write.pk.clone()).collect(),
+                        ),
+                    )
+                    .await??,
+                );
+            }
+        }
+    }
     let mut stored: PerGroup<Option<Vec<bool>>> = SmallVec::new();
     for group in &groups {
         stored.push(if want_existed && group.spec.defs.is_empty() {
             let keys = group.writes.iter().map(|w| w.pk.to_vec()).collect();
             Some(
-                storage
-                    .get_many(keys)
-                    .await?
+                healthy_wait_all(&indexes, storage.get_many(keys))
+                    .await??
                     .into_iter()
                     .map(|v| v.is_some())
                     .collect(),
@@ -1488,22 +1745,46 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
 
     let submitted = Arc::new(Submitted::default());
     let mut priors = Vec::new();
-    let held_coll = held.as_ref().map(|h| h.coll);
+    let held_coll = holds.iter().find(|h| h.keys.is_none()).map(|h| h.coll);
+    let mut reservation_wait: Option<(usize, Arc<Submitted>)> = None;
     // Collections to take `write` for before the critical section: unloaded, or held by a
     // read-modify-write. Found by a failed attempt; the fast path takes no async lock.
     let mut slow: HashSet<CollectionId> = HashSet::new();
     let existed = loop {
+        if let Some((_at, reservation)) = reservation_wait.take() {
+            healthy_wait_all(&indexes, reservation.wait()).await?;
+        }
         let mut guards = Vec::new();
         for (group, index) in groups.iter().zip(&indexes) {
             if Some(group.coll) == held_coll {
                 // The caller holds `write`: load directly if a failed write unloaded it.
-                load_locked(&*storage, group.coll, group.spec, index).await?;
+                healthy_wait_all(
+                    &indexes,
+                    load_locked(&*storage, group.coll, group.spec, index),
+                )
+                .await??;
             } else if slow.contains(&group.coll) {
-                guards.push(index.write.clone().lock_owned().await);
-                load_locked(&*storage, group.coll, group.spec, index).await?;
+                guards.push(healthy_wait_all(&indexes, index.write.clone().lock_owned()).await?);
+                healthy_wait_all(
+                    &indexes,
+                    load_locked(&*storage, group.coll, group.spec, index),
+                )
+                .await??;
             }
         }
         let metas: PerGroup<_> = indexes.iter().map(|i| i.meta.read()).collect();
+        // Recheck with all metadata guards held: quarantine cannot race registration.
+        if let Some((index, reason)) = indexes
+            .iter()
+            .zip(&metas)
+            .find_map(|(index, meta)| meta.quarantine.as_ref().map(|reason| (index, reason)))
+        {
+            return Err(StorageError::Internal(format!(
+                "collection {} quarantined ({reason}); \
+                dependent write was not submitted; reopen the database",
+                index.name
+            )));
+        }
         let blocked: PerGroup<CollectionId> = groups
             .iter()
             .zip(&metas)
@@ -1522,6 +1803,27 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
             .zip(&shards)
             .map(|(i, (k, _))| lock_all(&i.keys, k))
             .collect();
+        // Check ALL target reservations before any unique claims or registration. A
+        // caller's key hold authorizes exactly its owned keys, never a different hold.
+        reservation_wait = groups.iter().enumerate().find_map(|(g, group)| {
+            group.writes.iter().find_map(|write| {
+                let owner = guard_for(&mut key_guards[g], write.shard)
+                    .reservations
+                    .as_ref()
+                    .and_then(|reservations| reservations.get(&write.pk))?;
+                (!holds
+                    .iter()
+                    .any(|hold| hold.coll == group.coll && hold.owns(&write.pk, owner)))
+                .then(|| (g, owner.clone()))
+            })
+        });
+        if reservation_wait.is_some() {
+            // Contention wait, not a commit retry: no callback or submission occurred.
+            drop(key_guards);
+            drop(metas);
+            drop(guards);
+            continue;
+        }
         let mut value_guards: PerGroup<_> = indexes
             .iter()
             .zip(&shards)
@@ -1546,22 +1848,23 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                     pending,
                     records,
                     in_flight,
+                    ..
                 } = guard_for(&mut key_guards[g], write.shard);
                 *in_flight += 1;
-                let data = write.next.as_ref().map(|n| n.data.clone());
+                let present = write.next.is_some();
                 // One hash: whether the key holds a record (an in-flight write to it
                 // first, then the indexes) and its registration.
                 let held = match pending.entry(write.pk.clone()) {
                     std::collections::hash_map::Entry::Occupied(mut o) => {
                         let pending = o.get_mut();
-                        let held = pending.data.is_some();
+                        let held = pending.present;
                         priors.push(std::mem::replace(&mut pending.submitted, submitted.clone()));
                         // Sequence numbers only order writes to one key.
                         let seq = pending.seq + 1;
                         write.seq = seq;
                         pending.seq = seq;
-                        pending.deletes |= data.is_none();
-                        pending.data = data;
+                        pending.deletes |= !present;
+                        pending.present = present;
                         pending.count += 1;
                         held
                     }
@@ -1577,8 +1880,8 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                         write.seq = seq;
                         v.insert(Pending {
                             seq,
-                            deletes: data.is_none(),
-                            data,
+                            deletes: !present,
+                            present,
                             submitted: submitted.clone(),
                             count: 1,
                         });
@@ -1597,8 +1900,6 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
     };
     // Registered: a read-modify-write's hold ends here, before the write is submitted.
     // Nothing below awaits before the write task owns the registration.
-    drop(held);
-
     let mut prepared: PerGroup<Prepared> = SmallVec::new();
     for ((group, index), existed) in groups.into_iter().zip(indexes).zip(existed) {
         prepared.push(Prepared {
@@ -1612,7 +1913,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
     let mut ops = Vec::with_capacity(prepared.iter().map(|p| p.writes.len()).sum());
     for p in &prepared {
         for write in &p.writes {
-            // Pending bytes are speculative: an earlier delete can be refused before
+            // Pending presence is speculative: an earlier delete can be refused before
             // admission. Always submit the tombstone, ordered after earlier writes,
             // rather than acknowledge a deletion derived from an unconfirmed absence.
             if write.next.is_none() {
@@ -1633,12 +1934,34 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
         }
     }
 
-    let prepared = DetachOnDrop::new(async move {
+    let tail = DetachOnDrop::new(async move {
         // Set on every path out of here, so later writes to the same keys never wait on
         // a write that is not coming.
         let signal = SetOnDrop(submitted);
-        for prior in priors {
-            prior.wait().await;
+        let ready = async {
+            for prior in priors {
+                if prepared.len() == 1 {
+                    prepared[0].index.healthy_wait(prior.wait()).await?;
+                } else {
+                    futures::future::try_join_all(
+                        prepared.iter().map(|p| p.index.healthy_wait(prior.wait())),
+                    )
+                    .await?;
+                }
+            }
+            for p in &prepared {
+                p.index.check_healthy()?;
+            }
+            Ok::<(), StorageError>(())
+        }
+        .await;
+        if let Err(error) = ready {
+            // This tail has never called submit: only its own definitely unsubmitted
+            // claims/counts may be released. Uncertain predecessors remain fenced.
+            for p in &mut prepared {
+                p.index.finish(p.defs, &mut p.writes, false);
+            }
+            return Err(error);
         }
         let submit = storage.submit_batch(ops).await;
         drop(signal);
@@ -1665,17 +1988,28 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                         p.index.unload();
                     }
                     tokio::spawn(async move {
-                        settle(&*storage).await;
-                        for p in &mut prepared {
-                            p.index.finish(p.defs, &mut p.writes, false);
+                        match settle(&*storage).await {
+                            Ok(()) => {
+                                for p in &mut prepared {
+                                    p.index.finish(p.defs, &mut p.writes, false);
+                                }
+                            }
+                            Err(error) => {
+                                for p in &prepared {
+                                    p.index.quarantine(&error);
+                                }
+                            }
                         }
                     });
                 }
                 Err(e)
             }
         }
-    })
-    .await?;
+    });
+    // The detached tail owns all bookkeeping before releasing pre-registration holds.
+    // Later blind writes keep admission-only pipelining while another key can reserve.
+    drop(holds);
+    let prepared = tail.await?;
 
     let mut done: CommittedList = SmallVec::new();
     for p in prepared {
@@ -1851,6 +2185,170 @@ mod tests {
             let json = json.as_bytes();
             assert_eq!(encode_simple_json(json), None, "{json:?}");
         }
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct JsonField(serde_json::Value);
+
+    impl Indexed for JsonField {
+        fn indexes() -> &'static [IndexDef] {
+            &[]
+        }
+
+        fn index_values(&self) -> Vec<(&'static str, Vec<u8>)> {
+            vec![("value", serde_json::to_vec(&self.0).unwrap())]
+        }
+    }
+
+    #[test]
+    fn consumed_scalar_buffers_preserve_every_existing_index_encoding_byte() {
+        for value in [
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!(0),
+            serde_json::json!(u64::MAX),
+            serde_json::json!(i64::MIN),
+            serde_json::json!(-7),
+            serde_json::json!(0.1),
+            serde_json::json!(-0.0),
+            serde_json::json!(""),
+            serde_json::json!("plain"),
+            serde_json::json!("caf\u{e9}"),
+            serde_json::json!("nul\0byte"),
+            serde_json::json!("escaped\nquote\"slash\\"),
+            serde_json::json!([1, "nested", null]),
+            serde_json::json!({"k": [1.5, true]}),
+            serde_json::json!("x".repeat(4096)),
+        ] {
+            let json = serde_json::to_vec(&value).unwrap();
+            let mut compact = Vec::with_capacity(json.len() + 1);
+            compact.extend_from_slice(&json);
+            assert_eq!(
+                encode_owned_json_value(compact).unwrap(),
+                encode_json_value(&json).unwrap()
+            );
+            let actual = index_values_of(&JsonField(value)).unwrap();
+            assert_eq!(actual, vec![("value", encode_json_value(&json).unwrap())]);
+        }
+        for scalar in [0.1f32, 1.5, f32::MIN, f32::MAX] {
+            let json = serde_json::to_vec(&scalar).unwrap();
+            let actual =
+                index_values_of(&JsonField(serde_json::from_slice(&json).unwrap())).unwrap();
+            assert_eq!(actual, vec![("value", encode_json_value(&json).unwrap())]);
+        }
+    }
+
+    #[test]
+    fn consumed_scalar_buffers_preserve_malformed_input_behavior() {
+        for json in [
+            b"".as_slice(),
+            b"garbage",
+            b"\"",
+            b"\"unterminated",
+            b"-",
+            b"[1",
+            b"{",
+            b"\"a\\x\"",
+            b"\"a\"b\"",
+            b"\"raw\0x\"",
+            b"\"raw\nx\"",
+            b"\"\xff\"",
+            b"00",
+            b"01",
+            b"-0",
+            b"1e2",
+        ] {
+            let borrowed = std::panic::catch_unwind(|| encode_json_value(json))
+                .ok()
+                .map(|result| result.map_err(|error| error.to_string()));
+            for capacity in [json.len(), json.len() + 1] {
+                let mut scratch = Vec::with_capacity(capacity);
+                scratch.extend_from_slice(json);
+                let owned = std::panic::catch_unwind(|| encode_owned_json_value(scratch))
+                    .ok()
+                    .map(|result| result.map_err(|error| error.to_string()));
+                assert_eq!(owned, borrowed, "input: {json:?}, capacity: {capacity}");
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_index_values_do_not_retain_oversized_serializer_scratch_buffers() {
+        for value in [
+            serde_json::json!(0),
+            serde_json::json!(u64::MAX),
+            serde_json::json!(i64::MIN),
+            serde_json::json!("small"),
+        ] {
+            let serialized = serde_json::to_vec(&value).unwrap();
+            let mut scratch = Vec::with_capacity(1024 * 1024);
+            scratch.extend_from_slice(&serialized);
+            let expected = encode_json_value(&scratch).unwrap();
+            let encoded = encode_owned_json_value(scratch).unwrap();
+            assert_eq!(encoded, expected);
+            assert_eq!(
+                encoded.capacity(),
+                encoded.len(),
+                "an index key must not retain serializer scratch capacity"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_reload_after_prior_data_clears_postings_records_and_range_results() {
+        let index = CollectionIndex::new("reload");
+        let defs = [IndexDef {
+            field: "f",
+            unique: true,
+        }];
+        let value = key(7u64);
+        index.install(
+            &defs,
+            vec![(Pk::from_static(b"pk"), vec![("f", value.clone())])],
+        );
+        assert_eq!(
+            index.read(|fields| fields.lookup("f", &value)).unwrap(),
+            vec![b"pk".to_vec()]
+        );
+        assert_eq!(
+            index
+                .read(|fields| fields.range("f", Bound::Unbounded, Bound::Unbounded))
+                .unwrap()
+                .len(),
+            1
+        );
+        // The next acknowledged canonical scan has no rows. This is a reload, never a
+        // pristine install merely because that scan is empty.
+        index.install(&defs, Vec::new());
+        assert_eq!(index.read(|fields| fields.record_count()), Some(0));
+        assert_eq!(index.read(|fields| fields.counts()), Some((0, 0, 0)));
+        assert!(index
+            .read(|fields| fields.lookup("f", &value))
+            .unwrap()
+            .is_empty());
+        assert!(index
+            .read(|fields| fields.range("f", Bound::Unbounded, Bound::Unbounded))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_pristine_empty_install_cannot_resurrect_quarantined_metadata() {
+        let index = CollectionIndex::new("quarantined");
+        index.quarantine(&StorageError::Internal("unsettled".into()));
+        index.install(
+            &[IndexDef {
+                field: "f",
+                unique: true,
+            }],
+            Vec::new(),
+        );
+        assert!(!index.is_loaded());
+        assert!(matches!(
+            index.check_healthy(),
+            Err(StorageError::Internal(_))
+        ));
     }
 
     #[test]

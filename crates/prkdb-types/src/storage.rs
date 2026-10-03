@@ -303,11 +303,13 @@ pub trait StorageAdapter: Send + Sync + 'static {
     /// as the frame is queued to its writer.
     /// Returns once every write submitted before this call has either landed or can no
     /// longer land, so a write whose acknowledgement failed ([`Self::submit_batch`]) is
-    /// settled one way or the other. An error means "not known yet": retry.
+    /// settled one way or the other. An error means the outcome remains unknown; callers
+    /// must preserve unresolved state and fence dependent operations until reopen.
     ///
     /// The default returns at once, which is right for an adapter whose failed writes
-    /// never land later (every synchronous one). `WalStorageAdapter` waits for its writer
-    /// to process everything queued before the call.
+    /// never land later (every synchronous one). Asynchronous overrides must bound this
+    /// settlement attempt using their configured client deadline. `WalStorageAdapter`
+    /// waits for its writer to process everything queued before the call within that bound.
     async fn barrier(&self) -> Result<(), StorageError> {
         Ok(())
     }

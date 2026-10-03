@@ -3226,7 +3226,8 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
 
     /// Commit all buffered operations.
     ///
-    /// Every collection the transaction writes is locked and every unique index checked
+    /// Returns the number of accepted requested operations, including duplicate or absent
+    /// delete requests. Every collection's unique index is checked
     /// against the transaction's final state before anything is written: a violation
     /// ([`StorageError::UniqueViolation`]) writes nothing. The writes then go to storage as
     /// one `submit_batch` (KEY-02): one WAL frame on `WalStorageAdapter`. Isolation from
@@ -3369,9 +3370,12 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     async fn existing_key<T: Collection>(
         &self,
         id: &T::Id,
-    ) -> Result<Option<Vec<u8>>, StorageError> {
+    ) -> Result<Option<(Vec<u8>, Arc<CollectionIndex>)>, StorageError> {
         match self.catalog.lookup_for::<T>().await? {
-            Some(coll) => Ok(Some(encode_record_key(&[], coll, id)?)),
+            Some(coll) => Ok(Some((
+                encode_record_key(&[], coll, id)?,
+                self.field_indexes.collection(coll, &T::persisted_name()),
+            ))),
             None => Ok(None),
         }
     }
@@ -3385,10 +3389,11 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         let Some(coll) = self.catalog.lookup_for::<T>().await? else {
             return Ok(Vec::new());
         };
-        let mut rows = self
-            .storage
-            .scan_prefix(&collection_prefix(&[], coll))
-            .await?;
+        let index = self.field_indexes.collection(coll, &T::persisted_name());
+        let prefix = collection_prefix(&[], coll);
+        let mut rows = index
+            .healthy_wait(self.storage.scan_prefix(&prefix))
+            .await??;
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         rows.into_iter()
             .map(|(key, data)| {
@@ -3424,16 +3429,16 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     async fn index_keys<T: Indexed + Collection>(
         &self,
         f: impl FnOnce(&im::FieldIndexes<'_>) -> Vec<Vec<u8>>,
-    ) -> Result<Vec<Vec<u8>>, StorageError> {
+    ) -> Result<(Option<Arc<CollectionIndex>>, Vec<Vec<u8>>), StorageError> {
         let Some(index) = self.field_index::<T>().await? else {
-            return Ok(Vec::new());
+            return Ok((None, Vec::new()));
         };
         let mut f = Some(f);
         loop {
             // `None`: a failed write dropped the indexes since they were loaded; load them
             // again rather than answer from an empty index.
             if let Some(keys) = index.read(|fields| (f.take().expect("read once"))(fields)) {
-                return Ok(keys);
+                return Ok((Some(index), keys));
             }
             self.field_index::<T>().await?;
         }
@@ -3444,13 +3449,18 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     /// and the read; re-checking keeps a stale entry from returning it (KEY-02).
     async fn fetch_matching<T: Indexed + DeserializeOwned>(
         &self,
+        index: Option<&CollectionIndex>,
         primary_keys: Vec<Vec<u8>>,
         field: &str,
         keep: impl Fn(&[u8]) -> bool,
     ) -> Result<Vec<T>, StorageError> {
+        let Some(index) = index else {
+            return Ok(Vec::new());
+        };
+        index.check_healthy()?;
         let mut results = Vec::with_capacity(primary_keys.len());
         for pk in primary_keys {
-            let Some(data) = self.storage.get(&pk).await? else {
+            let Some(data) = index.healthy_wait(self.storage.get(&pk)).await?? else {
                 continue;
             };
             let record: T = serde_json::from_slice(&data).map_err(|e| {
@@ -3463,6 +3473,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
                 results.push(record);
             }
         }
+        index.check_healthy()?;
         Ok(results)
     }
 
@@ -3536,26 +3547,17 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         Ok(Some((coll, index)))
     }
 
-    /// Every record of `T`'s collection `coll` as the next write will see it: the stored
-    /// records with the in-flight writes applied, sorted by key. The caller holds the
-    /// collection.
+    /// Canonical records after a bulk hold drained every prior registered mutation.
     async fn scan_held<T: Indexed + Collection + DeserializeOwned>(
         &self,
         held: &im::Exclusive,
         coll: CollectionId,
     ) -> Result<Vec<(Vec<u8>, T)>, StorageError> {
-        let mut rows: BTreeMap<Vec<u8>, Vec<u8>> = self
-            .storage
-            .scan_prefix(&collection_prefix(&[], coll))
-            .await?
-            .into_iter()
-            .collect();
-        for (pk, data) in held.index().pending_records() {
-            match data {
-                Some(data) => rows.insert(pk, data),
-                None => rows.remove(&pk),
-            };
-        }
+        let prefix = collection_prefix(&[], coll);
+        let rows = held
+            .index()
+            .healthy_wait(self.storage.scan_prefix(&prefix))
+            .await??;
         rows.into_iter()
             .map(|(key, data)| {
                 let record = serde_json::from_slice(&data).map_err(|e| {
@@ -3586,6 +3588,14 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         held: Option<im::Exclusive>,
         want_existed: bool,
     ) -> Result<im::CommittedList, StorageError> {
+        // Capture event eligibility before choosing an exact deletion-existence fence.
+        // A new subscriber during an admission-only delete cannot get speculative effects.
+        let emit_events = self.change_tx.receiver_count() > 0;
+        let want_existed = want_existed
+            || (emit_events
+                && groups
+                    .iter()
+                    .any(|group| group.writes.iter().any(|write| write.next.is_none())));
         let done = im::commit(
             self.storage.clone(),
             &self.field_indexes,
@@ -3594,7 +3604,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             want_existed,
         )
         .await?;
-        if self.change_tx.receiver_count() > 0 {
+        if emit_events {
             for c in &done {
                 // Ignore send errors: a subscriber may have gone since the count.
                 let _ = self.change_tx.send(match &c.data {
@@ -4407,6 +4417,11 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         query: &str,
     ) -> Result<Vec<T>, StorageError> {
         let collection_name = T::persisted_name();
+        let Some(coll) = self.catalog.lookup_for::<T>().await? else {
+            return Ok(Vec::new());
+        };
+        let index = self.field_indexes.collection(coll, &collection_name);
+        index.check_healthy()?;
 
         // Tokenize query (simple whitespace split + lowercase)
         let tokens: Vec<String> = query.split_whitespace().map(|s| s.to_lowercase()).collect();
@@ -4438,13 +4453,14 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         // Fetch records
         let mut results = Vec::new();
         for (primary_key, _score) in ranked {
-            if let Ok(Some(data)) = self.storage.get(&primary_key).await {
+            if let Ok(Some(data)) = index.healthy_wait(self.storage.get(&primary_key)).await? {
                 if let Ok(record) = serde_json::from_slice::<T>(&data) {
                     results.push(record);
                 }
             }
         }
 
+        index.check_healthy()?;
         Ok(results)
     }
 
@@ -4774,15 +4790,43 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     where
         T: Indexed + Collection + prkdb_types::Timestamped,
     {
-        let exists = self.exists::<T>(record.id()).await?;
-
+        let (coll, index) = self.resolve::<T>(true).await?.expect("allocated");
+        let pk = encode_record_key(&[], coll, record.id())?;
+        let held = im::reserve(
+            &*self.storage,
+            &self.field_indexes,
+            coll,
+            &index.name,
+            IndexSpec::of::<T>(),
+            vec![pk.clone().into()],
+        )
+        .await
+        .map_err(im::callback_not_run)?;
+        let exists = held
+            .index()
+            .healthy_wait(self.storage.get(&pk))
+            .await
+            .map_err(im::callback_not_run)??
+            .is_some();
         if exists {
-            record.touch(); // Just update updated_at
+            record.touch();
         } else {
-            record.init_timestamps(); // Set both
+            record.init_timestamps();
         }
-
-        self.upsert(record).await
+        let write = Self::put_write(coll, record)?;
+        if &*write.pk != pk.as_slice() {
+            return Err(StorageError::Validation(
+                "timestamp callbacks must preserve the primary key".into(),
+            ));
+        }
+        // Carry the same reservation through registration; reacquiring it would deadlock.
+        self.commit_groups(
+            smallvec::smallvec![Self::group::<T>(coll, smallvec::smallvec![write])],
+            Some(held),
+            false,
+        )
+        .await?;
+        Ok(exists)
     }
 
     /// Upsert a record (insert or update if exists)
@@ -4950,7 +4994,10 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     /// ```
     pub async fn exists<T: Collection>(&self, id: &T::Id) -> Result<bool, StorageError> {
         match self.existing_key::<T>(id).await? {
-            Some(primary_key) => Ok(self.storage.get(&primary_key).await?.is_some()),
+            Some((primary_key, index)) => Ok(index
+                .healthy_wait(self.storage.get(&primary_key))
+                .await??
+                .is_some()),
             None => Ok(false),
         }
     }
@@ -5044,16 +5091,23 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         let Some(coll) = self.catalog.lookup_for::<T>().await? else {
             return Ok(None);
         };
-        // No other write registers between this read and this write, so a concurrent write
-        // is not lost; an in-flight write to the key is the value to change (storage does
-        // not have it yet).
-        let held = self.hold_collection::<T>(coll).await?;
+        self.catalog.mark_indexed(&T::persisted_name()).await?;
         let pk = encode_record_key(&[], coll, id)?;
-        let pending = held.index().pending_record(&pk);
-        let current = match pending {
-            Some(data) => data,
-            None => self.storage.get(&pk).await?,
-        };
+        let held = im::reserve(
+            &*self.storage,
+            &self.field_indexes,
+            coll,
+            &T::persisted_name(),
+            IndexSpec::of::<T>(),
+            vec![pk.clone().into()],
+        )
+        .await
+        .map_err(im::callback_not_run)?;
+        let current = held
+            .index()
+            .healthy_wait(self.storage.get(&pk))
+            .await
+            .map_err(im::callback_not_run)??;
         let Some(data) = current else {
             return Ok(None);
         };
@@ -5061,6 +5115,11 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             .map_err(|e| StorageError::Deserialization(format!("Failed to deserialize: {}", e)))?;
         update_fn(&mut record);
         let write = Self::put_write(coll, &record)?;
+        if &*write.pk != pk.as_slice() {
+            return Err(StorageError::Validation(
+                "update callbacks must preserve the primary key".into(),
+            ));
+        }
         self.commit_groups(
             smallvec::smallvec![Self::group::<T>(coll, smallvec::smallvec![write])],
             Some(held),
@@ -5337,11 +5396,13 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         value: &impl Serialize,
     ) -> Result<Vec<T>, StorageError> {
         let value = encode_query_value(value)?;
-        let primary_keys = self
+        let (index, primary_keys) = self
             .index_keys::<T>(|fields| fields.lookup(field, &value))
             .await?;
-        self.fetch_matching(primary_keys, field, |v| v == value.as_slice())
-            .await
+        self.fetch_matching(index.as_deref(), primary_keys, field, |v| {
+            v == value.as_slice()
+        })
+        .await
     }
 
     /// Query for unique index (returns Option)
@@ -5369,11 +5430,10 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     where
         T::Id: Serialize,
     {
-        let Some(primary_key) = self.existing_key::<T>(id).await? else {
+        let Some((primary_key, index)) = self.existing_key::<T>(id).await? else {
             return Ok(None);
         };
-
-        match self.storage.get(&primary_key).await? {
+        match index.healthy_wait(self.storage.get(&primary_key)).await?? {
             Some(data) => {
                 let record: T = serde_json::from_slice(&data).map_err(|e| {
                     StorageError::Deserialization(format!("Failed to deserialize: {}", e))
@@ -5394,7 +5454,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     ) -> Result<Vec<T>, StorageError> {
         let start = encode_query_value(start)?;
         let end = encode_query_value(end)?;
-        let primary_keys = self
+        let (index, primary_keys) = self
             .index_keys::<T>(|fields| {
                 fields.range(
                     field,
@@ -5403,7 +5463,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
                 )
             })
             .await?;
-        self.fetch_matching(primary_keys, field, |v| {
+        self.fetch_matching(index.as_deref(), primary_keys, field, |v| {
             v >= start.as_slice() && v < end.as_slice()
         })
         .await
@@ -5494,7 +5554,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     ) -> Result<Vec<T>, StorageError> {
         let start = encode_query_value(start)?;
         let end = encode_query_value(end)?;
-        let primary_keys = self
+        let (index, primary_keys) = self
             .index_keys::<T>(|fields| {
                 fields.range(
                     field,
@@ -5503,7 +5563,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
                 )
             })
             .await?;
-        self.fetch_matching(primary_keys, field, |v| {
+        self.fetch_matching(index.as_deref(), primary_keys, field, |v| {
             v >= start.as_slice() && v <= end.as_slice()
         })
         .await
@@ -5603,7 +5663,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         let value = encode_query_value(value)?;
 
         // Primary keys in key order, after the cursor.
-        let primary_keys = self
+        let (index, primary_keys) = self
             .index_keys::<T>(|fields| fields.lookup(field, &value))
             .await?;
         let filtered_keys = primary_keys
@@ -5624,7 +5684,9 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         };
 
         let records = self
-            .fetch_matching(keys_to_fetch, field, |v| v == value.as_slice())
+            .fetch_matching(index.as_deref(), keys_to_fetch, field, |v| {
+                v == value.as_slice()
+            })
             .await?;
 
         Ok((records, next_cursor))
@@ -5638,11 +5700,13 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         prefix: &str,
     ) -> Result<Vec<T>, StorageError> {
         let prefix = encode_string_prefix(prefix);
-        let primary_keys = self
+        let (index, primary_keys) = self
             .index_keys::<T>(|fields| fields.prefix(field, &prefix))
             .await?;
-        self.fetch_matching(primary_keys, field, |v| v.starts_with(&prefix))
-            .await
+        self.fetch_matching(index.as_deref(), primary_keys, field, |v| {
+            v.starts_with(&prefix)
+        })
+        .await
     }
 
     /// Filter all records using a predicate
@@ -5666,17 +5730,19 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     /// Helper to fetch records by primary keys
     async fn fetch_records<T: DeserializeOwned>(
         &self,
+        index: &CollectionIndex,
         primary_keys: Vec<Vec<u8>>,
     ) -> Result<Vec<T>, StorageError> {
         let mut results = Vec::new();
         for pk in primary_keys {
-            if let Some(data) = self.storage.get(&pk).await? {
+            if let Some(data) = index.healthy_wait(self.storage.get(&pk)).await?? {
                 let record: T = serde_json::from_slice(&data).map_err(|e| {
                     StorageError::Deserialization(format!("Failed to deserialize: {}", e))
                 })?;
                 results.push(record);
             }
         }
+        index.check_healthy()?;
         Ok(results)
     }
 
@@ -5875,19 +5941,23 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         values: Vec<String>,
     ) -> Result<Vec<T>, StorageError> {
         let collection_name = T::persisted_name();
+        let Some(coll) = self.catalog.lookup_for::<T>().await? else {
+            return Ok(Vec::new());
+        };
+        let index = self.field_indexes.collection(coll, &collection_name);
         let composite_key = serde_json::to_vec(&values).map_err(|e| {
             StorageError::Serialization(format!("Failed to serialize compound key: {}", e))
         })?;
 
         let primary_keys = {
-            let indexes = self.indexes.read().await;
+            let indexes = index.healthy_wait(self.indexes.read()).await?;
             indexes
                 .get(collection_name.as_ref())
                 .map(|idx| idx.query_compound(index_name, &composite_key))
                 .unwrap_or_default()
         };
 
-        self.fetch_records(primary_keys).await
+        self.fetch_records(&index, primary_keys).await
     }
 
     // =========================================================================
@@ -5997,8 +6067,8 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
 
     /// Delete multiple records in a batch with automatic index updates
     ///
-    /// One `submit_batch` (one WAL frame); the index entries removed are the indexed
-    /// values of the stored records, whatever `records` holds besides their ids.
+    /// Returns the number of accepted requested records, including duplicates and absent
+    /// ids. One `submit_batch` (one WAL frame) removes the stored records' index values.
     pub async fn delete_batch<T: Indexed + Collection + Send + Sync>(
         &self,
         records: &[T],
@@ -6018,9 +6088,8 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     /// (records may trade unique values among themselves), then writes every record as one
     /// `submit_batch` (one WAL frame).
     ///
-    /// Returns count of updated records (vs newly inserted). For a collection without
-    /// indexes that count comes from a read before the write (best effort under
-    /// concurrent writers).
+    /// Returns the count of distinct existing keys updated. Prior existence is read
+    /// from canonical storage after all earlier writes to those keys have settled.
     pub async fn upsert_batch<T: Indexed + Collection + Clone>(
         &self,
         records: &[T],
@@ -6118,10 +6187,14 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             return Ok(0);
         };
         // Select and delete as one write, with no other write registering in between.
-        let held = self.hold_collection::<T>(coll).await?;
+        let held = self
+            .hold_collection::<T>(coll)
+            .await
+            .map_err(im::callback_not_run)?;
         let writes: im::Writes = self
             .scan_held::<T>(&held, coll)
-            .await?
+            .await
+            .map_err(im::callback_not_run)?
             .into_iter()
             .filter(|(_, record)| predicate(record))
             .map(|(pk, _)| PendingWrite::new(pk, None))
@@ -6231,12 +6304,25 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             return Ok(0);
         };
         // Select, change and write as one write, with no other write registering between.
-        let held = self.hold_collection::<T>(coll).await?;
+        let held = self
+            .hold_collection::<T>(coll)
+            .await
+            .map_err(im::callback_not_run)?;
         let mut writes = im::Writes::new();
-        for (_, mut record) in self.scan_held::<T>(&held, coll).await? {
+        for (pk, mut record) in self
+            .scan_held::<T>(&held, coll)
+            .await
+            .map_err(im::callback_not_run)?
+        {
             if predicate(&record) {
                 update_fn(&mut record);
-                writes.push(Self::put_write(coll, &record)?);
+                let write = Self::put_write(coll, &record)?;
+                if &*write.pk != pk.as_slice() {
+                    return Err(StorageError::Validation(
+                        "update callbacks must preserve the primary key".into(),
+                    ));
+                }
+                writes.push(write);
             }
         }
         let count = writes.len();
@@ -6265,9 +6351,11 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         let Some(coll) = self.catalog.lookup_for::<T>().await? else {
             return Ok(0);
         };
-        self.storage
-            .count_prefix(&collection_prefix(&[], coll))
-            .await
+        let index = self.field_indexes.collection(coll, &T::persisted_name());
+        let prefix = collection_prefix(&[], coll);
+        index
+            .healthy_wait(self.storage.count_prefix(&prefix))
+            .await?
     }
 
     /// Get detailed index statistics for a collection
@@ -6855,7 +6943,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         offset: usize,
     ) -> Result<Vec<T>, StorageError> {
         let value = encode_query_value(value)?;
-        let primary_keys: Vec<Vec<u8>> = self
+        let (index, primary_keys) = self
             .index_keys::<T>(|fields| {
                 fields
                     .lookup(field, &value)
@@ -6865,8 +6953,10 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
                     .collect()
             })
             .await?;
-        self.fetch_matching(primary_keys, field, |v| v == value.as_slice())
-            .await
+        self.fetch_matching(index.as_deref(), primary_keys, field, |v| {
+            v == value.as_slice()
+        })
+        .await
     }
 }
 

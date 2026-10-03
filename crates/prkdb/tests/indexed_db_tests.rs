@@ -1310,3 +1310,1166 @@ async fn nonexact_f32_queries_find_records_after_reopen() {
         vec![record]
     );
 }
+
+/// Deterministic outcome gates distinguish submission, acknowledgement, and settlement.
+mod acknowledged_rmw {
+    use super::*;
+    use std::sync::atomic::{AtomicU8, AtomicUsize};
+
+    struct Outcomes {
+        inner: Arc<InMemoryAdapter>,
+        next: AtomicU8,
+        ack_gate: Arc<tokio::sync::Semaphore>,
+        refused_gate: tokio::sync::Semaphore,
+        barrier_gate: tokio::sync::Semaphore,
+        get_gate: tokio::sync::Semaphore,
+        scan_gate: tokio::sync::Semaphore,
+        count_gate: tokio::sync::Semaphore,
+        block_get: AtomicBool,
+        block_scan: AtomicBool,
+        block_count: AtomicBool,
+        fail_barrier: AtomicBool,
+        barriers: AtomicUsize,
+        submissions: AtomicUsize,
+        late: std::sync::Mutex<Option<Vec<WriteOp>>>,
+    }
+
+    // Semaphore has no Default, so construct explicitly.
+    impl Outcomes {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(InMemoryAdapter::new()),
+                next: AtomicU8::new(0),
+                ack_gate: Arc::new(tokio::sync::Semaphore::new(0)),
+                refused_gate: tokio::sync::Semaphore::new(0),
+                barrier_gate: tokio::sync::Semaphore::new(0),
+                get_gate: tokio::sync::Semaphore::new(0),
+                scan_gate: tokio::sync::Semaphore::new(0),
+                count_gate: tokio::sync::Semaphore::new(0),
+                block_get: AtomicBool::new(false),
+                block_scan: AtomicBool::new(false),
+                block_count: AtomicBool::new(false),
+                fail_barrier: AtomicBool::new(false),
+                barriers: AtomicUsize::new(0),
+                submissions: AtomicUsize::new(0),
+                late: std::sync::Mutex::new(None),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StorageAdapter for Outcomes {
+        async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            let record_key = prkdb::keys::decode_key(key)
+                .is_ok_and(|(_, collection, _)| collection != prkdb::keys::SYSTEM_COLLECTION);
+            if record_key && self.block_get.swap(false, Ordering::SeqCst) {
+                self.get_gate.acquire().await.unwrap().forget();
+            }
+            self.inner.get(key).await
+        }
+        async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+            self.inner.put(key, value).await
+        }
+        async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+            self.inner.delete(key).await
+        }
+        async fn scan_prefix(
+            &self,
+            prefix: &[u8],
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+            if self.block_scan.swap(false, Ordering::SeqCst) {
+                self.scan_gate.acquire().await.unwrap().forget();
+            }
+            self.inner.scan_prefix(prefix).await
+        }
+        async fn count_prefix(&self, prefix: &[u8]) -> Result<usize, StorageError> {
+            if self.block_count.swap(false, Ordering::SeqCst) {
+                self.count_gate.acquire().await.unwrap().forget();
+            }
+            self.inner.count_prefix(prefix).await
+        }
+        fn allocation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+            self.inner.allocation_lock()
+        }
+        async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
+            self.submissions.fetch_add(1, Ordering::SeqCst);
+            match self.next.swap(0, Ordering::SeqCst) {
+                1 => {
+                    self.refused_gate.acquire().await.unwrap().forget();
+                    Err(StorageError::WriteBackpressure("refused".into()))
+                }
+                2 => {
+                    // Publish in submission order; only acknowledgement is withheld.
+                    self.inner.submit_batch(ops).await?.await?;
+                    let gate = self.ack_gate.clone();
+                    Ok(WriteAck::pending(async move {
+                        gate.acquire().await.unwrap().forget();
+                        Ok(())
+                    }))
+                }
+                mode @ (3 | 4) => {
+                    *self.late.lock().unwrap() = Some(ops);
+                    let gate = self.ack_gate.clone();
+                    Ok(WriteAck::pending(async move {
+                        if mode == 4 {
+                            gate.acquire().await.unwrap().forget();
+                        }
+                        Err(StorageError::WriteNotConfirmed(
+                            "original uncertain write".into(),
+                        ))
+                    }))
+                }
+                _ => self.inner.submit_batch(ops).await,
+            }
+        }
+        async fn barrier(&self) -> Result<(), StorageError> {
+            self.barriers.fetch_add(1, Ordering::SeqCst);
+            self.barrier_gate.acquire().await.unwrap().forget();
+            if self.fail_barrier.load(Ordering::SeqCst) {
+                return Err(StorageError::Internal("permanent settlement error".into()));
+            }
+            let ops = self.late.lock().unwrap().take();
+            if let Some(ops) = ops {
+                self.inner.submit_batch(ops).await?.await?;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_callback_waits_for_all_predecessors_after_latest_refusal() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        a.next.store(2, Ordering::SeqCst);
+        let older_record = acct(1, "older-landed", "a@x");
+        let older = db.insert(&older_record);
+        tokio::pin!(older);
+        assert!(futures::poll!(&mut older).is_pending());
+        a.next.store(1, Ordering::SeqCst);
+        let refused_record = acct(1, "latest-refused", "a@x");
+        let refused = db.insert(&refused_record);
+        tokio::pin!(refused);
+        assert!(futures::poll!(&mut refused).is_pending());
+        a.refused_gate.add_permits(1);
+        assert!(matches!(
+            refused.await,
+            Err(StorageError::WriteBackpressure(_))
+        ));
+        let calls = AtomicUsize::new(0);
+        let update = db.update::<Account, _>(&1, |r| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            r.role.push('!');
+        });
+        tokio::pin!(update);
+        assert!(futures::poll!(&mut update).is_pending());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "older predecessor still outstanding"
+        );
+        a.ack_gate.add_permits(1);
+        let (_, result) = tokio::join!(older, update);
+        assert_eq!(result.unwrap().unwrap().role, "older-landed!");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn unrelated_key_updates_progress_while_a_key_input_waits() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert_batch(&[acct(1, "one", "a@x"), acct(2, "two", "b@x")])
+            .await
+            .unwrap();
+        a.next.store(2, Ordering::SeqCst);
+        let slow_record = acct(1, "landed", "a@x");
+        let slow = db.insert(&slow_record);
+        tokio::pin!(slow);
+        assert!(futures::poll!(&mut slow).is_pending());
+        let blocked = db.update::<Account, _>(&1, |r| r.role.push('!'));
+        tokio::pin!(blocked);
+        assert!(futures::poll!(&mut blocked).is_pending());
+        let independent = db.update::<Account, _>(&2, |r| r.role.push('!'));
+        tokio::pin!(independent);
+        assert!(
+            matches!(futures::poll!(&mut independent), std::task::Poll::Ready(Ok(Some(ref record))) if record.role == "two!"),
+            "an unrelated key must finish its mutation successfully"
+        );
+        a.ack_gate.add_permits(1);
+        let (_, result) = tokio::join!(slow, blocked);
+        assert_eq!(result.unwrap().unwrap().role, "landed!");
+    }
+
+    #[tokio::test]
+    async fn transaction_waits_all_reservations_before_registering_or_claiming() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "one", "a@x")).await.unwrap();
+        a.block_get.store(true, Ordering::SeqCst);
+        let reserved = db.update::<Account, _>(&1, |r| r.role.push('!'));
+        tokio::pin!(reserved);
+        assert!(futures::poll!(&mut reserved).is_pending());
+        let count = a.submissions.load(Ordering::SeqCst);
+        let mut tx = db.transaction();
+        tx.insert(&acct(1, "replacement", "a@x")).unwrap();
+        tx.insert(&acct(2, "new", "claim@x")).unwrap();
+        let commit = tx.commit();
+        tokio::pin!(commit);
+        assert!(futures::poll!(&mut commit).is_pending());
+        assert_eq!(a.submissions.load(Ordering::SeqCst), count);
+        // A write outside the blocked transaction can still claim its second value.
+        let winner_record = acct(3, "winner", "claim@x");
+        let winner = db.insert(&winner_record);
+        tokio::pin!(winner);
+        assert!(
+            matches!(futures::poll!(&mut winner), std::task::Poll::Ready(Ok(()))),
+            "unrelated claim must remain available"
+        );
+        a.get_gate.add_permits(1);
+        reserved.await.unwrap();
+        assert!(is_unique_violation(&commit.await.unwrap_err(), "email"));
+        assert!(db.get::<Account>(&2).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_multicollection_transaction_waiting_on_b_wakes_when_a_quarantines() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "a", "a@x")).await.unwrap();
+        db.insert(&Plain {
+            id: 1,
+            value: "b".into(),
+        })
+        .await
+        .unwrap();
+        let callbacks = AtomicUsize::new(0);
+        a.block_get.store(true, Ordering::SeqCst);
+        let held_b = db.update::<Plain, _>(&1, |_| {
+            callbacks.fetch_add(1, Ordering::SeqCst);
+        });
+        tokio::pin!(held_b);
+        assert!(futures::poll!(&mut held_b).is_pending());
+        let initial = a.submissions.load(Ordering::SeqCst);
+        let mut tx = db.transaction();
+        tx.insert(&acct(1, "replace a", "a@x")).unwrap();
+        tx.insert(&Plain {
+            id: 1,
+            value: "replace b".into(),
+        })
+        .unwrap();
+        let commit = tx.commit();
+        tokio::pin!(commit);
+        assert!(futures::poll!(&mut commit).is_pending());
+        assert_eq!(a.submissions.load(Ordering::SeqCst), initial);
+        a.next.store(3, Ordering::SeqCst);
+        assert!(matches!(
+            db.insert(&acct(2, "uncertain", "b@x")).await,
+            Err(StorageError::WriteNotConfirmed(_))
+        ));
+        a.fail_barrier.store(true, Ordering::SeqCst);
+        a.barrier_gate.add_permits(1);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), commit)
+            .await
+            .expect("every target quarantine must wake a transaction blocked on another collection")
+            .unwrap_err();
+        assert!(matches!(error, StorageError::Internal(ref context) if context.contains("reopen")));
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(a.submissions.load(Ordering::SeqCst), initial + 1);
+        assert_eq!(a.barriers.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn quarantine_during_canonical_input_reports_zero_callback_execution() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        let callbacks = AtomicUsize::new(0);
+        a.block_get.store(true, Ordering::SeqCst);
+        let update = db.update::<Account, _>(&1, |_| {
+            callbacks.fetch_add(1, Ordering::SeqCst);
+        });
+        tokio::pin!(update);
+        assert!(futures::poll!(&mut update).is_pending());
+        a.next.store(3, Ordering::SeqCst);
+        assert!(matches!(
+            db.insert(&acct(2, "uncertain", "b@x")).await,
+            Err(StorageError::WriteNotConfirmed(_))
+        ));
+        a.fail_barrier.store(true, Ordering::SeqCst);
+        a.barrier_gate.add_permits(1);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), update)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(error, StorageError::Internal(ref context) if context.contains("reopen") && context.contains("callback did not run")),
+            "{error}"
+        );
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn bulk_predicates_read_canonical_bytes_after_refusal() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        a.next.store(1, Ordering::SeqCst);
+        let refused_record = acct(1, "refused", "a@x");
+        let first = db.insert(&refused_record);
+        tokio::pin!(first);
+        assert!(futures::poll!(&mut first).is_pending());
+        let calls = AtomicUsize::new(0);
+        let bulk = db.update_where::<Account, _, _>(
+            |r| r.role == "original",
+            |r| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                r.role.push('!');
+            },
+        );
+        tokio::pin!(bulk);
+        assert!(futures::poll!(&mut bulk).is_pending());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        a.refused_gate.add_permits(1);
+        let (_, result) = tokio::join!(first, bulk);
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            db.get::<Account>(&1).await.unwrap().unwrap().role,
+            "original!"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_settled_empty_recovery_removes_prior_unique_and_range_postings() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        let record = acct(1, "original", "a@x");
+        db.insert(&record).await.unwrap();
+        assert_eq!(
+            db.query_range::<Account>("role", &"a", &"z")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        a.next.store(3, Ordering::SeqCst);
+        assert!(matches!(
+            db.delete(&record).await,
+            Err(StorageError::WriteNotConfirmed(_))
+        ));
+        a.barrier_gate.add_permits(1);
+        assert!(db
+            .query_by::<Account>("email", &"a@x")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .query_range::<Account>("role", &"a", &"z")
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.count::<Account>().await.unwrap(), 0);
+        db.insert(&acct(2, "replacement", "a@x")).await.unwrap();
+        assert_eq!(
+            db.query_by::<Account>("email", &"a@x").await.unwrap(),
+            vec![acct(2, "replacement", "a@x")]
+        );
+        assert_eq!(a.barriers.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn callback_primary_keys_are_immutable_for_single_and_bulk_updates() {
+        let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+        let rows = [acct(1, "one", "a@x"), acct(2, "two", "b@x")];
+        db.insert_batch(&rows).await.unwrap();
+        let err = db
+            .update::<Account, _>(&1, |r| r.id = 3)
+            .await
+            .expect_err("immutable id");
+        assert!(matches!(err, StorageError::Validation(_)));
+        let err = db
+            .update_where::<Account, _, _>(
+                |_| true,
+                |r| {
+                    r.role.push('!');
+                    if r.id == 2 {
+                        r.id = 4;
+                    }
+                },
+            )
+            .await
+            .expect_err("one invalid output refuses the whole frame");
+        assert!(matches!(err, StorageError::Validation(_)));
+        assert_eq!(db.get::<Account>(&1).await.unwrap(), Some(rows[0].clone()));
+        assert_eq!(db.get::<Account>(&2).await.unwrap(), Some(rows[1].clone()));
+        assert_eq!(db.count::<Account>().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn upsert_existence_is_canonical_after_a_refused_first_insert() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(9, "warm", "warm@x")).await.unwrap();
+        a.next.store(1, Ordering::SeqCst);
+        let candidate = acct(1, "refused", "a@x");
+        let first = db.insert(&candidate);
+        tokio::pin!(first);
+        assert!(futures::poll!(&mut first).is_pending());
+        let accepted = acct(1, "accepted", "a@x");
+        let upsert = db.upsert(&accepted);
+        tokio::pin!(upsert);
+        assert!(futures::poll!(&mut upsert).is_pending());
+        a.refused_gate.add_permits(1);
+        let (_, result) = tokio::join!(first, upsert);
+        assert!(!result.unwrap(), "there was no canonical prior record");
+    }
+
+    #[tokio::test]
+    async fn subscribed_delete_does_not_emit_an_effect_for_a_refused_insert() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(9, "warm", "warm@x")).await.unwrap();
+        let mut receiver = db.watch();
+        a.next.store(1, Ordering::SeqCst);
+        let candidate = acct(1, "refused", "a@x");
+        let first = db.insert(&candidate);
+        tokio::pin!(first);
+        assert!(futures::poll!(&mut first).is_pending());
+        let delete = db.delete(&candidate);
+        tokio::pin!(delete);
+        assert!(futures::poll!(&mut delete).is_pending());
+        a.refused_gate.add_permits(1);
+        let (_, result) = tokio::join!(first, delete);
+        result.unwrap();
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_new_subscriber_cannot_turn_unfenced_delete_existence_into_an_effect_event() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(9, "warm", "warm@x")).await.unwrap();
+        a.next.store(1, Ordering::SeqCst);
+        let candidate = acct(1, "refused", "a@x");
+        let first = db.insert(&candidate);
+        tokio::pin!(first);
+        assert!(futures::poll!(&mut first).is_pending());
+        let delete = db.delete(&candidate);
+        tokio::pin!(delete);
+        assert!(futures::poll!(&mut delete).is_pending());
+        let mut receiver = db.watch();
+        a.refused_gate.add_permits(1);
+        let (_, result) = tokio::join!(first, delete);
+        result.unwrap();
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn uncertain_input_waits_for_actual_landing_before_callback() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        a.next.store(3, Ordering::SeqCst);
+        assert!(matches!(
+            db.insert(&acct(1, "late", "a@x")).await,
+            Err(StorageError::WriteNotConfirmed(_))
+        ));
+        let calls = AtomicUsize::new(0);
+        let update = db.update::<Account, _>(&1, |r| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            r.role.push('!');
+        });
+        tokio::pin!(update);
+        assert!(futures::poll!(&mut update).is_pending());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        a.barrier_gate.add_permits(1);
+        assert_eq!(update.await.unwrap().unwrap().role, "late!");
+        assert_eq!(a.barriers.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn same_key_callbacks_observe_each_others_acknowledged_changes() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        a.block_get.store(true, Ordering::SeqCst);
+        let calls = AtomicUsize::new(0);
+        let first = db.update::<Account, _>(&1, |r| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            r.role.push('a');
+        });
+        tokio::pin!(first);
+        assert!(futures::poll!(&mut first).is_pending());
+        let second = db.update::<Account, _>(&1, |r| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            r.role.push('b');
+        });
+        tokio::pin!(second);
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        a.get_gate.add_permits(1);
+        let (_, result) = tokio::join!(first, second);
+        assert_eq!(result.unwrap().unwrap().role, "originalab");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn bulk_namespace_waits_for_key_input_without_mutex_upgrade_deadlock() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        a.block_get.store(true, Ordering::SeqCst);
+        let first = db.update::<Account, _>(&1, |r| r.role.push('a'));
+        tokio::pin!(first);
+        assert!(futures::poll!(&mut first).is_pending());
+        let bulk = db.update_where::<Account, _, _>(|_| true, |r| r.role.push('b'));
+        tokio::pin!(bulk);
+        assert!(futures::poll!(&mut bulk).is_pending());
+        a.get_gate.add_permits(1);
+        let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(first, bulk)
+        })
+        .await
+        .expect("key registration must not need a mutex held by bulk");
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(
+            db.get::<Account>(&1).await.unwrap().unwrap().role,
+            "originalab"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_callback_releases_key_reservation_without_invoking_callback() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        let calls = AtomicUsize::new(0);
+        a.block_get.store(true, Ordering::SeqCst);
+        {
+            let cancelled = db.update::<Account, _>(&1, |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+            });
+            tokio::pin!(cancelled);
+            assert!(futures::poll!(&mut cancelled).is_pending());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        db.update::<Account, _>(&1, |r| r.role.push('!'))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get::<Account>(&1).await.unwrap().unwrap().role,
+            "original!"
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_panic_releases_reservation_for_a_successful_same_key_update() {
+        let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        use futures::FutureExt;
+        let panic =
+            std::panic::AssertUnwindSafe(db.update::<Account, _>(&1, |_| panic!("callback panic")))
+                .catch_unwind()
+                .await;
+        assert!(panic.is_err());
+        db.update::<Account, _>(&1, |r| r.role.push('!'))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get::<Account>(&1).await.unwrap().unwrap().role,
+            "original!"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_registration_completes_detached_index_bookkeeping() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        let calls = AtomicUsize::new(0);
+        a.next.store(2, Ordering::SeqCst);
+        {
+            let cancelled = db.update::<Account, _>(&1, |r| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                r.role.push('a');
+            });
+            tokio::pin!(cancelled);
+            assert!(futures::poll!(&mut cancelled).is_pending());
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "registered callback ran once"
+        );
+        let successor = db.update::<Account, _>(&1, |r| r.role.push('b'));
+        tokio::pin!(successor);
+        assert!(futures::poll!(&mut successor).is_pending());
+        a.ack_gate.add_permits(1);
+        assert_eq!(successor.await.unwrap().unwrap().role, "originalab");
+        assert_eq!(
+            db.query_by::<Account>("role", &"originalab")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(db
+            .query_by::<Account>("role", &"original")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn quarantine_wakes_already_sleeping_key_reservation_and_namespace_waiters() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        a.next.store(4, Ordering::SeqCst);
+        let uncertain_record = acct(1, "uncertain", "a@x");
+        let uncertain = db.insert(&uncertain_record);
+        tokio::pin!(uncertain);
+        assert!(futures::poll!(&mut uncertain).is_pending());
+        let calls = AtomicUsize::new(0);
+        let key = db.update::<Account, _>(&1, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+        });
+        tokio::pin!(key);
+        assert!(
+            futures::poll!(&mut key).is_pending(),
+            "waiting existing key count"
+        );
+        let candidate = acct(1, "next", "a@x");
+        let reservation = db.insert(&candidate);
+        tokio::pin!(reservation);
+        assert!(
+            futures::poll!(&mut reservation).is_pending(),
+            "waiting reservation release"
+        );
+        let bulk = db.delete_where::<Account, _>(|_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        tokio::pin!(bulk);
+        assert!(
+            futures::poll!(&mut bulk).is_pending(),
+            "waiting namespace exclusive gate"
+        );
+        a.ack_gate.add_permits(1);
+        assert!(matches!(
+            uncertain.await,
+            Err(StorageError::WriteNotConfirmed(_))
+        ));
+        let query = db.query_by::<Account>("role", &"original");
+        tokio::pin!(query);
+        assert!(
+            futures::poll!(&mut query).is_pending(),
+            "waiting recovery/reload"
+        );
+        let submitted = a.submissions.load(Ordering::SeqCst);
+        a.fail_barrier.store(true, Ordering::SeqCst);
+        a.barrier_gate.add_permits(1);
+        let results = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let (key, reservation, bulk, query) = tokio::join!(key, reservation, bulk, query);
+            vec![
+                key.map(|_| ()),
+                reservation,
+                bulk.map(|_| ()),
+                query.map(|_| ()),
+            ]
+        })
+        .await
+        .expect("all already-sleeping waits must wake on quarantine");
+        for result in results {
+            assert!(
+                matches!(result, Err(StorageError::Internal(ref context)) if context.contains("reopen") && context.contains("not submitted"))
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(a.submissions.load(Ordering::SeqCst), submitted);
+        assert_eq!(a.barriers.load(Ordering::SeqCst), 1);
+    }
+
+    #[derive(Collection, Serialize, Deserialize, Clone, Debug, PartialEq)]
+    struct Plain {
+        #[id]
+        id: u64,
+        value: String,
+    }
+
+    #[tokio::test]
+    async fn unindexed_upsert_batch_counts_canonical_distinct_existing_keys() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&Plain {
+            id: 9,
+            value: "warm".into(),
+        })
+        .await
+        .unwrap();
+        a.next.store(1, Ordering::SeqCst);
+        let refused = Plain {
+            id: 1,
+            value: "refused".into(),
+        };
+        let first = db.insert(&refused);
+        tokio::pin!(first);
+        assert!(futures::poll!(&mut first).is_pending());
+        let rows = [
+            Plain {
+                id: 1,
+                value: "accepted".into(),
+            },
+            Plain {
+                id: 9,
+                value: "updated".into(),
+            },
+            Plain {
+                id: 9,
+                value: "last".into(),
+            },
+        ];
+        let upsert = db.upsert_batch(&rows);
+        tokio::pin!(upsert);
+        assert!(futures::poll!(&mut upsert).is_pending());
+        a.refused_gate.add_permits(1);
+        let (_, result) = tokio::join!(first, upsert);
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(db.get::<Plain>(&9).await.unwrap().unwrap().value, "last");
+    }
+
+    #[tokio::test]
+    async fn delete_counts_keep_accepted_request_semantics_for_duplicates_and_absence() {
+        let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+        let record = acct(1, "present", "a@x");
+        db.insert(&record).await.unwrap();
+        assert_eq!(
+            db.delete_batch(&[record.clone(), record.clone(), acct(2, "absent", "b@x")])
+                .await
+                .unwrap(),
+            3
+        );
+        let mut tx = db.transaction();
+        tx.delete(&record).unwrap();
+        tx.delete(&record).unwrap();
+        assert_eq!(tx.commit().await.unwrap(), 2);
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct TimestampCalls(Arc<AtomicUsize>);
+    impl PartialEq for TimestampCalls {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    #[derive(Collection, Serialize, Deserialize, Clone, Debug)]
+    struct Timed {
+        #[id]
+        id: u64,
+        created: u64,
+        updated: u64,
+        #[serde(skip)]
+        calls: TimestampCalls,
+    }
+    impl prkdb_types::Timestamped for Timed {
+        fn created_at(&self) -> u64 {
+            self.created
+        }
+        fn updated_at(&self) -> u64 {
+            self.updated
+        }
+        fn set_created_at(&mut self, value: u64) {
+            self.created = value;
+        }
+        fn set_updated_at(&mut self, value: u64) {
+            self.updated = value;
+        }
+        fn touch(&mut self) {
+            self.calls.0.fetch_add(1, Ordering::SeqCst);
+            self.updated = 2;
+        }
+        fn init_timestamps(&mut self) {
+            self.calls.0.fetch_add(1, Ordering::SeqCst);
+            self.created = 1;
+            self.updated = 1;
+        }
+    }
+
+    #[tokio::test]
+    async fn timestamped_upsert_waits_refused_predecessor_before_choosing_timestamps() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let refused = Timed {
+            id: 1,
+            created: 0,
+            updated: 0,
+            calls: TimestampCalls(calls.clone()),
+        };
+        // Warm this unindexed collection without the target id.
+        db.insert(&Timed {
+            id: 9,
+            ..refused.clone()
+        })
+        .await
+        .unwrap();
+        a.next.store(1, Ordering::SeqCst);
+        let first = db.insert(&refused);
+        tokio::pin!(first);
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut record = refused.clone();
+        let upsert = db.upsert_timestamped(&mut record);
+        tokio::pin!(upsert);
+        assert!(futures::poll!(&mut upsert).is_pending());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "timestamp choice waits canonical prior existence"
+        );
+        a.refused_gate.add_permits(1);
+        let (_, result) = tokio::join!(first, upsert);
+        assert!(!result.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(db.get::<Timed>(&1).await.unwrap().unwrap().updated, 1);
+    }
+
+    #[tokio::test]
+    async fn timestamped_upsert_uses_actual_late_landing_for_timestamp_choice() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let late = Timed {
+            id: 1,
+            created: 5,
+            updated: 5,
+            calls: TimestampCalls(calls.clone()),
+        };
+        db.insert(&Timed {
+            id: 9,
+            ..late.clone()
+        })
+        .await
+        .unwrap();
+        a.next.store(3, Ordering::SeqCst);
+        assert!(matches!(
+            db.insert(&late).await,
+            Err(StorageError::WriteNotConfirmed(_))
+        ));
+        let mut record = late.clone();
+        let upsert = db.upsert_timestamped(&mut record);
+        tokio::pin!(upsert);
+        assert!(futures::poll!(&mut upsert).is_pending());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        a.barrier_gate.add_permits(1);
+        assert!(upsert.await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(db.get::<Timed>(&1).await.unwrap().unwrap().updated, 2);
+    }
+
+    #[tokio::test]
+    async fn quarantine_refuses_a_registered_successor_waiting_for_submission_order() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(9, "warm", "warm@x")).await.unwrap();
+        a.next.store(1, Ordering::SeqCst);
+        let stalled_record = acct(1, "stalled", "a@x");
+        let predecessor = db.insert(&stalled_record);
+        tokio::pin!(predecessor);
+        assert!(futures::poll!(&mut predecessor).is_pending());
+        let next_record = acct(1, "next", "a@x");
+        let successor = db.insert(&next_record);
+        tokio::pin!(successor);
+        assert!(
+            futures::poll!(&mut successor).is_pending(),
+            "registered but not yet submitted"
+        );
+        a.next.store(3, Ordering::SeqCst);
+        assert!(matches!(
+            db.insert(&acct(2, "uncertain", "b@x")).await,
+            Err(StorageError::WriteNotConfirmed(_))
+        ));
+        let submitted = a.submissions.load(Ordering::SeqCst);
+        a.fail_barrier.store(true, Ordering::SeqCst);
+        a.barrier_gate.add_permits(1);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), successor)
+            .await
+            .expect("a submission-order waiter must wake on quarantine");
+        assert!(
+            matches!(result, Err(StorageError::Internal(ref context)) if context.contains("reopen") && context.contains("not submitted"))
+        );
+        assert_eq!(a.submissions.load(Ordering::SeqCst), submitted);
+        a.refused_gate.add_permits(1);
+        assert!(matches!(
+            predecessor.await,
+            Err(StorageError::WriteBackpressure(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_index_query_already_reading_a_record_wakes_on_quarantine() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        a.block_get.store(true, Ordering::SeqCst);
+        let query = db.query_by::<Account>("role", &"original");
+        tokio::pin!(query);
+        assert!(
+            futures::poll!(&mut query).is_pending(),
+            "index lookup finished; record get is gated"
+        );
+        a.next.store(3, Ordering::SeqCst);
+        assert!(matches!(
+            db.insert(&acct(2, "uncertain", "b@x")).await,
+            Err(StorageError::WriteNotConfirmed(_))
+        ));
+        a.fail_barrier.store(true, Ordering::SeqCst);
+        a.barrier_gate.add_permits(1);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), query)
+            .await
+            .expect("record read must observe quarantine without releasing its get gate")
+            .expect_err("a query cannot succeed from quarantined state");
+        assert!(matches!(error, StorageError::Internal(ref context) if context.contains("reopen")));
+        assert_eq!(a.barriers.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn quarantine_after_callback_reports_submission_refusal_without_denying_callback_execution(
+    ) {
+        let a = Outcomes::new();
+        let db = Arc::new(IndexedStorage::new(a.clone()));
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        let initial = a.submissions.load(Ordering::SeqCst);
+        a.next.store(4, Ordering::SeqCst);
+        let (terminal, reached) = std::sync::mpsc::channel();
+        let other = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                let error = db.insert(&acct(2, "uncertain", "b@x")).await.unwrap_err();
+                assert!(matches!(error, StorageError::WriteNotConfirmed(_)));
+                let error = db
+                    .query_by::<Account>("role", &"original")
+                    .await
+                    .unwrap_err();
+                assert!(matches!(error, StorageError::Internal(_)));
+                terminal.send(()).unwrap();
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while a.submissions.load(Ordering::SeqCst) == initial {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("uncertain writer reaches the acknowledgement gate");
+        let calls = AtomicUsize::new(0);
+        let error = db
+            .update::<Account, _>(&1, |record| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                record.role.push('!');
+                a.fail_barrier.store(true, Ordering::SeqCst);
+                a.barrier_gate.add_permits(1);
+                a.ack_gate.add_permits(1);
+                reached
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("another key quarantines the collection before callback returns");
+            })
+            .await
+            .unwrap_err();
+        other.await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(error, StorageError::Internal(ref context) if context.contains("reopen") && context.contains("not submitted") && !context.contains("callback did not run")),
+            "{error}"
+        );
+        assert_eq!(
+            a.submissions.load(Ordering::SeqCst),
+            initial + 1,
+            "only the other uncertain write was submitted"
+        );
+    }
+
+    async fn assert_quarantine_interrupts_read<T: std::fmt::Debug>(
+        a: &Arc<Outcomes>,
+        db: &IndexedStorage<Outcomes>,
+        read: impl std::future::Future<Output = Result<T, StorageError>>,
+    ) {
+        tokio::pin!(read);
+        assert!(
+            futures::poll!(&mut read).is_pending(),
+            "typed read is already waiting in storage"
+        );
+        a.next.store(3, Ordering::SeqCst);
+        assert!(matches!(
+            db.insert(&acct(2, "uncertain", "b@x")).await,
+            Err(StorageError::WriteNotConfirmed(_))
+        ));
+        a.fail_barrier.store(true, Ordering::SeqCst);
+        a.barrier_gate.add_permits(1);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), read)
+            .await
+            .expect("typed read must wake without releasing its storage gate")
+            .expect_err("a quarantined typed read cannot return success");
+        assert!(
+            matches!(error, StorageError::Internal(ref context) if context.contains("reopen")),
+            "{error}"
+        );
+        assert_eq!(a.barriers.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_typed_get_already_waiting_in_storage_wakes_on_quarantine() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        a.block_get.store(true, Ordering::SeqCst);
+        assert_quarantine_interrupts_read(&a, &db, db.get::<Account>(&1)).await;
+    }
+
+    #[tokio::test]
+    async fn a_typed_count_already_waiting_in_storage_wakes_on_quarantine() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        a.block_count.store(true, Ordering::SeqCst);
+        assert_quarantine_interrupts_read(&a, &db, db.count::<Account>()).await;
+    }
+
+    #[tokio::test]
+    async fn a_scan_query_already_waiting_in_storage_wakes_on_quarantine() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        a.block_scan.store(true, Ordering::SeqCst);
+        assert_quarantine_interrupts_read(&a, &db, db.query::<Account>().collect()).await;
+    }
+
+    #[tokio::test]
+    async fn a_typed_exists_already_waiting_in_storage_wakes_on_quarantine() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        a.block_get.store(true, Ordering::SeqCst);
+        assert_quarantine_interrupts_read(&a, &db, db.exists::<Account>(&1)).await;
+    }
+
+    #[tokio::test]
+    async fn a_compound_query_already_waiting_in_storage_wakes_on_quarantine() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        db.create_compound_index::<Account, _>("role_email", |r| {
+            vec![r.role.clone(), r.email.clone()]
+        })
+        .await
+        .unwrap();
+        a.block_get.store(true, Ordering::SeqCst);
+        assert_quarantine_interrupts_read(
+            &a,
+            &db,
+            db.query_compound::<Account>("role_email", vec!["original".into(), "a@x".into()]),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_text_search_already_waiting_in_storage_wakes_on_quarantine() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        // Install the existing persisted text format directly; create_text_index writes
+        // a different legacy cache, which is unrelated to this quarantine regression.
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("indexes.bin");
+        let pk = a
+            .inner
+            .scan_prefix(&[])
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(_, data)| serde_json::from_slice::<Account>(data).is_ok())
+            .unwrap()
+            .0;
+        type Fields =
+            std::collections::BTreeMap<String, std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>>;
+        let text = std::collections::BTreeMap::from([(
+            "role".to_string(),
+            std::collections::BTreeMap::from([("original".to_string(), vec![pk])]),
+        )]);
+        let collections = std::collections::BTreeMap::from([(
+            <Account as prkdb_types::collection::Collection>::persisted_name().into_owned(),
+            (Fields::new(), Fields::new(), text),
+        )]);
+        std::fs::write(
+            &path,
+            bincode::serde::encode_to_vec((1u32, collections), bincode::config::standard())
+                .unwrap(),
+        )
+        .unwrap();
+        db.load_indexes(&path).await.unwrap();
+        a.block_get.store(true, Ordering::SeqCst);
+        assert_quarantine_interrupts_read(&a, &db, db.search::<Account>("role", "original")).await;
+    }
+
+    #[tokio::test]
+    async fn quarantine_wakes_key_bulk_query_and_registration_waiters() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        a.next.store(3, Ordering::SeqCst);
+        let original = db.insert(&acct(1, "uncertain", "a@x")).await.unwrap_err();
+        assert!(
+            matches!(original, StorageError::WriteNotConfirmed(ref message) if message == "original uncertain write")
+        );
+        let calls = AtomicUsize::new(0);
+        let key = db.update::<Account, _>(&1, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+        });
+        let bulk = db.delete_where::<Account, _>(|_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        let query = db.query_by::<Account>("role", &"original");
+        let candidate = acct(2, "new", "b@x");
+        let registration = db.insert(&candidate);
+        tokio::pin!(key, bulk, query, registration);
+        assert!(futures::poll!(&mut key).is_pending());
+        assert!(futures::poll!(&mut bulk).is_pending());
+        assert!(futures::poll!(&mut query).is_pending());
+        assert!(futures::poll!(&mut registration).is_pending());
+        let submitted = a.submissions.load(Ordering::SeqCst);
+        a.fail_barrier.store(true, Ordering::SeqCst);
+        a.barrier_gate.add_permits(1);
+        let results = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let (key, bulk, query, registration) = tokio::join!(key, bulk, query, registration);
+            vec![
+                key.map(|_| ()),
+                bulk.map(|_| ()),
+                query.map(|_| ()),
+                registration,
+            ]
+        })
+        .await
+        .expect("quarantine must wake every dependent wait");
+        for result in results {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, StorageError::Internal(ref context) if context.contains("reopen") && context.contains("not submitted")),
+                "{error}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(a.submissions.load(Ordering::SeqCst), submitted);
+        assert_eq!(
+            a.barriers.load(Ordering::SeqCst),
+            1,
+            "single settlement attempt"
+        );
+    }
+}

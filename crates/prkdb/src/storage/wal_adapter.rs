@@ -1705,9 +1705,14 @@ impl StorageAdapter for WalStorageAdapter {
     /// appends ahead of it. A poisoned or closed log publishes nothing more, so those
     /// answers settle the earlier writes too.
     async fn barrier(&self) -> Result<(), StorageError> {
-        match self.inner.wal.sync().await {
-            Ok(_) | Err(WalError::Poisoned(_)) | Err(WalError::Closed) => Ok(()),
-            Err(e) => Err(wal_err(e)),
+        let bound = self.inner.bounds.client_bound;
+        match tokio::time::timeout(bound, self.inner.wal.sync()).await {
+            Ok(Ok(_) | Err(WalError::Poisoned(_)) | Err(WalError::Closed)) => Ok(()),
+            Ok(Err(error)) => Err(wal_err(error)),
+            Err(_) => Err(StorageError::WriteNotConfirmed(format!(
+                "WAL settlement was not confirmed within {}ms; earlier writes may still land",
+                bound.as_millis()
+            ))),
         }
     }
 
@@ -3021,6 +3026,29 @@ mod tests {
         .await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_settlement_barrier_uses_the_configured_client_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = liveness_config(dir.path(), 5, 65_536);
+        let adapter = WalStorageAdapter::new_with_config(config).unwrap();
+        let bound = adapter.inner.bounds.client_bound;
+        let stall = fault_injection::StallGuard::new(dir.path());
+        let error = adapter.put(b"barrier-key", b"value").await.unwrap_err();
+        assert!(matches!(error, StorageError::WriteNotConfirmed(_)));
+        let start = std::time::Instant::now();
+        let result =
+            tokio::time::timeout(bound + Duration::from_millis(250), adapter.barrier()).await;
+        drop(stall);
+        let error = result
+            .expect("settlement must use the adapter's configured client bound")
+            .expect_err("a stalled writer has not settled earlier writes");
+        assert!(
+            matches!(error, StorageError::WriteNotConfirmed(_)),
+            "{error}"
+        );
+        assert!(start.elapsed() >= bound);
+    }
+
     /// Acceptance 4: with admission exhausted and the writer stalled, a new write waits up
     /// to its client bound and is then refused with backpressure, never queued; memory
     /// stays bounded by `max_queued_bytes`. A write still waiting when the writer resumes
@@ -3175,6 +3203,37 @@ mod tests {
         );
         assert_eq!(gauges.writer_publishes_total, 2);
         assert!(gauges.writer_last_publish_unix_ms.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn terminal_wal_barrier_settlement_prevents_any_later_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = WalStorageAdapter::new(WalConfig {
+            log_dir: dir.path().to_path_buf(),
+            ..WalConfig::test_config()
+        })
+        .unwrap();
+        adapter.put(b"canonical", b"original").await.unwrap();
+        fault_injection::fail_append_at(dir.path());
+        let failed = adapter.put(b"canonical", b"unpublished").await;
+        fault_injection::clear_append_failure(dir.path());
+        assert!(failed.is_err());
+        adapter
+            .barrier()
+            .await
+            .expect("terminal poison proves earlier requests cannot land");
+        let publishes = adapter.write_path_health().publishes_total;
+        assert_eq!(
+            adapter.get(b"canonical").await.unwrap(),
+            Some(b"original".to_vec())
+        );
+        assert!(adapter.put(b"canonical", b"later").await.is_err());
+        adapter.barrier().await.unwrap();
+        assert_eq!(adapter.write_path_health().publishes_total, publishes);
+        assert_eq!(
+            adapter.get(b"canonical").await.unwrap(),
+            Some(b"original".to_vec())
+        );
     }
 
     /// A write whose append failed is never visible, does not count as a publish, and
