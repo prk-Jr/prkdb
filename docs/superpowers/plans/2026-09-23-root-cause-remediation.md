@@ -3556,8 +3556,9 @@ pub enum SyncMode {
     /// Ack after the group-commit batch containing the write is fsynced.
     #[default]
     Durable,
-    /// Ack after the write reaches the OS; synced at least every `sync_interval_ms`.
-    /// A power cut can lose up to `sync_interval_ms` of acknowledged writes.
+    /// Ack after the write reaches the OS; `sync_interval_ms` is a sync target.
+    /// A power cut may lose acknowledged writes above `durable_lsn`; the interval
+    /// is not a hard loss-window bound. A completed sync/flush persists the prefix.
     Fast,
 }
 ```
@@ -3699,7 +3700,7 @@ impl Wal {
 
 **Invariants the implementation must hold (each has a test below):**
 1. LSNs are assigned by the writer, contiguous from 1, one per `append`. Replay visits them in LSN order.
-2. Durable: the frame is `sync_data`ed before its hook runs and before the caller is answered. Fast: the frame is written before; it is synced within `sync_interval` even if no further writes arrive (the writer waits with `recv_timeout(remaining interval)` while it holds unsynced data) **and** even if writes never stop (after every Fast batch write the writer checks the interval and syncs inline when it has elapsed — a saturated writer never reaches the idle `recv_timeout` branch).
+2. Durable: the frame is `sync_data`ed before its hook runs and before the caller is answered. Fast: the frame is written before; a sync is attempted at the next writer opportunity after the `sync_interval` target even if no further writes arrive (the writer waits with `recv_timeout(remaining interval)` while it holds unsynced data) **and** even if writes never stop (after every Fast batch write the writer checks the interval and syncs inline when it has elapsed — a saturated writer never reaches the idle `recv_timeout` branch).
 3. Hooks run on the writer thread in LSN order.
 4. Any I/O error, or a panicking hook, **poisons** the log: the failing batch and every later append get `WalError::Poisoned` (each hook runs under its own `catch_unwind`; on a panic, that item and the rest of its batch are answered `Poisoned`, items answered before it keep `Ok`; a request held over in the writer's `pending` slot, or still unconsumed in a `Close`-triggered chunked drain, is answered `Poisoned`, never left to fall through to a bare `Closed` via `Reply`'s drop guard); a failed `fsync` is never retried (fsyncgate); `health()` reports `Poisoned`. The writer body runs under `catch_unwind` so a panic becomes poisoning, and remaining queued requests are answered, never dropped silently (each request's `oneshot` sender sits in a struct whose `Drop` sends `Err(Closed)`, mirroring today's `PendingWrite`).
 5. A batch never spans segments. Roll when the next batch would push the active segment past `segment_bytes` (a batch larger than `segment_bytes` gets a segment of its own): `sync_data` the old segment, `create` `{next_lsn:020}.wal`, write and `sync_data` its header, `sync_dir(dir)`, switch. The roll's sync of the old segment advances `durable_lsn` (`fetch_max`) to that segment's last LSN immediately, in every `SyncMode` — otherwise a Fast-mode `durable_lsn` reader would lag behind what a crash right now would actually still keep, until the next periodic or explicit sync.
@@ -5767,6 +5768,7 @@ Note §4.
 
 ### Task 2.15b.3: `StreamLog` core — *before Task 2.24*
 
+Locally integrated at `d8248e5`; required local checks and review passed. Linux phase-gate evidence remains outstanding.
 Note §3, §4.3, §6, §9, §10.
 
 **Files:** `crates/prkdb-core/src/wal/{log.rs,records.rs}`,
@@ -5777,7 +5779,7 @@ Note §3, §4.3, §6, §9, §10.
 `fuzz/Cargo.toml`, `.github/workflows/ci.yml` (new fuzz-target registration),
 `crates/prkdb/src/stream_log/{mod.rs,log.rs,index.rs,manifest.rs} (create)`, `crates/prkdb/src/lib.rs`, `crates/prkdb/src/storage/format.rs` (`kind`), `crates/prkdb-types/src/error.rs` (`OffsetOutOfRange`, `OffsetDiverged`), `crates/prkdb/tests/stream_log.rs (create)`, `crates/prkdb/tests/format_v2.rs`, `fuzz/fuzz_targets/stream_manifest_parse.rs (create)`
 
-- [ ] **Step 1: Failing tests (`stream_log.rs`, `format_v2.rs`).**
+- [x] **Step 1: Failing tests (`stream_log.rs`, `format_v2.rs`).**
   - `FORMAT` `kind`:
     - a new stream directory writes `kind = "stream"`;
     - `WalStorageAdapter` on it refuses, and `StreamLog` on a kv directory refuses, both
@@ -5815,7 +5817,7 @@ Note §3, §4.3, §6, §9, §10.
       decoded. Pick the budget from measurement and record it in the design note;
     - `WalError::InvalidRecords` maps to `StorageError::Validation` in `wal_err`, not
       `Internal`.
-- [ ] **Step 2: Implement.**
+- [x] **Step 2: Implement.**
   - `StreamLog` over `Wal` with `front_release = Retention` and a 128 MiB default segment
     size.
   - Extend the same WAL writer with an explicit frame kind and exclusive LSN limit;
@@ -5828,17 +5830,19 @@ Note §3, §4.3, §6, §9, §10.
     writer emits `kind` only for streams, so kv bytes are unchanged.
   - The manifest codec (tmp → `sync_data` → rename → `sync_dir`) is written by 2.15b.5.
   - `stream_manifest_parse` fuzz target.
-- [ ] **Step 3: Run** `cargo nextest run -p prkdb --test stream_log --test format_v2` → pass.
+- [x] **Step 3: Run** `cargo nextest run -p prkdb --test stream_log --test format_v2` → pass.
   Workspace → pass. Harness → green (kv unchanged).
-- [ ] **Step 4: Commit** `feat: add StreamLog, a record stream on the single WAL`.
+- [x] **Step 4: Commit** `feat: add StreamLog, a record stream on the single WAL`.
+
 
 ### Task 2.15b.4: Retention
 
+Locally integrated at `4c01928`; required local checks and review passed. Linux phase-gate evidence remains outstanding.
 Note §8.
 
 **Files:** `crates/prkdb/src/stream_log/retention.rs (create)`, `crates/prkdb/tests/stream_retention.rs (create)`
 
-- [ ] **Step 1: Failing tests**, with an injected `Clock`:
+- [x] **Step 1: Failing tests**, with an injected `Clock`:
   - age-only, size-only and both;
   - the active segment is never removed;
   - a quiet active segment older than `segment_max_age` is rolled and later removed;
@@ -5851,20 +5855,22 @@ Note §8.
     gives the same floor, every record at or above it, and no leftover;
   - the background task stops when the last handle drops.
   - The default policy (none) never removes anything.
-- [ ] **Step 2: Implement** `RetentionPolicy`, `Clock`, `apply_retention() ->
+- [x] **Step 2: Implement** `RetentionPolicy`, `Clock`, `apply_retention() ->
   RetentionReport`, and the background loop every `retention_interval` (60 s), holding a
   `Weak` handle like compaction's task.
-- [ ] **Step 3: Run** `cargo nextest run -p prkdb --test stream_retention --test stream_log`
+- [x] **Step 3: Run** `cargo nextest run -p prkdb --test stream_retention --test stream_log`
   → pass. Workspace → pass.
-- [ ] **Step 4: Commit** `feat: age and size retention for streams by whole-segment removal`.
+- [x] **Step 4: Commit** `feat: age and size retention for streams by whole-segment removal`.
+
 
 ### Task 2.15b.5: Partitioned streams
 
+Locally integrated at `53fe2e0`; required local checks and review passed. Linux phase-gate evidence remains outstanding.
 Note §3.2.
 
 **Files:** `crates/prkdb/src/stream_log/partitioned.rs (create)`, `crates/prkdb/tests/stream_partitions.rs (create)`
 
-- [ ] **Step 1: Failing tests.**
+- [x] **Step 1: Failing tests.**
   - `open(root, 3, cfg)` creates `partition_0..2/` (each with `FORMAT` `kind = "stream"`)
     and then `STREAM`. `root` has no `FORMAT`.
   - Reopening with 4 partitions refuses.
@@ -5873,15 +5879,57 @@ Note §3.2.
   - `Route::Key` matches Task 2.13's golden vectors. `RoundRobin` cycles.
     `Route::Partition(9)` on 3 partitions → `Validation`.
   - Stream names pass `catalog::validate_name`.
-- [ ] **Step 2: Implement.**
-- [ ] **Step 3: Run** → pass.
-- [ ] **Step 4: Commit** `feat: partitioned streams under a container root`.
+- [x] **Step 2: Implement.**
+- [x] **Step 3: Run** → pass.
+- [x] **Step 4: Commit** `feat: partitioned streams under a container root`.
+
+
+### Task 2.15b-format-hardening: Stream on-disk review fixes — *before Tasks 2.15b.9 and 2.24*
+
+Maintainer-authorized review of b107521. Six independent fix commits, with failing
+regression tests observed before each implementation. KV partition routing and KV FORMAT
+bytes remain unchanged. Task 2.17 proceeds independently; consumer stream wiring waits.
+
+**Files:** `crates/prkdb/src/stream_log/{partitioned.rs,manifest.rs,log.rs}`,
+`crates/prkdb/src/storage/{format.rs,migrations.rs}`,
+`crates/prkdb-cli/src/commands/migrate.rs`, stream/format/migration tests;
+`crates/prkdb-core/src/wal/{records.rs,mod.rs}` for typed Records version refusal;
+`crates/prkdb/benches/stream_log.rs` if keyed routing needs a dedicated append cell.
+Tracking and design documents are updated alongside evidence. Necessary source additions
+beyond the original review's file list must be reported explicitly.
+
+1. Raw-byte `seahash::hash(key)` stream routing; literal golden vectors for several
+   partition counts through public append. No KV DefaultPartitioner changes. Record the
+   manifest routing-version decision under the streaming design's pre-freeze rule.
+   Measure keyed stream append Criterion before/after, Fast and Durable, with baseline
+   SHA and no other builds or benchmarks running.
+   Commit `fix: route stream keys with a stable raw-byte hash`.
+2. Checksummed stream FORMAT, refusing missing/mismatched integrity data and corrupted
+   kind discrimination, with byte-identical KV markers.
+   Commit `fix: protect stream format kind with a checksum`.
+3. Bound partitions at creation and manifest decode/encode; justify the maximum of
+   256 in the design note. Test cap acceptance in the codec and rejection above it
+   without allocating/opening partition directories.
+   Commit `fix: bound stream manifest partition counts`.
+4. Existing STREAM requires a stream FORMAT and at least one WAL segment in every
+   declared partition. Refuse wiped or wrong-kind partitions before WAL recovery;
+   reject extra partition_N directories outside the count and numeric aliases. Retained log_start > 1 cannot prove interrupted creation empty.
+   Commit `fix: refuse incomplete published stream containers`.
+5. Pass Kind to Migration::run, preserve stream markers, and walk STREAM partitions.
+   Commit `fix: preserve directory kind during migrations`.
+6. CRC-valid unknown STREAM and Records versions report UnsupportedFormat, identifying
+   a newer PrkDB, and preserve files. Corrupt checksums retain corruption errors.
+   Commit `fix: report unsupported stream payload versions`.
+
+Run focused tests after every item, then workspace format, Clippy, nextest, doctests,
+ledger/render checks, both 200-seed harness modes, relevant fuzz targets, and the full
+pre-push script. Independent review and Linux checks remain separate readiness states.
 
 ### Task 2.15b.6: Stream consumers, and EVT-07 for streams
 
 Note §7.1–7.3.
 
-**Files:** `crates/prkdb/src/consumer.rs` (`StorageOffsetStore` record encoding), `crates/prkdb/src/stream_log/consumer.rs (create)`, `crates/prkdb/tests/{consumer_tests.rs,stream_consumer.rs (create)}`
+**Files:** `crates/prkdb-types/src/consumer.rs` (`Position` and compatible trait defaults), `crates/prkdb/src/consumer.rs` (`StorageOffsetStore` record encoding), `crates/prkdb/src/stream_log/{mod.rs,partitioned.rs}` (consumer/default offset-store wiring), `crates/prkdb/src/stream_log/consumer.rs (create)`, `crates/prkdb/tests/{consumer_tests.rs,stream_consumer.rs (create)}`
 
 - [ ] **Step 1 (*before Task 2.24*): versioned offset record.**
   - `StorageOffsetStore` writes `version u8 (=1) | offset u64 | check_kind u8 | check u32`.
@@ -5899,6 +5947,11 @@ Note §7.1–7.3.
   - **EVT-07 (streams):** in `Fast`, consume and commit, then FaultFs `PowerLoss` dropping
     the consumed frames, then append enough to refill their LSNs, then resume →
     `OffsetDiverged`. In `Durable` the same sequence resumes cleanly.
+  - `resume_after_retention_removes_last_consumed_frame`: commit the next position at
+    S2.first, retain away S1, then resume successfully. When the last consumed LSN is
+    below the durable retention floor, skip its divergence check: that frame was durable
+    before removal, so a Fast power cut cannot have reissued it. Preserve the committed
+    next-position range checks.
   - Two group members get disjoint partitions through `ConsumerGroupCoordinator`.
   - `default_offset_store()` creates `<root>/__offsets/` as a kv data directory.
   - A caller-provided `OffsetStore` is used when given.
@@ -5927,6 +5980,10 @@ Note §12.2.
 - [ ] **Step 2: Implement.**
   - The stream model, ops and checker per note §12.2. Per-partition acceptable prefixes in
     `Fast` (Task 2.10a's rule).
+  - Verify/fuzz paths fully decode Records bodies, including compressed bodies, flags,
+    lengths, UTF-8 and trailing bytes. Open deliberately checks headers only. Add
+    `stream_verifier_rejects_crc_valid_malformed_records_body` and a corresponding
+    compressed-body case; reseal the frame CRC so a header-only verifier would miss it.
   - `cargo xtask verify --profile stream`.
 - [ ] **Step 3: Run** `cargo xtask verify --profile stream --seeds 1000 --mode durable` and
   `--mode fast` → green. Then promote the stream ops to the blocking profile.
@@ -5994,6 +6051,11 @@ open boundaries instead. Do not start until the maintainer confirms.
 - [ ] **Step 2: Implement.**
   - `LOG_STATE` v2: the version-1 fields, then `clean_close_lsn u64`, then
     `boundary_base u32 | count u32 | B[count] u64`, then the CRC, with a size cap.
+  - Write the boundary at the WAL level for every directory kind, including streams,
+    so exact stream Fast-reissue detection can be added later without another format
+    change. A CRC alone misses byte-identical refilled frames with a fixed clock or
+    deterministic producer. Acceptance: identical Records bytes are refilled at a lost
+    LSN and the WAL boundary/session evidence still distinguishes the new incarnation.
   - `Wal::open` appends a boundary when the previous session may have lost acked writes:
     it ran in `Fast` and has no clean-close marker. Close writes the marker.
   - `ChangeCursor { lsn, session }` on `get_changes_since`/`changes_in_collection`, as new
@@ -6143,6 +6205,12 @@ async fn a_batched_handle_flush_reports_failed_writes() {
 
 ### Task 2.17: Index maintenance and unique enforcement (KEY-02, KEY-04)
 
+**Approved coordination update (maintainer, 2026-10-03).** The original collection-lock sketch below is historical context. The implementation uses per-key reservations under existing shard locks and waits for all prior registered writes to those keys to finish bookkeeping before reading canonical storage. No read-modify-write callback, bulk predicate, existence-dependent upsert result or subscribed delete event may use speculative pending bytes. Callbacks run at most once and preserve the encoded primary key. Healthy independent keys and blind-write registration retain concurrency and group commit.
+
+All involved reservations are checked before any transaction/batch registration or unique claim. Bulk operations acquire the exclusive asynchronous namespace gate before the collection mutex, drain outstanding mutations, validate one canonical scan and register one atomic batch. Recovery never upgrades a held shared namespace gate. Cancellation releases pre-registration reservations; accepted writes retain detached completion. An uncertain predecessor keeps its claims until one bounded settlement attempt and index rebuild establish actual state. `WalStorageAdapter::barrier` must enforce its existing `inner.bounds.client_bound` around `wal.sync().await`. An error or deadline quarantines the collection until reopen, preserves the original `WriteNotConfirmed`, and wakes/refuses every dependent key, bulk, reload and query wait without callback invocation or dependent submission. Do not add retries or widen the deadline.
+
+**Acceptance added to Steps 2–4:** first reproduce `an_update_does_not_read_bytes_from_a_refused_pending_put`, then cover older outstanding/latest refused predecessors, same-key serial updates and independent-key progress, all-key transaction reservation checks, uncertain late landing and permanent barrier failure/deadline, bulk/callback identity validation, callback panic and cancellation cleanup, canonical upsert existence and effectful subscribed deletion events. Keep the existing uniqueness, reopen, warm/cold index and one-WAL-frame tests. Measure Fast throughput ≥95% and Durable ≥97% against `be28e423b6d847e97b6dcff2eccef68fb4a40255`, with matched toolchain and modes, plus meaningful same-key and independent-key RMW p99/p99.9 comparisons, `query_bench` and Linux instruction counts. A necessary same-key wait is a correctness cost; no independent-key slowdown waiver is approved. Rust remains pinned to 1.98.1 throughout Phase 2.
+
 `upsert` calls `self.delete(record)` with the **new** record, so it removes the new record's index values, not the old ones; `insert` over an existing id leaves the old values indexed; `#[index(unique)]` is never checked (KEY-02). Reading the code for this plan found a second defect with the same root: `IndexedStorage`'s secondary indexes live only in memory (`lock_free_indexes`), are never rebuilt when a database is reopened, and are only restored if the caller saved and reloaded a side file (`save_indexes`/`load_from`) — so after a restart, `query_by` returns nothing for data that is still there, and unique enforcement would pass duplicates.
 
 **Design:** extract index maintenance into `crates/prkdb/src/index_maintenance.rs` (spec §9). Every mutating `IndexedStorage` method for collection `T` takes that collection's write lock (`DashMap<CollectionId, Arc<tokio::sync::Mutex<()>>>`), ensures the collection's indexes are loaded, reads the **prior** record under the lock, computes the index delta between prior and new, checks unique fields (fail before mutation, spec §8), writes the record, then applies the delta. Indexes are rebuilt lazily on first access per collection by `scan_prefix(collection_prefix(coll))` (Task 2.12's codec) — they stay derived state, so there is no second on-disk index format to lock into format v2. `save_indexes`/`load_from` remain as an optional warm-start; `load_from` must not suppress the rebuild (it marks a collection loaded only if the file's record count matches a prefix scan count; otherwise it rebuilds).
@@ -6156,7 +6224,7 @@ pub(crate) fn unique_conflicts<T: Indexed>(next: &T, pk: &[u8], lookup: impl Fn(
 
 New error: `StorageError::UniqueViolation { collection: String, field: String }` (`#[error("unique index {collection}.{field} already holds this value")]`).
 
-**Files:** `crates/prkdb/src/index_maintenance.rs` (create), `crates/prkdb/src/indexed_storage.rs`, `crates/prkdb-types/src/error.rs`, `crates/prkdb/tests/indexed_db_tests.rs`, `docs/remediation/ledger.toml` (+ spec §3.2 row for KEY-04)
+**Files:** `crates/prkdb/src/{index_maintenance.rs,indexed_storage.rs,catalog.rs,db.rs,lib.rs}`, `crates/prkdb/src/storage/{wal_adapter.rs,collection_partitioned_adapter.rs}`, `crates/prkdb-types/src/{error.rs,storage.rs}`, `crates/prkdb/tests/{indexed_db_tests.rs,key_codec.rs,tripwires.rs}`, `docs/remediation/ledger.toml` (+ spec §3.2 rows for the index findings). The approved scope includes deadline enforcement and the barrier contract, not a change to public raw WAL sync semantics.
 
 - [ ] **Step 1: File KEY-04 first** (it is a new finding): spec §3.2 row `KEY-04 | HIGH | IndexedStorage secondary indexes are memory-only and not rebuilt on reopen; after a restart query_by misses existing records and unique checks cannot see them | indexed_storage.rs:3404-3435 (found while expanding the Phase 2 plan) | Verified | 2`, revision-history row, ledger entry (`status = "open"`, `tripwire` = the test below while it passes on the buggy code). Tripwire in `tripwires.rs`:
 
@@ -6302,6 +6370,8 @@ async fn typed_harness_catches_colliding_collections() {
 ---
 
 ### Task 2.19: Outbox persisted with its data (EVT-02)
+
+**Carried over from the Task 2.17 payload-ownership review:** durable outbox payload capture and replay must not depend on live subscribers or the current in-memory event retention policy. Acceptance: `durable_outbox_retains_payload_without_live_subscribers` writes an event with no live subscriber, reopens, and consumes the exact persisted payload. Fixing commit: open.
 
 `WalStorageAdapter` keeps the outbox in a `papaya` map that is never written to disk. `CollectionPartitionedAdapter` used to discard every outbox write and return `Ok`; since Task 2.9b it forwards to its one inner adapter, so fixing `WalStorageAdapter` fixes both, and its `put_with_outbox` is atomic like the inner adapter's (one WAL, one frame — D11).
 
@@ -6903,6 +6973,8 @@ Spec §8: "No `let _ =` on durability, commit, or offset paths. Enforced by a cl
 ```
 
 Inner attributes in `lib.rs` cover the library and its `#[cfg(test)]` modules, not `tests/`, `benches/` or `examples/` (70 `let _ =` in `crates/prkdb/{tests,benches,examples}` today are test scaffolding, out of scope). `let_underscore_must_use` is in clippy's restriction group and `let_underscore_future` warns by default; `deny` makes both errors under the existing `cargo clippy --workspace --all-targets -- -D warnings`.
+**Carried over from the storage review (L3):** `RecoveryManager::create_backup` still copies files with `std::fs` without durable file/directory barriers and bypasses its VFS. Task 2.8a intentionally left it unchanged. Audit this backup path here, before the phase gate: define a consistent source snapshot or refuse an unsupported live copy, route filesystem operations through the VFS, persist the backup and its ancestry before reporting success, and propagate failures. Acceptance: `test:crates/prkdb/tests/backup_durability.rs::a_completed_backup_survives_power_loss_after_source_removal` and `::a_backup_durability_failure_is_reported`; cover source compaction/write concurrency without presenting a mixed snapshot as a successful backup. Fixing commit: open.
+
 - [ ] **Step 3: Audit each site in the listed files.** For each `let _ = expr;` that clippy now rejects, one of:
   - **propagate** (`expr?`) — the default on durability, commit and offset paths;
   - **handle and log** — `if let Err(e) = expr { tracing::warn!/error!(…) }` where nobody can receive the error (e.g. `Drop`, a background task with no caller), naming the consequence;
@@ -6956,6 +7028,52 @@ exit "$fail"
 
 ### Task 2.25: Phase 2 durable baseline and gate
 
+**Carried over from the d8248e5 Linux CI review:** run 37029506251's ten WAL-core
+mutation shards reported 106 surviving mutations (77 log, 18 segment, 5 compression,
+3 batch, 2 log-state, 1 frame). Fix actual defects and add deterministic tests for
+shutdown durability, admission/poison accounting, short reads and scan boundaries,
+metadata/recovery helpers, health/watch notifications and codec bounds. Acceptance:
+the corresponding exact mutation replays are caught and the unchanged CI mutation
+gate passes on the assembled branch. Equivalence requires an individual proof;
+blanket exclusions, weaker thresholds and timeouts are not substitutes for coverage.
+The short-read reproduction is assigned to `wip-wal-short-read` (STO-19);
+shutdown durability to `wip-wal-shutdown-tests`. Shutdown slice fixed by 3443964
+(three exact historical survivors caught); short-read data loss fixed by d688c82
+(STO-19, seven deterministic regressions). Remaining slices must be completed
+before the phase gate. Remaining coverage slices and the assembled Linux gate: open.
+
+**Latest checkpoint (`ff5d993`, 2026-10-03):** Linux full remediation run
+37044841742 passes, including 10000 crash seeds per mode; CI coverage passes.
+CI mutation inventory still fails with 100 missed core mutants, 357 caught,
+54 unviable and 8 timeouts. The targeted mutation baseline also exposes a CLI
+listener ownership/startup failure; `wip-cli-listener-startup` owns its root fix.
+Metadata/watch coverage `4894e77` catches thirteen exact selected mutations and
+codec boundaries `2d0bfb5` catches six; both full local checks pass. Remeasure the
+assembled Linux inventory before reporting a remaining count or a green gate.
+The balanced-preset replacement is individually equivalent but remains unexcluded;
+resource-allocation mutants require an actual witness or an individual proof.
+
+**Performance evidence:** paired Linux `wal_write_path`, baseline `d8248e5` to
+`ff5d993`, Rust 1.98.1, run 37084352924, three repetitions per cell: Fast adapter
+throughput delta -1.78%..+3.92%; raw Fast -2.44%..+1.59%; raw Durable
++0.49%..+9.45% (descriptive, not a causal speedup claim). The unchanged 15% Fast
+rule passes. Raw Fast 64 writers / 64 KiB median p99/p99.9 remains 53.09 / 55.88 ms;
+compaction p99 spans 0.363..29.106 ms. The 50x compaction rule remains provisional;
+absolute budgets, Durable adapter cells and reclaimed-byte progress remain open.
+The Fast adapter's 64-writer / 64 KiB cell has median p99/p99.9 of
+35.998/37.500 ms. Investigate this latency under the absolute budgets required by
+Step 1b(d); throughput passing does not establish acceptable tail latency.
+Separate head instruction probes show no count increase in 13 matched benchmarks,
+but are not the formal paired 5% instruction gate.
+
+**Compression follow-up:** the LZ4 encoder hard-codes level 4 while presets publish
+other levels; the shared `compression_level` field documents Zstd semantics and
+Zstd honors it. Benchmark the LZ4 preset policy explicitly before claiming its
+level 1 setting buys speed. Destination: this task's performance baseline; acceptance:
+`test:crates/prkdb-core/tests/wal_compression_policy.rs::lz4_preset_matches_its_documented_encoder_policy`
+and paired codec/end-to-end CPU, ratio and tail-latency measurements; fixing commit: open.
+
+
 - [ ] **Step 1: Baseline, both modes, without an environment variable.** Spec §6.1 wants every metric in Durable and Fast. Each §6.1 bench builds its own `WalConfig`, so the mode is chosen in the bench source, per benchmark id, and one run captures both:
 
 | §6.1 bench | Storage it builds today | Durable vs Fast |
@@ -7000,7 +7118,7 @@ exit "$fail"
 
 - 5.1 Compiled doc samples (DOC-03), credentialed clients and Python client (DOC-02), global `--credential` (DOC-04).
 - 5.2 Compose + 3-node smoke in CI (DOC-12); CLI reference from clap (DOC-05, DOC-07); new pages (DOC-08); strict dead links (DOC-10).
-- 5.3 Release packaging (REL-01).
+- 5.3 Release packaging (REL-01). Carried from Task 2.15b.4: repository retention crash tests reuse sibling `prkdb-verify` source through cfg(test) paths. Acceptance: unpack the `prkdb` source package and run its retention library tests without a sibling checkout; package the required test support or restructure it into an acyclic shared test crate. Fixing commit: open.
 - 5.4 Upgrade page (DOC-08) — **Phase 2 breaking changes checklist** (D3, D11, D12; Phase 2 tasks tick their lines as they land, and the page must cover every line):
   - [ ] Format 1 data directories are refused with a message naming the format; `prkdb-cli migrate --data-dir` explains what can be done (Task 2.11).
   - [x] A failed fsync poisons the WAL: every later write fails until the database is reopened (Tasks 2.6, 2.8a).
@@ -7016,7 +7134,7 @@ exit "$fail"
   - [x] `CollectionPartitionedAdapter::collection_names` is async and returns a `Result` (it reads the catalog); `PrkDb` per-partition figures (`get_partitions`, `get_partition_metrics`, `get_partition_details`, `get_collection_latest_offset`) come from the outbox event ids `{name}:{partition}:{seq}`, i.e. events not yet drained, until Task 2.20 (Task 2.12).
   - [x] `IndexedStorage::all`/`filter`/`paginate`/`find_*`/aggregates read a collection with `StorageAdapter::scan_prefix`, and `count` with the new `count_prefix` (default: `scan_prefix().len()`): a third-party adapter that does not implement `scan_prefix` cannot list an `IndexedStorage` collection (Task 2.12, review M2).
   - [x] New gRPC `PutRecord` (collection, string id, value; `Write` permission) for name-addressed writes, used by `prkdb collection put` (Task 2.12, review H2).
-  - [ ] Fast mode: a power cut can lose up to `sync_interval` of acknowledged writes, and the sequence of an event lost that way may be reused by a later event; a consumer that read the lost event is ahead of the log (Task 2.21).
+  - [ ] Fast mode: `sync_interval` is a target; a power cut can lose acknowledged writes above `durable_lsn`, and the sequence of an event lost that way may be reused by a later event; a consumer that read the lost event is ahead of the log (Task 2.21).
   - [ ] A server whose schema registry cannot be loaded refuses to start instead of starting empty (Task 2.22).
 
 # Phase 6 — AI

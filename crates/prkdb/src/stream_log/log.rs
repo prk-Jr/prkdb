@@ -1,11 +1,12 @@
 use super::index::SparseIndex;
+use super::retention::RetentionTask;
 use super::{
     AppendAck, EventSeq, ReadBatch, ReadLimits, Record, StartAt, StoredRecord, StreamConfig,
     STREAM_LSN_LIMIT,
 };
 use crate::storage::format::{ensure_format, Kind};
 use crate::storage::lock::lock_data_dir;
-use crate::storage::wal_adapter::{queued_wal_err, wal_err};
+use crate::storage::wal_adapter::{queued_wal_err, wal_err as storage_wal_err};
 use crate::storage::writer_liveness::LivenessBounds;
 use parking_lot::RwLock;
 use prkdb_core::vfs::{LockGuard, StdVfs, Vfs};
@@ -17,21 +18,42 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
-struct Inner {
+pub(super) struct Inner {
     // Field order matters: Wal's drop joins the writer before the lock is released.
-    wal: Wal,
-    index: Arc<RwLock<SparseIndex>>,
-    cfg: StreamConfig,
+    pub(super) wal: Wal,
+    pub(super) index: Arc<RwLock<SparseIndex>>,
+    pub(super) cfg: StreamConfig,
+    pub(super) retention_lock: RwLock<()>,
     _lock: Box<dyn LockGuard>,
 }
 
 /// A single append-only stream, holding its directory lock until all reads finish.
 pub struct StreamLog {
-    inner: Arc<Inner>,
+    // Stop scheduling before releasing the public handle's ownership of the WAL.
+    retention_task: RetentionTask,
+    pub(super) inner: Arc<Inner>,
 }
 
-fn position(lsn: u64) -> EventSeq {
+pub(super) fn position(lsn: u64) -> EventSeq {
     EventSeq::try_from_wal(lsn, 0).expect("stream recovery and writer enforce a representable end")
+}
+
+fn unsupported_schema(error: &WalError) -> bool {
+    match error {
+        WalError::UnsupportedFormat { .. } | WalError::UnsupportedRecordsVersion { .. } => true,
+        WalError::ReplayFailed { source, .. } => unsupported_schema(source),
+        _ => false,
+    }
+}
+
+// Keep replay location/context in the diagnostic while exposing the actionable type.
+// This stream-only mapping avoids overlapping the active indexed adapter task.
+fn wal_err(error: WalError) -> StorageError {
+    if unsupported_schema(&error) {
+        StorageError::UnsupportedFormat(error.to_string())
+    } else {
+        storage_wal_err(error)
+    }
 }
 
 // Kind mismatches in streams name the corrupt frame directly. Payload decode errors
@@ -87,17 +109,20 @@ impl StreamLog {
                 Ok(())
             })
             .map_err(open_error)?;
-            Ok(Self {
-                inner: Arc::new(Inner {
-                    wal,
-                    index,
-                    cfg,
-                    _lock: lock,
-                }),
-            })
+            Ok(Arc::new(Inner {
+                wal,
+                index,
+                cfg,
+                retention_lock: RwLock::new(()),
+                _lock: lock,
+            }))
         })
         .await
         .map_err(|e| StorageError::Internal(format!("stream open task: {e}")))?
+        .map(|inner| Self {
+            retention_task: RetentionTask::start(&inner),
+            inner,
+        })
     }
 
     /// Append one frame of 1..=65,536 records, with the default caller time bound.
@@ -249,6 +274,18 @@ impl StreamLog {
             });
         }
         tokio::task::spawn_blocking(move || {
+            // Retention can advance while this scan is queued. Revalidate before
+            // capturing the WAL handles, then protect the bounded scan. Shared
+            // guards permit concurrent scans and do not block appends.
+            let _retained = inner.retention_lock.read();
+            let current_floor = position(inner.wal.log_state().log_start);
+            if requested < current_floor {
+                return Err(StorageError::OffsetOutOfRange {
+                    requested: requested.raw(),
+                    floor: current_floor.raw(),
+                    end: position(inner.wal.acked_lsn() + 1).raw(),
+                });
+            }
             let mut records = Vec::new();
             let mut bytes = 0usize;
             let mut next = requested;
@@ -379,6 +416,7 @@ impl StreamLog {
     /// A cancelled blocking read keeps the writer and directory lock alive until it
     /// finishes, but queued writes are synced before this method returns successfully.
     pub fn close(self) -> Result<(), StorageError> {
+        self.retention_task.stop();
         match Arc::try_unwrap(self.inner) {
             Ok(inner) => {
                 let Inner { wal, _lock, .. } = inner;
