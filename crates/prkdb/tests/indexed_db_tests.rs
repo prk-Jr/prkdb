@@ -1329,6 +1329,7 @@ mod acknowledged_rmw {
         block_scan: AtomicBool,
         block_count: AtomicBool,
         fail_barrier: AtomicBool,
+        panic_barrier: AtomicBool,
         barriers: AtomicUsize,
         submissions: AtomicUsize,
         payload_ownership: std::sync::Mutex<Vec<bool>>,
@@ -1352,6 +1353,7 @@ mod acknowledged_rmw {
                 block_scan: AtomicBool::new(false),
                 block_count: AtomicBool::new(false),
                 fail_barrier: AtomicBool::new(false),
+                panic_barrier: AtomicBool::new(false),
                 barriers: AtomicUsize::new(0),
                 submissions: AtomicUsize::new(0),
                 payload_ownership: std::sync::Mutex::new(Vec::new()),
@@ -1459,6 +1461,10 @@ mod acknowledged_rmw {
         async fn barrier(&self) -> Result<(), StorageError> {
             self.barriers.fetch_add(1, Ordering::SeqCst);
             self.barrier_gate.acquire().await.unwrap().forget();
+            assert!(
+                !self.panic_barrier.load(Ordering::SeqCst),
+                "injected settlement panic"
+            );
             if self.fail_barrier.load(Ordering::SeqCst) {
                 return Err(StorageError::Internal("permanent settlement error".into()));
             }
@@ -1532,6 +1538,62 @@ mod acknowledged_rmw {
         a.ack_gate.add_permits(1);
         let (_, result) = tokio::join!(slow, blocked);
         assert_eq!(result.unwrap().unwrap().role, "landed!");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_settlement_barrier_wakes_key_bulk_and_read_waits() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        a.next.store(3, Ordering::SeqCst);
+        let original = db.insert(&acct(1, "uncertain", "a@x")).await.unwrap_err();
+        assert!(
+            matches!(original, StorageError::WriteNotConfirmed(ref context)
+            if context == "original uncertain write")
+        );
+        let callbacks = AtomicUsize::new(0);
+        let key = db.update::<Account, _>(&1, |_| {
+            callbacks.fetch_add(1, Ordering::SeqCst);
+        });
+        let bulk = db.update_where::<Account, _, _>(
+            |_| true,
+            |_| {
+                callbacks.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        tokio::pin!(key, bulk);
+        assert!(futures::poll!(&mut key).is_pending());
+        assert!(futures::poll!(&mut bulk).is_pending());
+        a.block_get.store(true, Ordering::SeqCst);
+        let read = db.get::<Account>(&1);
+        tokio::pin!(read);
+        assert!(futures::poll!(&mut read).is_pending());
+        let submitted = a.submissions.load(Ordering::SeqCst);
+        a.panic_barrier.store(true, Ordering::SeqCst);
+        a.barrier_gate.add_permits(1);
+        let results = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            (
+                key.await.map(|_| ()),
+                bulk.await.map(|_| ()),
+                read.await.map(|_| ()),
+            )
+        })
+        .await
+        .expect("settlement panic must quarantine and wake every dependent wait");
+        for result in [results.0, results.1, results.2] {
+            assert!(matches!(result, Err(StorageError::Internal(ref context))
+                if context.contains("quarantined") && context.contains("reopen")));
+        }
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(a.submissions.load(Ordering::SeqCst), submitted);
+        assert_eq!(a.barriers.load(Ordering::SeqCst), 1);
+        assert!(
+            a.late.lock().unwrap().is_some(),
+            "unknown frame remains unsettled"
+        );
+        assert!(matches!(db.insert(&acct(2, "dependent", "a@x")).await,
+            Err(StorageError::Internal(ref context)) if context.contains("reopen")));
+        assert_eq!(a.submissions.load(Ordering::SeqCst), submitted);
     }
 
     #[tokio::test]

@@ -1433,12 +1433,17 @@ where
                 Err(e) => Err(e),
             };
             if acked.as_ref().is_err_and(|e| !refused_before_queueing(e)) {
-                tokio::spawn(async move {
-                    match settle(&*storage).await {
-                        Ok(()) => index.end_in_flight(),
-                        Err(error) => index.quarantine(&error),
-                    }
-                });
+                let settlement_indexes = smallvec::smallvec![index.clone()];
+                tokio::spawn(guarded_tail(
+                    async move {
+                        match settle(&*storage).await {
+                            Ok(()) => index.end_in_flight(),
+                            Err(error) => index.quarantine(&error),
+                        }
+                        Ok(())
+                    },
+                    settlement_indexes,
+                ));
             } else {
                 index.end_in_flight();
             }
@@ -1449,6 +1454,30 @@ where
     .await
     .finish()
     .await
+}
+
+/// Applies the same panic-to-quarantine policy to acknowledgement and settlement.
+async fn guarded_tail<T, F>(
+    future: F,
+    indexes: PerGroup<Arc<CollectionIndex>>,
+) -> Result<T, StorageError>
+where
+    F: std::future::Future<Output = Result<T, StorageError>>,
+{
+    use futures::FutureExt;
+    match std::panic::AssertUnwindSafe(future).catch_unwind().await {
+        Ok(result) => result,
+        Err(_) => {
+            let error = StorageError::Internal(
+                "registered write completion or settlement panicked; outcome unknown; reopen the database".into(),
+            );
+            // Storage may already own the frame. Never release unknown counts/claims.
+            for index in indexes {
+                index.quarantine(&error);
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Starts every registered tail before its caller can suspend elsewhere. Ready tails
@@ -1465,24 +1494,7 @@ impl<T: Send + 'static> StartedTail<T> {
     where
         F: std::future::Future<Output = Result<T, StorageError>> + Send + 'static,
     {
-        use futures::FutureExt;
-        let guarded = async move {
-            match std::panic::AssertUnwindSafe(future).catch_unwind().await {
-                Ok(result) => result,
-                Err(_) => {
-                    // Storage may have accepted the write before panicking. Keep its
-                    // unresolved counts/claims fenced and refuse dependent operations.
-                    let error = StorageError::Internal(
-                        "registered write completion panicked; outcome unknown; reopen the database".into(),
-                    );
-                    for index in indexes {
-                        index.quarantine(&error);
-                    }
-                    Err(error)
-                }
-            }
-        };
-        let mut future = Box::pin(guarded);
+        let mut future = Box::pin(guarded_tail(future, indexes));
         // This wrapper always returns Ready: it cannot leave registration ownership
         // dormant in a caller that stops polling before its detached task starts.
         match futures::future::poll_fn(|cx| {
@@ -2040,20 +2052,25 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                         for p in &prepared {
                             p.index.unload();
                         }
-                        tokio::spawn(async move {
-                            match settle(&*storage).await {
-                                Ok(()) => {
-                                    for p in &mut prepared {
-                                        p.index.finish(p.defs, &mut p.writes, false);
+                        let settlement_indexes = prepared.iter().map(|p| p.index.clone()).collect();
+                        tokio::spawn(guarded_tail(
+                            async move {
+                                match settle(&*storage).await {
+                                    Ok(()) => {
+                                        for p in &mut prepared {
+                                            p.index.finish(p.defs, &mut p.writes, false);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        for p in &prepared {
+                                            p.index.quarantine(&error);
+                                        }
                                     }
                                 }
-                                Err(error) => {
-                                    for p in &prepared {
-                                        p.index.quarantine(&error);
-                                    }
-                                }
-                            }
-                        });
+                                Ok(())
+                            },
+                            settlement_indexes,
+                        ));
                     }
                     Err(e)
                 }
@@ -2178,6 +2195,74 @@ fn check_unique(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct PanickingNameBarrier {
+        accepted: std::sync::Mutex<Vec<WriteOp>>,
+        barriers: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageAdapter for PanickingNameBarrier {
+        async fn get(&self, _: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            Ok(None)
+        }
+        async fn put(&self, _: &[u8], _: &[u8]) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn delete(&self, _: &[u8]) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn submit_batch(
+            &self,
+            ops: Vec<WriteOp>,
+        ) -> Result<prkdb_types::storage::WriteAck, StorageError> {
+            *self.accepted.lock().unwrap() = ops;
+            Err(StorageError::WriteNotConfirmed(
+                "original named uncertainty".into(),
+            ))
+        }
+        async fn barrier(&self) -> Result<(), StorageError> {
+            self.barriers.fetch_add(1, Ordering::SeqCst);
+            panic!("injected name-write settlement panic");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_write_settlement_panic_quarantines_without_releasing_unknown_count() {
+        let storage = Arc::new(PanickingNameBarrier::default());
+        let registry = IndexRegistry::default();
+        let original = unindexed_write(
+            storage.clone(),
+            &registry,
+            CollectionId(1),
+            "named",
+            vec![WriteOp::Put {
+                key: bytes::Bytes::from_static(b"key"),
+                value: bytes::Bytes::from_static(b"value"),
+            }],
+            async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(original, StorageError::WriteNotConfirmed(ref context)
+            if context == "original named uncertainty")
+        );
+        let index = registry.collection(CollectionId(1), "named");
+        let waiting = index.healthy_wait(std::future::pending::<()>());
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .expect("name-write settlement panic must wake dependent waits")
+            .unwrap_err();
+        assert!(matches!(error, StorageError::Internal(ref context)
+            if context.contains("quarantined") && context.contains("reopen")));
+        assert_eq!(index.in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(storage.barriers.load(Ordering::SeqCst), 1);
+        assert_eq!(storage.accepted.lock().unwrap().len(), 1);
+    }
 
     fn key<V: Serialize>(v: V) -> Vec<u8> {
         encode_query_value(&v).unwrap()
