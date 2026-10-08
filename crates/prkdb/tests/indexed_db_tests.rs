@@ -1889,6 +1889,47 @@ mod acknowledged_rmw {
     }
 
     #[tokio::test]
+    async fn a_plain_write_queues_again_after_waiting_out_a_bulk_update() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "r", "a@x")).await.unwrap();
+        // A bulk update holds the collection, blocked reading its records.
+        a.block_scan.store(true, Ordering::SeqCst);
+        let bulk = db.update_where::<Account, _, _>(|_| true, |r| r.role.push('B'));
+        tokio::pin!(bulk);
+        assert!(futures::poll!(&mut bulk).is_pending());
+        // The plain write meets the bulk hold and takes the slow path.
+        let plain_record = acct(1, "plain", "a@x");
+        let plain = db.insert(&plain_record);
+        tokio::pin!(plain);
+        assert!(futures::poll!(&mut plain).is_pending());
+        a.scan_gate.add_permits(1);
+        assert_eq!(bulk.await.unwrap(), 1);
+        // The bulk update is over. An update now holds key 1.
+        hold_key_one(&a).await;
+        let holder = db.update::<Account, _>(&1, |r| r.role.push('H'));
+        tokio::pin!(holder);
+        assert!(futures::poll!(&mut holder).is_pending());
+        // The plain write retries, finds key 1 reserved and must queue for it ...
+        assert!(futures::poll!(&mut plain).is_pending());
+        // ... ahead of this later update.
+        let later = db.update::<Account, _>(&1, |r| r.role.push('L'));
+        tokio::pin!(later);
+        assert!(futures::poll!(&mut later).is_pending());
+        a.get_gate.add_permits(1);
+        holder.await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut later)
+                .await
+                .is_err(),
+            "a later update overtook a plain write that had waited out a bulk update"
+        );
+        plain.await.unwrap();
+        later.await.unwrap();
+        assert_eq!(db.get::<Account>(&1).await.unwrap().unwrap().role, "plainL");
+    }
+
+    #[tokio::test]
     async fn two_multi_key_upserts_queued_on_each_others_keys_do_not_deadlock() {
         let a = Outcomes::new();
         let db = IndexedStorage::new(a.clone());
@@ -1925,6 +1966,18 @@ mod acknowledged_rmw {
         tokio::time::timeout(std::time::Duration::from_secs(2), all)
             .await
             .expect("two multi-key reservations deadlocked on each other's keys");
+        // Every write landed, in some order: each key holds a whole record from one of them,
+        // and the two batches each wrote both keys atomically.
+        let r0 = db.get::<Account>(&0).await.unwrap().unwrap().role;
+        let r1 = db.get::<Account>(&1).await.unwrap().unwrap().role;
+        assert!(
+            ["a0", "e0", "a0Y", "e0Y"].contains(&r0.as_str()) || r0.ends_with('Y'),
+            "{r0}"
+        );
+        assert!(
+            ["a1", "e1", "a1X", "e1X"].contains(&r1.as_str()) || r1.ends_with('X'),
+            "{r1}"
+        );
     }
 
     #[tokio::test]
