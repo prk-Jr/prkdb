@@ -173,4 +173,27 @@ impl StorageAdapter for InMemoryAdapter {
         }
         Ok(())
     }
+
+    /// One lock for the whole batch, moving the owned buffers in. The default goes through
+    /// `put`/`delete`, a second boxed future that copies the key and value again (an
+    /// indexed insert spent about 2.6 times the old `put` here). Same order as the default:
+    /// deletes, then puts.
+    async fn submit_batch(
+        &self,
+        ops: Vec<prkdb_types::storage::WriteOp>,
+    ) -> Result<prkdb_types::storage::WriteAck, StorageError> {
+        use prkdb_types::storage::WriteOp;
+        let m = self.inner.write().await;
+        for op in &ops {
+            if let WriteOp::Delete { key } = op {
+                m.remove(key.as_ref());
+            }
+        }
+        for op in ops {
+            if let WriteOp::Put { key, value } = op {
+                m.insert(Vec::from(key), Vec::from(value));
+            }
+        }
+        Ok(prkdb_types::storage::WriteAck::Done)
+    }
 }
