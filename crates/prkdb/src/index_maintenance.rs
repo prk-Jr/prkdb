@@ -440,6 +440,7 @@ struct KeyShard {
     /// passes straight to the head of its key's queue ([`hand_off`]), so a key stays
     /// reserved while anyone waits and a stream of updates cannot starve a waiter (a racing
     /// wake-all let some same-key updates wait seconds). Allocated only while someone waits.
+    /// Acquisition rules and the fair-lock caveat: see [`reserve`].
     queues: Option<FastMap<Pk, std::collections::VecDeque<Arc<Ticket>>>>,
     /// Registered writes to this shard's keys not yet finished (a rebuild waits for every
     /// shard's to reach zero). Counted under the shard's lock: no shared counter that every
@@ -775,10 +776,79 @@ impl Drop for QueuedTicket {
                 None
             }
         };
+        // A writer that waits for this ticket's holder to release (instead of queueing)
+        // must not wait forever.
+        self.ticket.owner.set();
         if let Some(next) = next {
             next.granted.set();
         }
     }
+}
+
+/// The keys a [`reserve`] call reserved before its [`Exclusive`] exists: released (each
+/// passed to its next queued ticket) if the call is dropped or fails first.
+struct ReservedKeys {
+    index: Arc<CollectionIndex>,
+    owner: Arc<Submitted>,
+    keys: SmallVec<[Pk; 1]>,
+    armed: bool,
+}
+
+impl Drop for ReservedKeys {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut wake: SmallVec<[Arc<Ticket>; 1]> = SmallVec::new();
+        for pk in &self.keys {
+            let mut shard = self.index.keys[self.index.key_shard(pk)].lock();
+            let ours = shard
+                .reservations
+                .as_ref()
+                .and_then(|reservations| reservations.get(pk))
+                .is_some_and(|holder| Arc::ptr_eq(holder, &self.owner));
+            if ours {
+                wake.extend(hand_off(&mut shard, pk));
+            }
+        }
+        self.owner.set();
+        for next in wake {
+            next.granted.set();
+        }
+    }
+}
+
+/// Passes every key in `granted` (keys a plain write was granted) to its next queued ticket,
+/// under the caller's key-shard guards, and signals each ticket's holder released. Every
+/// ticket is disarmed even if one shard is missing from the guards (an internal error), so
+/// no ticket's drop relocks a shard those guards hold.
+fn release_granted(
+    granted: &mut SmallVec<[(usize, QueuedTicket); 1]>,
+    key_guards: &mut [Guards<'_, KeyShard>],
+    indexes: &[Arc<CollectionIndex>],
+    wake: &mut WakeOnDrop,
+) -> Result<(), StorageError> {
+    let mut failed = None;
+    for (at, queued) in granted.drain(..) {
+        match guard_for(&mut key_guards[at], indexes[at].key_shard(&queued.pk)) {
+            Ok(shard) => {
+                if shard
+                    .reservations
+                    .as_ref()
+                    .and_then(|reservations| reservations.get(&queued.pk))
+                    .is_some_and(|holder| Arc::ptr_eq(holder, &queued.ticket.owner))
+                {
+                    wake.0.extend(hand_off(shard, &queued.pk));
+                }
+            }
+            Err(error) => {
+                failed.get_or_insert(error);
+            }
+        }
+        queued.ticket.owner.set();
+        queued.disarm();
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 /// Tickets granted by hand-offs made under shard locks, woken once the locks are released:
@@ -1369,9 +1439,17 @@ impl Drop for Exclusive {
 ///
 /// Contenders for a reserved key queue for it first come first served, read-modify-writes
 /// and plain writes alike ([`KeyShard::queues`]): a release hands the key to the head of
-/// the queue. Keys are taken in sorted order, one queue at a time. A plain write spanning
-/// several keys gives back a key it was granted when it must queue for another, so under
-/// sustained contention a multi-key batch can lose its turn; single-key writers cannot.
+/// the queue.
+///
+/// - A reservation over several keys (`commit` reserves a whole group when it must report
+///   prior existence) acquires them in sorted order: when it queues for a key, it first
+///   reserves every key before it. Two such reservations therefore cannot deadlock.
+/// - A plain write never holds a granted key across a wait: it registers at once or gives
+///   the key back (when it must also queue for another key, or wait for a collection's
+///   `write` mutex). So a multi-key plain batch can lose its turn under sustained
+///   contention; single-key writers cannot.
+/// - Like any fair lock, a queued writer whose caller stops polling keeps its place: once
+///   granted, the key stays its own until that future is polled again or dropped.
 pub(crate) async fn reserve<S: StorageAdapter + ?Sized>(
     storage: &S,
     registry: &IndexRegistry,
@@ -1392,9 +1470,14 @@ pub(crate) async fn reserve<S: StorageAdapter + ?Sized>(
     shards.dedup();
     let owner = Arc::new(Submitted::default());
     let mut outcomes: SmallVec<[Arc<Submitted>; 1]> = SmallVec::new();
-    // Keys granted through a queue, released again if this future is dropped before the
-    // hold below owns them.
-    let mut granted: SmallVec<[QueuedTicket; 1]> = SmallVec::new();
+    // Every key reserved so far (directly or through a queue), released again if this
+    // future is dropped or fails before the hold below owns them.
+    let mut reserved = ReservedKeys {
+        index: index.clone(),
+        owner: owner.clone(),
+        keys: keys.iter().cloned().collect(),
+        armed: true,
+    };
     loop {
         let queued = {
             let meta = index.meta.read();
@@ -1413,9 +1496,17 @@ pub(crate) async fn reserve<S: StorageAdapter + ?Sized>(
                 }
             }
             match blocked {
-                // Keys are taken in sorted order, one queue at a time: a holder of an
-                // earlier key never waits for one behind a later key's holder.
+                // Ordered acquisition: reserve every key before the blocked one (each is
+                // free or already ours) and queue for the blocked one. A holder of an
+                // earlier key then never waits for one behind a later key's holder, so two
+                // multi-key reservations cannot deadlock.
                 Some(pk) => {
+                    for earlier in keys.iter().take_while(|k| **k != pk) {
+                        guard_for(&mut guards, index.key_shard(earlier))?
+                            .reservations
+                            .get_or_insert_with(FastMap::default)
+                            .insert(earlier.clone(), owner.clone());
+                    }
                     let ticket = Arc::new(Ticket {
                         owner: owner.clone(),
                         granted: Submitted::default(),
@@ -1452,7 +1543,8 @@ pub(crate) async fn reserve<S: StorageAdapter + ?Sized>(
             break;
         };
         index.healthy_wait(queued.ticket.granted.wait()).await?;
-        granted.push(queued);
+        // Granted: the key is reserved for `owner`, so `reserved` releases it from here.
+        queued.disarm();
     }
     // Establish ownership before any await, including a cancellation during drain.
     let held = Exclusive {
@@ -1463,10 +1555,8 @@ pub(crate) async fn reserve<S: StorageAdapter + ?Sized>(
         _namespace: NamespaceGuard::Shared { _guard: namespace },
         _guard: None,
     };
-    // The hold releases every key from here, including the granted ones.
-    for ticket in granted {
-        ticket.disarm();
-    }
+    // The hold releases every key from here.
+    reserved.armed = false;
     // Empty outcome snapshots do not allocate a waiter or touch the global counter.
     for outcome in outcomes {
         index.healthy_wait(outcome.wait()).await?;
@@ -2045,7 +2135,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
     // served) and, once granted, registers and passes it on. `granted` holds the keys it
     // was granted (by group); `wake` the tickets its hand-offs granted, set once the shard
     // locks are released.
-    let mut reservation_wait: Option<(usize, QueuedTicket)> = None;
+    let mut reservation_wait: Option<(usize, QueuedTicket, Arc<Submitted>)> = None;
     let mut granted: SmallVec<[(usize, QueuedTicket); 1]> = SmallVec::new();
     let mut wake = WakeOnDrop::default();
     // Collections to take `write` for before the critical section: unloaded, or held by a
@@ -2053,9 +2143,19 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
     let mut slow: HashSet<CollectionId> = HashSet::new();
     let existed = loop {
         wake.wake();
-        if let Some((g, queued)) = reservation_wait.take() {
-            healthy_wait_all(&indexes, queued.ticket.granted.wait()).await?;
-            granted.push((g, queued));
+        if let Some((g, queued, holder)) = reservation_wait.take() {
+            if slow.is_empty() {
+                healthy_wait_all(&indexes, queued.ticket.granted.wait()).await?;
+                granted.push((g, queued));
+            } else {
+                // This write must take a collection's `write` mutex below. It never holds a
+                // granted key across that wait (a bulk hold owning the mutex may need the
+                // key: deadlock), so here it leaves the queue and waits for the holder's
+                // release instead. Rare: only while a collection reloads or a bulk
+                // operation holds it.
+                drop(queued);
+                healthy_wait_all(&indexes, holder.wait()).await?;
+            }
         }
         let mut guards = Vec::new();
         for (group, index) in groups.iter().zip(&indexes) {
@@ -2096,8 +2196,10 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
             .collect();
         if !blocked.is_empty() {
             // Unloaded by a failed write, or held by a read-modify-write: wait for
-            // `write` and try again.
+            // `write` and try again. Give back any granted key first: it must not be held
+            // across that wait (see above).
             drop(metas);
+            granted.clear();
             slow.extend(blocked);
             continue;
         }
@@ -2127,19 +2229,8 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                         // Give back any key granted earlier rather than hold it while
                         // waiting for this one: two batches waiting on each other's keys
                         // must not deadlock. (So a multi-key batch can lose its turn.)
-                        for (at, queued) in granted.drain(..) {
-                            let shard =
-                                guard_for(&mut key_guards[at], indexes[at].key_shard(&queued.pk))?;
-                            if shard
-                                .reservations
-                                .as_ref()
-                                .and_then(|reservations| reservations.get(&queued.pk))
-                                .is_some_and(|holder| Arc::ptr_eq(holder, &queued.ticket.owner))
-                            {
-                                wake.0.extend(hand_off(shard, &queued.pk));
-                            }
-                            queued.disarm();
-                        }
+                        let holder = owner.clone();
+                        release_granted(&mut granted, &mut key_guards, &indexes, &mut wake)?;
                         let ticket = Arc::new(Ticket {
                             owner: Arc::new(Submitted::default()),
                             granted: Submitted::default(),
@@ -2157,6 +2248,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                                 ticket,
                                 armed: true,
                             },
+                            holder,
                         ));
                         break 'reservations;
                     }
@@ -2244,18 +2336,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
             existed.push(group_existed);
         }
         // Registered: the keys this write queued for pass to their next waiters.
-        for (at, queued) in granted.drain(..) {
-            let shard = guard_for(&mut key_guards[at], indexes[at].key_shard(&queued.pk))?;
-            if shard
-                .reservations
-                .as_ref()
-                .and_then(|reservations| reservations.get(&queued.pk))
-                .is_some_and(|holder| Arc::ptr_eq(holder, &queued.ticket.owner))
-            {
-                wake.0.extend(hand_off(shard, &queued.pk));
-            }
-            queued.disarm();
-        }
+        release_granted(&mut granted, &mut key_guards, &indexes, &mut wake)?;
         break existed;
     };
     wake.wake();
