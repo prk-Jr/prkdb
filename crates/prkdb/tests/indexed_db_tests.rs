@@ -1732,6 +1732,118 @@ mod acknowledged_rmw {
         registered.await.unwrap();
     }
 
+    /// Holds key 1's reservation: an update blocked reading its input.
+    async fn hold_key_one(a: &Outcomes) {
+        a.block_get.store(true, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn queued_updates_take_a_key_in_arrival_order() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "r", "a@x")).await.unwrap();
+        hold_key_one(&a).await;
+        let holder = db.update::<Account, _>(&1, |r| r.role.push('H'));
+        tokio::pin!(holder);
+        assert!(futures::poll!(&mut holder).is_pending());
+        let first = db.update::<Account, _>(&1, |r| r.role.push('A'));
+        tokio::pin!(first);
+        assert!(futures::poll!(&mut first).is_pending());
+        let second = db.update::<Account, _>(&1, |r| r.role.push('B'));
+        tokio::pin!(second);
+        assert!(futures::poll!(&mut second).is_pending());
+        a.get_gate.add_permits(1);
+        holder.await.unwrap();
+        // `second` is polled first, but `first` queued first: the key is `first`'s.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut second)
+                .await
+                .is_err(),
+            "a later update overtook an earlier queued one"
+        );
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(db.get::<Account>(&1).await.unwrap().unwrap().role, "rHAB");
+    }
+
+    #[tokio::test]
+    async fn a_queued_plain_write_is_not_overtaken_by_a_later_update() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "r", "a@x")).await.unwrap();
+        hold_key_one(&a).await;
+        let holder = db.update::<Account, _>(&1, |r| r.role.push('H'));
+        tokio::pin!(holder);
+        assert!(futures::poll!(&mut holder).is_pending());
+        let plain_record = acct(1, "plain", "a@x");
+        let plain = db.insert(&plain_record);
+        tokio::pin!(plain);
+        assert!(futures::poll!(&mut plain).is_pending());
+        let update = db.update::<Account, _>(&1, |r| r.role.push('U'));
+        tokio::pin!(update);
+        assert!(futures::poll!(&mut update).is_pending());
+        a.get_gate.add_permits(1);
+        holder.await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut update)
+                .await
+                .is_err(),
+            "a later update overtook a queued plain write"
+        );
+        plain.await.unwrap();
+        update.await.unwrap();
+        assert_eq!(db.get::<Account>(&1).await.unwrap().unwrap().role, "plainU");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_queued_update_leaves_the_queue() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "r", "a@x")).await.unwrap();
+        hold_key_one(&a).await;
+        let holder = db.update::<Account, _>(&1, |r| r.role.push('H'));
+        tokio::pin!(holder);
+        assert!(futures::poll!(&mut holder).is_pending());
+        let mut cancelled = Box::pin(db.update::<Account, _>(&1, |r| r.role.push('X')));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        let last = db.update::<Account, _>(&1, |r| r.role.push('B'));
+        tokio::pin!(last);
+        assert!(futures::poll!(&mut last).is_pending());
+        drop(cancelled);
+        a.get_gate.add_permits(1);
+        holder.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), last)
+            .await
+            .expect("a cancelled queued update must not keep its place")
+            .unwrap();
+        assert_eq!(db.get::<Account>(&1).await.unwrap().unwrap().role, "rHB");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_granted_update_passes_the_key_on() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "r", "a@x")).await.unwrap();
+        hold_key_one(&a).await;
+        let holder = db.update::<Account, _>(&1, |r| r.role.push('H'));
+        tokio::pin!(holder);
+        assert!(futures::poll!(&mut holder).is_pending());
+        let mut granted = Box::pin(db.update::<Account, _>(&1, |r| r.role.push('X')));
+        assert!(futures::poll!(&mut granted).is_pending());
+        let last = db.update::<Account, _>(&1, |r| r.role.push('B'));
+        tokio::pin!(last);
+        assert!(futures::poll!(&mut last).is_pending());
+        a.get_gate.add_permits(1);
+        holder.await.unwrap();
+        // The key went to `granted`, which is then dropped without being polled again.
+        drop(granted);
+        tokio::time::timeout(std::time::Duration::from_secs(1), last)
+            .await
+            .expect("a cancelled granted update must pass the key on")
+            .unwrap();
+        assert_eq!(db.get::<Account>(&1).await.unwrap().unwrap().role, "rHB");
+    }
+
     #[tokio::test]
     async fn an_unpolled_earlier_write_does_not_block_a_later_same_key_write() {
         let a = Outcomes::new();
