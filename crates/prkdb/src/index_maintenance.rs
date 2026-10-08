@@ -819,9 +819,10 @@ impl Drop for ReservedKeys {
 }
 
 /// Passes every key in `granted` (keys a plain write was granted) to its next queued ticket,
-/// under the caller's key-shard guards, and signals each ticket's holder released. Every
-/// ticket is disarmed even if one shard is missing from the guards (an internal error), so
-/// no ticket's drop relocks a shard those guards hold.
+/// under the caller's key-shard guards, and signals each ticket's holder released. A ticket
+/// whose shard is missing from the guards (an internal error) is not dropped here, which
+/// would relock a shard those guards hold: it moves to `wake`, which drops it after the
+/// locks are released, so its key is still passed on.
 fn release_granted(
     granted: &mut SmallVec<[(usize, QueuedTicket); 1]>,
     key_guards: &mut [Guards<'_, KeyShard>],
@@ -843,6 +844,9 @@ fn release_granted(
             }
             Err(error) => {
                 failed.get_or_insert(error);
+                // Released (and its holder signalled) once the caller's locks are gone.
+                wake.1.push(queued);
+                continue;
             }
         }
         queued.ticket.owner.set();
@@ -853,14 +857,18 @@ fn release_granted(
 
 /// Tickets granted by hand-offs made under shard locks, woken once the locks are released:
 /// explicitly, or when dropped on an early return, so no granted waiter is left asleep.
+///
+/// `deferred` holds granted tickets that could not be released under the locks (an internal
+/// error): dropped here, after the locks, so each still passes its key on.
 #[derive(Default)]
-struct WakeOnDrop(SmallVec<[Arc<Ticket>; 1]>);
+struct WakeOnDrop(SmallVec<[Arc<Ticket>; 1]>, SmallVec<[QueuedTicket; 1]>);
 
 impl WakeOnDrop {
     fn wake(&mut self) {
         for ticket in self.0.drain(..) {
             ticket.granted.set();
         }
+        self.1.clear();
     }
 }
 
@@ -2203,6 +2211,10 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
             slow.extend(blocked);
             continue;
         }
+        // Nothing is blocked any more: later contention waits queue first come first served
+        // again instead of staying on the slow path's release wait (which a stream of
+        // queued updates could starve). This pass keeps the mutexes it already took.
+        slow.clear();
         let mut key_guards: PerGroup<_> = indexes
             .iter()
             .zip(&shards)
