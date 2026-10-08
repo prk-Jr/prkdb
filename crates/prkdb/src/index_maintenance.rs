@@ -1672,27 +1672,32 @@ where
 }
 
 /// Applies the same panic-to-quarantine policy to acknowledgement and settlement.
-async fn guarded_tail<T, F>(
+fn guarded_tail<T, F>(
     future: F,
     indexes: PerGroup<Arc<CollectionIndex>>,
-) -> Result<T, StorageError>
+) -> impl std::future::Future<Output = Result<T, StorageError>>
 where
     F: std::future::Future<Output = Result<T, StorageError>>,
 {
+    // A combinator, not an `async fn`: an `async fn` keeps its `future` argument and the
+    // `catch_unwind` wrapping it both in its state, doubling the boxed tail every write
+    // allocates and copies (760 bytes became 1,576).
     use futures::FutureExt;
-    match std::panic::AssertUnwindSafe(future).catch_unwind().await {
-        Ok(result) => result,
-        Err(_) => {
-            let error = StorageError::Internal(
-                "registered write completion or settlement panicked; outcome unknown; reopen the database".into(),
-            );
-            // Storage may already own the frame. Never release unknown counts/claims.
-            for index in indexes {
-                index.quarantine(&error);
+    std::panic::AssertUnwindSafe(future)
+        .catch_unwind()
+        .map(move |outcome| match outcome {
+            Ok(result) => result,
+            Err(_) => {
+                let error = StorageError::Internal(
+                    "registered write completion or settlement panicked; outcome unknown; reopen the database".into(),
+                );
+                // Storage may already own the frame. Never release unknown counts/claims.
+                for index in indexes {
+                    index.quarantine(&error);
+                }
+                Err(error)
             }
-            Err(error)
-        }
-    }
+        })
 }
 
 /// Starts every registered tail before its caller can suspend elsewhere. Ready tails
