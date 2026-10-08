@@ -1733,6 +1733,35 @@ mod acknowledged_rmw {
     }
 
     #[tokio::test]
+    async fn an_unpolled_earlier_write_does_not_block_a_later_same_key_write() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "original", "a@x")).await.unwrap();
+        // The earlier write suspends inside submission (it will be refused), so it has not
+        // fixed its log position yet; its caller then stops polling it. Its tail stays
+        // parked with that caller until someone needs it.
+        a.next.store(1, Ordering::SeqCst);
+        let earlier_record = acct(1, "earlier", "a@x");
+        let earlier = db.insert(&earlier_record);
+        tokio::pin!(earlier);
+        assert!(futures::poll!(&mut earlier).is_pending());
+        a.refused_gate.add_permits(1);
+        // The later write to the same key must wait until the earlier one is submitted or
+        // gives up. It has to move the parked tail to a task rather than wait on a tail
+        // nobody drives.
+        let later_record = acct(1, "later", "a@x");
+        tokio::time::timeout(std::time::Duration::from_secs(1), db.insert(&later_record))
+            .await
+            .expect("a later same-key write must drive an unpolled earlier write")
+            .unwrap();
+        assert_eq!(db.get::<Account>(&1).await.unwrap().unwrap().role, "later");
+        assert!(matches!(
+            earlier.await,
+            Err(StorageError::WriteBackpressure(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn buffered_eight_inserts_allow_bulk_updates_in_the_stream_loop_body() {
         use futures::{stream, StreamExt};
         let a = Outcomes::new();
