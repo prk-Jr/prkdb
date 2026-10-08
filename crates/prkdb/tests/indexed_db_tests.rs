@@ -1326,6 +1326,8 @@ mod acknowledged_rmw {
         scan_gate: tokio::sync::Semaphore,
         count_gate: tokio::sync::Semaphore,
         block_get: AtomicBool,
+        /// Holds back this many further record reads (each until a `get_gate` permit).
+        block_gets: AtomicUsize,
         block_scan: AtomicBool,
         block_count: AtomicBool,
         fail_barrier: AtomicBool,
@@ -1350,6 +1352,7 @@ mod acknowledged_rmw {
                 scan_gate: tokio::sync::Semaphore::new(0),
                 count_gate: tokio::sync::Semaphore::new(0),
                 block_get: AtomicBool::new(false),
+                block_gets: AtomicUsize::new(0),
                 block_scan: AtomicBool::new(false),
                 block_count: AtomicBool::new(false),
                 fail_barrier: AtomicBool::new(false),
@@ -1368,7 +1371,12 @@ mod acknowledged_rmw {
         async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
             let record_key = prkdb::keys::decode_key(key)
                 .is_ok_and(|(_, collection, _)| collection != prkdb::keys::SYSTEM_COLLECTION);
-            if record_key && self.block_get.swap(false, Ordering::SeqCst) {
+            let counted = || {
+                self.block_gets
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+            };
+            if record_key && (self.block_get.swap(false, Ordering::SeqCst) || counted()) {
                 self.get_gate.acquire().await.unwrap().forget();
             }
             self.inner.get(key).await
@@ -1840,6 +1848,137 @@ mod acknowledged_rmw {
         tokio::time::timeout(std::time::Duration::from_secs(1), last)
             .await
             .expect("a cancelled granted update must pass the key on")
+            .unwrap();
+        assert_eq!(db.get::<Account>(&1).await.unwrap().unwrap().role, "rHB");
+    }
+
+    #[tokio::test]
+    async fn a_queued_plain_write_and_a_bulk_update_do_not_deadlock() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "r", "a@x")).await.unwrap();
+        hold_key_one(&a).await;
+        let holder = db.update::<Account, _>(&1, |r| r.role.push('H'));
+        tokio::pin!(holder);
+        assert!(futures::poll!(&mut holder).is_pending());
+        let plain_record = acct(1, "plain", "a@x");
+        let plain = db.insert(&plain_record);
+        tokio::pin!(plain);
+        assert!(futures::poll!(&mut plain).is_pending());
+        let bulk = db.update_where::<Account, _, _>(|_| true, |r| r.role.push('B'));
+        tokio::pin!(bulk);
+        assert!(futures::poll!(&mut bulk).is_pending());
+        a.get_gate.add_permits(1);
+        // The holder releases key 1 to the queued plain write, and its namespace read to
+        // the bulk update, which takes the collection exclusively.
+        holder.await.unwrap();
+        assert!(futures::poll!(&mut bulk).is_pending());
+        // The granted plain write meets the bulk hold: it must give key 1 back rather than
+        // hold it while waiting for the bulk operation's mutex.
+        assert!(futures::poll!(&mut plain).is_pending());
+        let changed = tokio::time::timeout(std::time::Duration::from_secs(1), &mut bulk)
+            .await
+            .expect("a granted plain write and a bulk update deadlocked")
+            .unwrap();
+        assert_eq!(changed, 1);
+        tokio::time::timeout(std::time::Duration::from_secs(1), plain)
+            .await
+            .expect("the plain write must finish after the bulk update")
+            .unwrap();
+        assert_eq!(db.get::<Account>(&1).await.unwrap().unwrap().role, "plain");
+    }
+
+    #[tokio::test]
+    async fn two_multi_key_upserts_queued_on_each_others_keys_do_not_deadlock() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert_batch(&[acct(0, "r0", "0@x"), acct(1, "r1", "1@x")])
+            .await
+            .unwrap();
+        // X holds key 1.
+        a.block_gets.store(1, Ordering::SeqCst);
+        let x = db.update::<Account, _>(&1, |r| r.role.push('X'));
+        tokio::pin!(x);
+        assert!(futures::poll!(&mut x).is_pending());
+        // A wants keys 0 and 1: key 1 is taken, so it queues there.
+        let a_records = [acct(0, "a0", "0@x"), acct(1, "a1", "1@x")];
+        let batch_a = db.upsert_batch(&a_records);
+        tokio::pin!(batch_a);
+        assert!(futures::poll!(&mut batch_a).is_pending());
+        // Y wants key 0, and E wants keys 0 and 1.
+        a.block_gets.store(1, Ordering::SeqCst);
+        let y = db.update::<Account, _>(&0, |r| r.role.push('Y'));
+        tokio::pin!(y);
+        let _ = futures::poll!(&mut y);
+        let e_records = [acct(0, "e0", "0@x"), acct(1, "e1", "1@x")];
+        let batch_e = db.upsert_batch(&e_records);
+        tokio::pin!(batch_e);
+        assert!(futures::poll!(&mut batch_e).is_pending());
+        a.get_gate.add_permits(4);
+        let all = async {
+            let (x, y, ra, re) = tokio::join!(x, y, batch_a, batch_e);
+            x.unwrap();
+            y.unwrap();
+            ra.unwrap();
+            re.unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), all)
+            .await
+            .expect("two multi-key reservations deadlocked on each other's keys");
+    }
+
+    #[tokio::test]
+    async fn a_granted_plain_write_that_fails_its_unique_check_passes_the_key_on() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert_batch(&[acct(1, "r", "a@x"), acct(2, "other", "taken@x")])
+            .await
+            .unwrap();
+        hold_key_one(&a).await;
+        let holder = db.update::<Account, _>(&1, |r| r.role.push('H'));
+        tokio::pin!(holder);
+        assert!(futures::poll!(&mut holder).is_pending());
+        // Queued on key 1; once granted it fails: account 2 holds "taken@x".
+        let clash = acct(1, "clash", "taken@x");
+        let failing = db.insert(&clash);
+        tokio::pin!(failing);
+        assert!(futures::poll!(&mut failing).is_pending());
+        let last = db.update::<Account, _>(&1, |r| r.role.push('B'));
+        tokio::pin!(last);
+        assert!(futures::poll!(&mut last).is_pending());
+        a.get_gate.add_permits(1);
+        holder.await.unwrap();
+        let error = failing.await.unwrap_err();
+        assert!(is_unique_violation(&error, "email"), "{error:?}");
+        tokio::time::timeout(std::time::Duration::from_secs(1), last)
+            .await
+            .expect("a granted plain write that failed must pass the key on")
+            .unwrap();
+        assert_eq!(db.get::<Account>(&1).await.unwrap().unwrap().role, "rHB");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_granted_plain_write_passes_the_key_on() {
+        let a = Outcomes::new();
+        let db = IndexedStorage::new(a.clone());
+        db.insert(&acct(1, "r", "a@x")).await.unwrap();
+        hold_key_one(&a).await;
+        let holder = db.update::<Account, _>(&1, |r| r.role.push('H'));
+        tokio::pin!(holder);
+        assert!(futures::poll!(&mut holder).is_pending());
+        let plain_record = acct(1, "plain", "a@x");
+        let mut granted = Box::pin(db.insert(&plain_record));
+        assert!(futures::poll!(&mut granted).is_pending());
+        let last = db.update::<Account, _>(&1, |r| r.role.push('B'));
+        tokio::pin!(last);
+        assert!(futures::poll!(&mut last).is_pending());
+        a.get_gate.add_permits(1);
+        holder.await.unwrap();
+        // Key 1 went to the plain write, which is dropped before it registers.
+        drop(granted);
+        tokio::time::timeout(std::time::Duration::from_secs(1), last)
+            .await
+            .expect("a cancelled granted plain write must pass the key on")
             .unwrap();
         assert_eq!(db.get::<Account>(&1).await.unwrap().unwrap().role, "rHB");
     }
