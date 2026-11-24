@@ -14,17 +14,19 @@
 
 **Files:** Create scripts/perf_preflight_diagnostic.py and scripts/test_perf_preflight_diagnostic.py; this plan only for tracking. Do not modify old qualification modules or their manifests/tests in this task.
 
-- [ ] Confirm clean approved worktree/base/claims, update handoff in-progress, record baselinePython288pass and actionlint54diagnostics. All subsequent Python launches use -B/PYTHONDONTWRITEBYTECODE1 and required process-list access.
-- [ ] Test-first package API: SOURCE_PATHS=tuple(q.ALLOWLIST)+thismodule+test+design+plan must be unique/exact41. Test incomplete/extra inventories, escaping paths, symlinks/FIFO/oversize, source/HEAD drift, cached archive mutation, fresh external output and source-wrapper type/refusal. Observe RED before code.
-- [ ] Implement package_tooling/verify_tooling with exact bounded relative regular files and Gitblob/SHA256/size bindings. Use q.sources to retain immutable26row/fouroverlay binding, q.git_identity for cleanHEAD and safe source-read primitives. Do not call q.verify_tooling on41fileclosure or mutate its37allowlist. Package archive enumerated41only; parent receipt/source roots/provenance remain actual, not rewritten for local verification.
-- [ ] Add fixed ROOT path preflight-<32hexnonce> directly under RUNNER_TEMP, ordinaryUID/GID/owner proof, no links/pathalias/recursive arbitrary paths. Package never executes perf or calls oldpackageCLI/preflight. Tests use mock Git identity only at unit boundary; real final package requires clean signedcheckout.
-- [ ] Versioned manifest/flags diagnostic_only=true,timing_eligible=false,benchmark_invocations=0,historical_cause_proven=false. Bound JSON and regularfile reads; source schema rejects duplicates/nonfinite/typeconfusion.
-- [ ] Run new package tests GREEN plus all288inherited tests unchanged; sign `feat: bind perf startup diagnostic source package`, verify signature and update handoff. No native build or perf invocation.
-- [ ] Independent spec then quality review of package boundary; resolve/review consequential findings before Task2.
+- [x] Confirm clean approved worktree/base/claims, update handoff in-progress, record baselinePython288pass and actionlint54diagnostics. All subsequent Python launches use -B/PYTHONDONTWRITEBYTECODE1 and required process-list access.
+- [x] Test-first package API: SOURCE_PATHS=tuple(q.ALLOWLIST)+thismodule+test+design+plan must be unique/exact41. Test incomplete/extra inventories, escaping paths, symlinks/FIFO/oversize, source/HEAD drift, cached archive mutation, fresh external output and source-wrapper type/refusal. Observe RED before code.
+- [x] Implement package_tooling/verify_tooling with exact bounded relative regular files and Gitblob/SHA256/size bindings. Use q.sources to retain immutable26row/fouroverlay binding, q.git_identity for cleanHEAD and safe source-read primitives. Do not call q.verify_tooling on41fileclosure or mutate its37allowlist. Package archive enumerated41only; parent receipt/source roots/provenance remain actual, not rewritten for local verification.
+- [x] Add fixed ROOT path preflight-<32hexnonce> directly under RUNNER_TEMP, ordinaryUID/GID/owner proof, no links/pathalias/recursive arbitrary paths. Package never executes perf or calls oldpackageCLI/preflight. Tests use mock Git identity only at unit boundary; real final package requires clean signedcheckout.
+- [x] Versioned manifest/flags diagnostic_only=true,timing_eligible=false,benchmark_invocations=0,historical_cause_proven=false. Bound JSON and regularfile reads; source schema rejects duplicates/nonfinite/typeconfusion.
+- [x] Run new package tests GREEN plus all288inherited tests unchanged; sign `feat: bind perf startup diagnostic source package`, verify signature and update handoff. No native build or perf invocation.
+- [x] Independent spec then quality review of package boundary; resolve/review consequential findings before Task2.
 
 ## Task 2: Fixed target, procfs observer and owned cleanup
 
 **Files:** Extend only the new collector/test. Existing runtime and donor tests immutable.
+
+Carried over from Task1 reviews: some mutated-receipt tests stop at persisted-receipt drift before reaching inner schema checks. Add `test_matching_persisted_malformed_receipts_reach_schema_checks`, updating both supplied and persisted receipt to the same malformed value and asserting the intended guard failure. Destination Task2; fixing commit open. Source guards are correct by inspection, not yet discriminating-test-proven.
 
 - [ ] Add meaningful RED tests before each behavior: prelaunch host identity, exactlyoneargv['perf','--version']/inheritedenv/directregularoutput/start_new_session parity against actual oldrun_command; no contenthash/warmup/ldd before target; no arbitrary CLI command. Use real fixed perf stubs via testPATH for actual POSIXlaunch boundaries; no production command override option.
 - [ ] Record host/kernel/Python/UID/GID/affinity/limits and PATH-selected lstat/linkmetadata before launch, no secrets/envvalues. Preserve helper source receipt. Separate launch begin/return, targetdeadline, exit and finalization clocks.
@@ -58,3 +60,6 @@
 - [ ] Sign acceptance docs; require real cleanHEAD41filepackage andactualenv-i/Python-B --help import preserveszeroPYC/fullclosure. Rehashsource/archive andeveryexecutedmodule. Finaldoconlychangesmustnotberelabellednativetestruns; bindactualunchangedruntimehashes.
 - [ ] Retain exactsource/logs/reviews/counts/hashreceipts in root .agents/verification/perf-preflight-diagnostic-2026-11-24, updatehandoffeverycommit. Cleanonlyowncacheafterretention, keepexactsourceworktree.
 - [ ] Present signedhead,publicbase/sourcehashaudit/localcounts/limitations, proposedonepush+onefuturemanualdiagnosticdispatch with inputsref=fullHEAD/phase2/probeperf-preflight-diagnostic,5minjob/30sstep/5starget/2scleanup/10smetadata/2minupload andartifactname. STOPbeforepush/dispatch/PR/merge. No oldrunretry ordatabaseperformanceexecution.
+
+## Task1 acceptance checkpoint
+Signed58cfa828dc948b0a4d78f89374274ad099950461:16newtestsPASS plusall288inherited(304total25.163s). Independent spec andcodequalityreviewsApproved; qualityreview independentlyexecuted16tests. ParentrealcleanHEAD41filepackage/verify passedzeroPYC/no perf. Exactbasequalificationmodule/37allowlist/history/manifests/donortests/Rustunchanged. Remaininginner-schema coveragefollowup explicitlyassignedTask2; no CLI/observerclaimyet.
