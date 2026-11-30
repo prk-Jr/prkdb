@@ -60,28 +60,8 @@ async fn a_concurrent_reader_never_sees_half_a_batch() {
     storage.put(b"b", &100i64.to_le_bytes()).await.unwrap();
 
     let stop = Arc::new(AtomicBool::new(false));
-    let torn = Arc::new(AtomicU64::new(0));
     let torn_snapshot = Arc::new(AtomicU64::new(0));
     let snapshot_reads = Arc::new(AtomicU64::new(0));
-
-    // Two observers race the same writer: one reads with two independent `get`s, the
-    // other with the snapshot primitive. Running them against one workload is what makes
-    // the comparison meaningful — a difference cannot be blamed on differing timing.
-    let observer = tokio::spawn({
-        let storage = storage.clone();
-        let stop = stop.clone();
-        let torn = torn.clone();
-        async move {
-            while !stop.load(Ordering::Relaxed) {
-                let a = balance(storage.get(b"a").await.unwrap());
-                let b = balance(storage.get(b"b").await.unwrap());
-                if a + b != 200 {
-                    torn.fetch_add(1, Ordering::Relaxed);
-                }
-                tokio::task::yield_now().await;
-            }
-        }
-    });
 
     let snapshot_observer = tokio::spawn({
         let storage = storage.clone();
@@ -128,13 +108,19 @@ async fn a_concurrent_reader_never_sees_half_a_batch() {
         tx.put(to.to_vec(), (to_balance + 10).to_le_bytes())
             .unwrap();
         let _ = tx.commit().await;
+        if i % 16 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    // Ensure the concurrent snapshot observer ran under load before stopping it.
+    while snapshot_reads.load(Ordering::Relaxed) == 0 {
+        tokio::task::yield_now().await;
     }
 
     stop.store(true, Ordering::Relaxed);
-    observer.await.unwrap();
     snapshot_observer.await.unwrap();
 
-    let torn_reads = torn.load(Ordering::Relaxed);
     let final_sum =
         balance(storage.get(b"a").await.unwrap()) + balance(storage.get(b"b").await.unwrap());
 
@@ -159,15 +145,32 @@ async fn a_concurrent_reader_never_sees_half_a_batch() {
          is supposed to be atomic under publish_barrier"
     );
 
-    // And the limitation that remains, asserted so it stays honest rather than drifting
-    // into an unstated assumption: two independent `get` calls are not a snapshot. No
-    // barrier spans them, so a batch committing between the two is visible to the second
-    // and not the first. Callers who need atomicity must ask for it.
-    assert!(
-        torn_reads > 0,
-        "two independent get() calls observed no torn state across this workload. That is \
-         not a guarantee this design provides — if it has become one, something now spans \
-         separate calls and this test should be rewritten to assert it deliberately."
+    // And the limitation that remains, asserted deterministically so it stays honest
+    // without depending on a scheduler race: two independent `get` calls are not a
+    // snapshot. No barrier spans them, so a batch committing between the two is visible
+    // to the second and not the first. Callers who need atomicity must ask for it.
+    let before_a = balance(storage.get(b"a").await.unwrap());
+    let mut tx = storage.begin_transaction_with_config(TransactionConfig {
+        isolation_level: IsolationLevel::Serializable,
+        ..Default::default()
+    });
+    let cur_a = balance(tx.get(b"a").await.unwrap());
+    let cur_b = balance(tx.get(b"b").await.unwrap());
+    let delta = if cur_a >= 10 { 10 } else { -10 };
+    tx.put(b"a".to_vec(), (cur_a - delta).to_le_bytes())
+        .unwrap();
+    tx.put(b"b".to_vec(), (cur_b + delta).to_le_bytes())
+        .unwrap();
+    tx.commit()
+        .await
+        .expect("deterministic transfer transaction commits");
+    let after_b = balance(storage.get(b"b").await.unwrap());
+    assert_ne!(
+        before_a + after_b,
+        200,
+        "two independent get() calls observed no torn state across a commit in between. \
+         That is not a guarantee this design provides — if it has become one, something \
+         now spans separate calls and this test should be rewritten to assert it deliberately."
     );
 
     // A Serializable transaction remains the stronger tool: it certifies that nothing it

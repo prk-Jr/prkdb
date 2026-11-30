@@ -1,8 +1,21 @@
 name: Chaos Tests
 
+# Direct push/schedule triggers keep the README badge populated on main, while
+# workflow_call keeps ci.yml gating PRs and main runs after check/test.
 on:
+  push:
+    branches: [ main, master ]
+  schedule:
+    - cron: "0 16 * * *"
   workflow_call:
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chaos-tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
