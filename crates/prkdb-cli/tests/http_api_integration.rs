@@ -45,74 +45,97 @@ impl TestServer {
     }
 
     async fn start_with_config(config: TestServerConfig) -> Self {
-        let http_port = reserve_local_port();
-        let grpc_port = reserve_local_port();
-        let temp_dir = tempfile::tempdir().unwrap();
-        let db_path = temp_dir.path().join("db");
+        // Serialize startup across concurrent tests in this binary so ephemeral port
+        // reservations cannot collide between `drop` and child `bind`.
+        static STARTUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _startup = STARTUP.lock().await;
+
         let binary_path = env!("CARGO_BIN_EXE_prkdb-cli");
 
-        if matches!(config.seed_mode, SeedMode::TypedUserRecord) {
-            seed_typed_user_record(&db_path).await;
-        }
+        for attempt in 1..=3 {
+            let bind_host = &config.host;
+            let http_reservation =
+                TcpListener::bind(format!("{bind_host}:0")).expect("bind ephemeral HTTP port");
+            let grpc_reservation =
+                TcpListener::bind(format!("{bind_host}:0")).expect("bind ephemeral gRPC port");
+            let http_port = http_reservation.local_addr().unwrap().port();
+            let grpc_port = grpc_reservation.local_addr().unwrap().port();
+            let temp_dir = tempfile::tempdir().unwrap();
+            let db_path = temp_dir.path().join("db");
 
-        let mut command = Command::new(binary_path);
-        command
-            .arg("--database")
-            .arg(&db_path)
-            .arg("serve")
-            .arg("--host")
-            .arg(&config.host)
-            .arg("--port")
-            .arg(http_port.to_string())
-            .arg("--grpc-port")
-            .arg(grpc_port.to_string())
-            // These tests exercise the HTTP API itself, not authorization, which has its
-            // own suite in http_authz.rs. Since Task 1 the server refuses to start with
-            // no principals, so the opt-out has to be explicit here.
-            .arg("--allow-anonymous")
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-
-        if config.prometheus {
-            command.arg("--prometheus");
-        }
-
-        if let Some(advertised_grpc_addr) = config.advertised_grpc_addr {
-            command.env("PRKDB_ADVERTISED_GRPC_ADDR", advertised_grpc_addr);
-        }
-
-        let mut child = command.spawn().expect("failed to spawn prkdb-cli");
-        let client = reqwest::Client::new();
-        let health_url = format!("http://127.0.0.1:{http_port}/health");
-        let grpc_url = format!("http://127.0.0.1:{grpc_port}");
-
-        for _ in 0..40 {
-            let http_ready = match client.get(&health_url).send().await {
-                Ok(response) => response.status().is_success(),
-                Err(_) => false,
-            };
-            let grpc_ready = match PrkDbServiceClient::connect(grpc_url.clone()).await {
-                Ok(mut grpc_client) => grpc_client
-                    .metadata(tonic::Request::new(MetadataRequest { topics: vec![] }))
-                    .await
-                    .is_ok(),
-                Err(_) => false,
-            };
-
-            if http_ready && grpc_ready {
-                return Self {
-                    process: child,
-                    http_port,
-                    grpc_port,
-                    _temp_dir: temp_dir,
-                };
+            if matches!(config.seed_mode, SeedMode::TypedUserRecord) {
+                seed_typed_user_record(&db_path).await;
             }
-            sleep(Duration::from_millis(100)).await;
+
+            let mut command = Command::new(binary_path);
+            command
+                .arg("--database")
+                .arg(&db_path)
+                .arg("serve")
+                .arg("--host")
+                .arg(&config.host)
+                .arg("--port")
+                .arg(http_port.to_string())
+                .arg("--grpc-port")
+                .arg(grpc_port.to_string())
+                // These tests exercise the HTTP API itself, not authorization, which has its
+                // own suite in http_authz.rs. Since Task 1 the server refuses to start with
+                // no principals, so the opt-out has to be explicit here.
+                .arg("--allow-anonymous")
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+
+            if config.prometheus {
+                command.arg("--prometheus");
+            }
+
+            if let Some(advertised_grpc_addr) = config.advertised_grpc_addr.as_ref() {
+                command.env("PRKDB_ADVERTISED_GRPC_ADDR", advertised_grpc_addr);
+            }
+
+            drop((http_reservation, grpc_reservation));
+            let child = command.spawn().expect("failed to spawn prkdb-cli");
+            // Own the child immediately so Drop kills/reaps it on retry or panic.
+            let mut server = Self {
+                process: child,
+                http_port,
+                grpc_port,
+                _temp_dir: temp_dir,
+            };
+
+            let client = reqwest::Client::new();
+            let health_url = format!("http://127.0.0.1:{http_port}/health");
+            let grpc_url = format!("http://127.0.0.1:{grpc_port}");
+
+            // Allow 20s under CI/mutation contention; break early if the child exited
+            // (e.g. an external process claimed a port between drop and bind).
+            for _ in 0..200 {
+                if let Ok(Some(status)) = server.process.try_wait() {
+                    eprintln!(
+                        "prkdb-cli exited early during startup (attempt {attempt}/3): {status}"
+                    );
+                    break;
+                }
+                let http_ready = match client.get(&health_url).send().await {
+                    Ok(response) => response.status().is_success(),
+                    Err(_) => false,
+                };
+                let grpc_ready = match PrkDbServiceClient::connect(grpc_url.clone()).await {
+                    Ok(mut grpc_client) => grpc_client
+                        .metadata(tonic::Request::new(MetadataRequest { topics: vec![] }))
+                        .await
+                        .is_ok(),
+                    Err(_) => false,
+                };
+
+                if http_ready && grpc_ready {
+                    return server;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
         }
 
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("server failed to start");
+        panic!("server failed to start after 3 attempts");
     }
 }
 

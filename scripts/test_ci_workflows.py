@@ -46,6 +46,14 @@ class WorkflowContracts(unittest.TestCase):
         self.assertEqual(chaos["needs"], ["check", "test"])
         self.assertEqual(chaos["uses"], "./.github/workflows/chaos-tests.yml")
 
+    def test_chaos_workflow_has_direct_default_branch_triggers_for_badge(self):
+        chaos = workflow("chaos-tests.yml")
+        self.assertTrue({"push", "schedule", "workflow_call", "workflow_dispatch"} <= chaos["on"].keys())
+        self.assertIn("main", chaos["on"]["push"]["branches"])
+        self.assertNotEqual(chaos["on"]["schedule"], workflow("ci.yml")["on"]["schedule"])
+        self.assertEqual(chaos["permissions"], {"contents": "read"})
+        self.assertNotEqual(chaos["concurrency"]["group"], workflow("ci.yml")["concurrency"]["group"])
+
     def test_benchmark_has_independent_scheduled_and_manual_entrypoints(self):
         bench = workflow("benchmarks.yml")
         self.assertTrue({"schedule", "workflow_dispatch", "workflow_call"} <= bench["on"].keys())
