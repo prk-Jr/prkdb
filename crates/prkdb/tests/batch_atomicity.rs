@@ -74,6 +74,12 @@ async fn a_concurrent_reader_never_sees_half_a_batch() {
                     .snapshot_get_many(vec![b"a".to_vec(), b"b".to_vec()])
                     .await
                     .unwrap();
+                assert_eq!(
+                    values.len(),
+                    2,
+                    "snapshot_get_many returned {} values for 2 keys",
+                    values.len()
+                );
                 let total = balance(values[0].clone()) + balance(values[1].clone());
                 snapshot_reads.fetch_add(1, Ordering::Relaxed);
                 if total != 200 {
@@ -114,8 +120,16 @@ async fn a_concurrent_reader_never_sees_half_a_batch() {
     }
 
     // Ensure the concurrent snapshot observer ran under load before stopping it.
-    while snapshot_reads.load(Ordering::Relaxed) == 0 {
-        tokio::task::yield_now().await;
+    // Stop waiting if the observer exits or panics (e.g., under mutation testing) so the
+    // failure propagates immediately from `snapshot_observer.await.unwrap()` instead of
+    // spinning forever.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while snapshot_reads.load(Ordering::Relaxed) == 0 && !snapshot_observer.is_finished() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for snapshot observer to complete at least one read"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
 
     stop.store(true, Ordering::Relaxed);
