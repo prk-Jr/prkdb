@@ -209,7 +209,9 @@ jobs:
           sudo rm -rf /opt/ghc
       - uses: actions/checkout@v4
       - name: Install Protoc
-        run: sudo apt-get install -y protobuf-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
       # Honour rust-toolchain.toml. `@stable` overrides it, so CI was building with a
       # newer compiler than the repository declares — and failing on lints no
       # contributor could reproduce locally. `nightly-check` keeps the forward-looking
@@ -327,7 +329,9 @@ jobs:
           fetch-depth: 0
       - uses: taiki-e/install-action@nextest
       - name: Install Protoc
-        run: sudo apt-get install -y protobuf-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: taiki-e/install-action@v2
         with:

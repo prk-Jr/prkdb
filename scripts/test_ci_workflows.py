@@ -34,6 +34,16 @@ class WorkflowContracts(unittest.TestCase):
                     if action.startswith("dtolnay/rust-toolchain@"):
                         self.assertIn(action.split("@", 1)[1], (pin, "nightly"), path.name)
 
+    def test_mutation_jobs_refresh_apt_indexes_before_installing_protoc(self):
+        jobs = workflow("ci.yml")["jobs"]
+        for job_id in ("mutants", "mutants-diff"):
+            with self.subTest(job=job_id):
+                step, = (s for s in jobs[job_id]["steps"] if s.get("name") == "Install Protoc")
+                self.assertEqual(step["run"].splitlines(), [
+                    "sudo apt-get update",
+                    "sudo apt-get install -y protobuf-compiler",
+                ])
+
     def test_forward_looking_nightly_check_remains(self):
         actions = [s.get("uses", "") for s in workflow("ci.yml")["jobs"]["nightly-check"]["steps"]]
         self.assertIn("dtolnay/rust-toolchain@nightly", actions)
