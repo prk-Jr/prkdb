@@ -10,7 +10,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 |---|---|---|---|
 | 0 | Honesty and tracking | gate_passed | 6/6 |
 | 1 | Harness and baseline | gate_passed | 2/2 |
-| 2 | Format v2 and single-node root fixes | not_started | 0/20 |
+| 2 | Format v2 and single-node root fixes | not_started | 0/21 |
 | 3 | Semantics | not_started | 0/9 |
 | 4 | Raft | not_started | 0/13 |
 | 5 | Documentation and release | not_started | 0/9 |
@@ -65,6 +65,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | TST-06 | medium | 4 | open | No deterministic simulation of the cluster |
 | TST-15 | medium | 2 | fixed | Aggregate publish counter test compares snapshots before all writes are accounted |
 | TST-16 | medium | 2 | fixed | Concurrent WebSocket test servers can choose the same random gRPC port |
+| TST-17 | medium | 2 | fixed | Distributed-write election test compares leader observations from different terms |
 | TTL-01 | medium | 3 | open | Expiry deletes without re-checking the version; value and TTL metadata written non-atomically |
 | TXN-04 | medium | 3 | open | Default isolation is ReadCommitted; D5 makes Serializable the default |
 | DOC-10 | low | 5 | open | ignoreDeadLinks: true hides orphaned methodology/status pages |

@@ -678,6 +678,18 @@ evidence = ["crates/prkdb-cli/tests/websocket_integration.rs", "https://github.c
 regression_tests = ["test:crates/prkdb-cli/tests/websocket_integration.rs::parallel_websocket_servers_keep_their_databases_isolated", "test:crates/prkdb-cli/tests/websocket_integration.rs::test_websocket_streaming_flow", "test:crates/prkdb-cli/tests/websocket_integration.rs::test_websocket_resume_from_offset"]
 changes = ["bcdddca367c58bcd120f4c45663c143946204d76"]
 
+[[finding]]
+id = "TST-17"
+title = "Distributed-write election test compares leader observations from different terms"
+area = "tests"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["ci-47844667028-2026-12-07"]
+evidence = ["crates/prkdb/tests/distributed_writes.rs", "https://github.com/prk-Jr/prkdb/actions/runs/47844667028/job/146717160493"]
+regression_tests = ["test:crates/prkdb/tests/distributed_writes.rs::a_three_node_cluster_elects_exactly_one_leader"]
+changes = ["4f04bc33c43db4d0b38c089378ec62991dd6856b"]
+
 [[phase]]
 id = 0
 title = "Honesty and tracking"

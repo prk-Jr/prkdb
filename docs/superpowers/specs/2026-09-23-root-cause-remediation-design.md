@@ -152,6 +152,7 @@ Sources: **A** = 2026-09-23 correctness audit (A#n), **R** = 2026-09-07 senior r
 | TST-09 | HIGH | Async WAL benchmarks count about 500 instructions for 100 1 KiB puts, one get and a 100-entry batch; operation work is outside the effective measured region (first evidence: https://github.com/prk-Jr/prkdb/actions/runs/35961505566). The indexed-insert benchmark uses the same nested async-wrapper pattern; its 222→519 counter change after the compiler update is not a qualified full-path slowdown. The first bounded repair probe was inconclusive because Gungraun cleared control variables; coverage and a same-harness comparison remain required. | 2 |
 | TST-15 | MED | Aggregate publish-counter test samples moving counters before all three writes are recorded, intermittently comparing 2 with 3. | 2 |
 | TST-16 | MED | Native concurrent WebSocket tests choose the same random gRPC port, so one child fails to bind and its client writes to the other database. | 2 |
+| TST-17 | MED | The distributed-write election test can observe a leader from an older term and then fail while the current term is still electing. | 2 |
 
 ### 3.8 Documentation (DOC)
 
@@ -516,6 +517,7 @@ No unrelated refactoring.
 
 | Rev | Date | Change |
 |---|---|---|
+| 12 | 2026-12-11 | Record TST-17, the Raft election test race observed in an unmutated scheduled CI baseline. |
 | 11 | 2026-10-29 | First bounded TST-09 probe was inconclusive: cleared child controls caused zero-versus-zero canaries. Correct explicit control transport, reject absent settings, require effective receipts, preserve live temporary profiles and history-independent tests. Same workloads, floors, 5% gate and time caps; additional execution requires approval. |
 | 10 | 2026-10-29 | Maintainer approved focused TST-09 repair: identical benchmark-only measurement overlay on both sources, whole-process async instrumentation, fixed 0/4096 canary and postconditions, strict all-thread/raw/baseline evidence, unchanged 5% gate and 45-minute job cap. TST-09 remains in progress pending Linux qualification; no performance waiver. |
 | 9 | 2026-10-29 | Maintainer requested Rust 1.99.1 on the reviewed CI-repair branch before merging. Update active compiler/CI/documentation pins; record actual compiler identities for baseline/head performance comparisons. Existing benchmark thresholds, shard coverage, security policy and historical evidence remain unchanged. |

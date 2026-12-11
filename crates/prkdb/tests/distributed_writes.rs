@@ -25,21 +25,25 @@ use std::time::Duration;
 async fn a_three_node_cluster_elects_exactly_one_leader() {
     let cluster = InProcessCluster::new(3).await.expect("cluster starts");
 
-    let leader = cluster
-        .await_leader(Duration::from_secs(15))
-        .await
-        .expect("a leader is elected");
-
-    let leaders = cluster.leaders_in_current_term().await;
-    assert_eq!(
-        leaders.len(),
-        1,
-        "expected exactly one leader in the current term, found {leaders:?}"
-    );
-    assert_eq!(
-        leaders[0], leader,
-        "the node reporting itself leader must be the one await_leader found"
-    );
+    // A node can still report leadership from an older term while another node
+    // has started a new election. Use the same observations for readiness and
+    // the safety assertion, and allow the current term to be leaderless while it elects.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut samples = tokio::time::interval(Duration::from_millis(25));
+        loop {
+            samples.tick().await;
+            let leaders = cluster.leaders_in_current_term().await;
+            assert!(
+                leaders.len() <= 1,
+                "expected at most one leader in the current term, found {leaders:?}"
+            );
+            if !leaders.is_empty() {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("a leader is elected in the current term within 15s");
 }
 
 /// A proposal commits and its effect is visible on every node.
