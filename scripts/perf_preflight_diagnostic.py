@@ -709,6 +709,7 @@ def run_target(root, nonce):
     proc = observer = None
     overflow = False
     outputs_retained = False
+    monitor_failed = False
     target_end = None
     try:
         with (scratch / 'stdout.txt').open('xb') as out, (scratch / 'stderr.txt').open('xb') as err:
@@ -728,24 +729,34 @@ def run_target(root, nonce):
                 observer = Observer(proc.pid, deadline)
                 observer.sample()
                 event = threading.Event()
-                while proc.poll() is None and time.monotonic_ns() < deadline:
+                while True:
+                    if proc.poll() is not None:
+                        result['completion_observed_ns'] = time.monotonic_ns()
+                        break
+                    if time.monotonic_ns() >= deadline:
+                        try:
+                            proc.wait(timeout=max(0, (deadline - time.monotonic_ns()) / 1e9))
+                            result['completion_observed_ns'] = time.monotonic_ns()
+                        except subprocess.TimeoutExpired:
+                            result['timed_out'] = True
+                        break
                     if any(path.stat().st_size > FILE_LIMIT for path in (scratch / 'stdout.txt', scratch / 'stderr.txt')):
                         overflow = True
                         break
                     remaining = max(0, (deadline - time.monotonic_ns()) / 1e9)
                     event.wait(min(.1, remaining))
-                    if proc.poll() is None and time.monotonic_ns() < deadline:
+                    if proc.poll() is not None:
+                        result['completion_observed_ns'] = time.monotonic_ns()
+                        break
+                    if time.monotonic_ns() < deadline:
                         observer.sample()
                 if overflow:
                     result['error'] = 'retained output cap exceeded; transient allocation was not hard capped'
-                elif proc.poll() is None:
-                    # Preserve the exact remaining budget; never restart five seconds.
-                    try:
-                        proc.wait(timeout=max(0, (deadline - time.monotonic_ns()) / 1e9))
-                    except subprocess.TimeoutExpired:
-                        result['timed_out'] = True
-                        result['error'] = 'fixed five-second target deadline exceeded'
+                elif result['timed_out'] or result['completion_observed_ns'] > deadline:
+                    result['timed_out'] = True
+                    result['error'] = 'completion not observed within fixed five-second target deadline'
             except (OSError, ValueError, subprocess.SubprocessError) as error:
+                monitor_failed = True
                 result['error'] = type(error).__name__ + ': ' + str(error)[:512]
             finally:
                 if proc is not None:
@@ -833,8 +844,11 @@ def run_target(root, nonce):
                 result['evidence_complete'] = False
                 result['error'] = result['error'] or 'owned scratch disposal failed: ' + type(error).__name__
     result['target_succeeded'] = result['exit_code'] == 0 and not result['timed_out'] and not overflow
-    result['accepted'] = result['target_succeeded'] and result['evidence_complete'] and result['contained']
     result['finalized_ns'] = time.monotonic_ns()
+    if monitor_failed or result['finalized_ns'] >= result.get('finalize_deadline_ns', 0):
+        result['evidence_complete'] = False
+        result['error'] = result['error'] or 'finalization deadline exceeded'
+    result['accepted'] = result['target_succeeded'] and result['evidence_complete'] and result['contained']
     if evidence_bytes(root) + len(json.dumps(result).encode()) + 4096 > EVIDENCE_LIMIT:
         result['accepted'] = False
         result['evidence_complete'] = False

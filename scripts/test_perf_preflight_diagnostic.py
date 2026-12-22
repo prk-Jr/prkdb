@@ -862,6 +862,59 @@ class CollectorTests(unittest.TestCase):
         self.assertFalse(result['accepted'])
         self.assertFalse(result['evidence_complete'])
 
+    def observed_zero(self, fault):
+        clock = [0]
+        dispose = shutil.rmtree
+
+        def cleanup(path):
+            dispose(path)
+            if fault == 'disposal':
+                clock[0] += self.d.FINALIZE_NS + 1
+
+        class Process:
+            pid = 70000
+            def poll(self): return 0
+
+        class Observer:
+            complete = True
+            witnesses = {}
+            errors = []
+            snapshots = [{'valid': True}]
+            def __init__(self, pid, deadline): self.deadline = deadline
+            def finish(self, deadline): return []
+            def sample(self):
+                if fault == 'late':
+                    clock[0] = self.deadline + 1
+                if fault == 'monitor':
+                    raise OSError('monitor failed')
+
+        with (patch.object(self.d.time, 'monotonic_ns', lambda: clock[0]),
+              patch.object(self.d.subprocess, 'Popen', return_value=Process()),
+              patch.object(self.d, 'Observer', Observer),
+              patch.object(self.d.shutil, 'rmtree', cleanup),
+              patch.object(self.d, 'cleanup_owned', return_value={'contained': True})):
+            result = self.d.run_target(self.root, 'b' * 32)
+        self.assertEqual(result['exit_code'], 0)
+        return result
+
+    def test_observed_zero_on_time(self):
+        self.assertTrue(self.observed_zero(None)['accepted'])
+
+    def test_observed_zero_after_deadline(self):
+        result = self.observed_zero('late')
+        self.assertTrue(result['timed_out'])
+        self.assertFalse(result['accepted'])
+
+    def test_observed_zero_after_monitor_error(self):
+        result = self.observed_zero('monitor')
+        self.assertFalse(result['evidence_complete'])
+        self.assertFalse(result['accepted'])
+
+    def test_observed_zero_after_disposal_overrun(self):
+        result = self.observed_zero('disposal')
+        self.assertFalse(result['evidence_complete'])
+        self.assertFalse(result['accepted'])
+
     def test_actual_procfs_executable_exec_race_cannot_mix_path_and_inode(self):
         fake = self.base / 'fake-linux-procfs-exec-race'
         pid = 70000
