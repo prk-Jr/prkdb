@@ -862,6 +862,76 @@ class CollectorTests(unittest.TestCase):
         self.assertFalse(result['accepted'])
         self.assertFalse(result['evidence_complete'])
 
+    def test_actual_procfs_executable_exec_race_cannot_mix_path_and_inode(self):
+        fake = self.base / 'fake-linux-procfs-exec-race'
+        pid = 70000
+        directory = fake / str(pid)
+        directory.mkdir(parents=True)
+        fields = ['S', str(os.getpid()), str(pid), str(pid)] + ['0'] * 15 + ['987'] + ['0'] * 5
+        (directory / 'stat').write_text(str(pid) + ' (fixture) ' + ' '.join(fields))
+        (directory / 'status').write_text('Uid:\t%d\t%d\t%d\t%d\n' % ((os.getuid(),) * 4))
+        binary_a, binary_b = self.base / 'race-exe-A', self.base / 'race-exe-B'
+        binary_a.write_bytes(b'first-generation-fixture')
+        binary_b.write_bytes(b'second-generation-fixture')
+        executable = directory / 'exe'
+        executable.symlink_to(binary_a)
+        backend = self.d.Procfs(fake)
+        deadline = self.d.time.monotonic_ns() + 10**9
+        expected = backend.identity(pid, deadline)
+        links = []
+        real_readlink = os.readlink
+        def readlink(path):
+            path = Path(path)
+            links.append(path)
+            if path == executable:
+                # Old path-first implementation gets A, then opens generation B.
+                selected = real_readlink(executable)
+            else:
+                # Explicit fake Linux /proc/self/fd view; fstat uses the actual FD.
+                self.assertEqual(path.parent, fake / 'self' / 'fd')
+                info = os.fstat(int(path.name))
+                selected = str(binary_a if info.st_ino == binary_a.stat().st_ino else binary_b)
+            executable.unlink()
+            executable.symlink_to(binary_b)
+            return selected
+        with patch.object(self.d.os, 'readlink', side_effect=readlink), \
+             patch.object(self.d.os, 'read', wraps=os.read):
+            row = backend.executable(pid, expected, deadline)
+        self.assertIsNotNone(row)
+        self.addCleanup(os.close, row['fd'])
+        actual = os.fstat(row['fd'])
+        self.assertEqual(Path(row['link']).stat().st_ino, actual.st_ino,
+                         'executable pathname must identify the held inode, never a previous exec')
+        self.assertEqual(row['inode'], actual.st_ino)
+        self.assertEqual(links, [fake / 'self' / 'fd' / str(row['fd'])])
+        self.assertEqual(row['link_binding'], 'retained-descriptor')
+        self.assertFalse(backend.mandatory_failed)
+
+    def test_collect_post_source_failure_preserves_known_target_and_containment(self):
+        self.d.write_json(self.root / 'tooling-receipt.json', {})
+        raw = dict(accepted=True, target_succeeded=True, evidence_complete=True,
+                   contained=True, attribution_supported=False, exit_code=0,
+                   pid=70000, target_deadline_ns=12345, **self.d.FLAGS)
+        self.d.write_json(self.root / 'result.json', raw)
+        before = (self.root / 'result.json').read_bytes()
+        with patch.object(self.d.sys, 'platform', 'linux'), \
+             patch.object(self.d.os, 'geteuid', return_value=os.getuid()), \
+             patch.object(self.d, 'verify_tooling', side_effect=[None, ValueError('post-target source drift')]), \
+             patch.object(self.d, 'run_target', return_value=raw):
+            result = self.d.collect(self.base, self.root, 'b' * 32)
+        self.assertTrue(result['target_succeeded'])
+        self.assertTrue(result['contained'])
+        self.assertEqual(result['exit_code'], 0)
+        self.assertEqual(result['pid'], 70000)
+        self.assertFalse(result['accepted'])
+        self.assertFalse(result['evidence_complete'])
+        self.assertIn('post-target source drift', result['collection_error'])
+        self.assertEqual(result['collection_stage'], 'post-target-source-verification')
+        marker = json.loads((self.root / 'collection-failure.json').read_text())
+        self.assertEqual(marker, result)
+        self.assertEqual((self.root / 'result.json').read_bytes(), before)
+        self.assertTrue(raw['accepted'], 'known target result remains immutable')
+
 
 if __name__ == '__main__':
     unittest.main()

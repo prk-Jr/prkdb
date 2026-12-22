@@ -400,17 +400,22 @@ class Procfs:
         """Pin the inode, never the process. Revalidate PID around /proc/PID/exe open."""
         fd = None
         try:
+            require(same_identity(expected, self.identity(pid, deadline)), 'exe initial PID identity drift')
             self.attempt(deadline)
             path = self.root / str(pid) / 'exe'
-            link = os.readlink(path)
-            require(len(os.fsencode(link)) <= PROC_READ_LIMIT, 'exe link cap')
-            self.attempt(deadline)
             fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
             before = os.fstat(fd)
             require(stat.S_ISREG(before.st_mode), 'executable regular inode required')
+            # An exec preserves PID/starttime: reading /proc/PID/exe before this
+            # open could pair an old pathname with a new inode. The held FD's
+            # own link describes precisely the inode we retain, even after exec.
+            self.attempt(deadline)
+            link = os.readlink(self.root / 'self' / 'fd' / str(fd))
+            require(len(os.fsencode(link)) <= PROC_READ_LIMIT, 'exe link cap')
             require(same_identity(expected, self.identity(pid, deadline)), 'exe PID identity drift')
             require(time.monotonic_ns() < deadline, 'executable open deadline')
             return dict(fd=fd, pid=pid, starttime=expected['starttime'], link=link,
+                        link_binding='retained-descriptor',
                         device=before.st_dev, inode=before.st_ino, bytes=before.st_size,
                         mtime_ns=before.st_mtime_ns, ctime_ns=before.st_ctime_ns)
         except (OSError, ValueError) as error:
@@ -841,17 +846,31 @@ def run_target(root, nonce):
 def collect(repo, root, nonce):
     """Trusted fixed-command API; no arbitrary executable or environment override."""
     root = validate_root(root, nonce)
-    receipt = read_json(root / 'tooling-receipt.json')
+    result = None
+    stage = 'pre-target-source-verification'
     try:
+        receipt = read_json(root / 'tooling-receipt.json')
         require(sys.platform == 'linux' and os.geteuid() > 0 and os.getegid() >= 0,
                 'ordinary Linux effective UID/GID required')
         verify_tooling(repo, receipt)
+        stage = 'target-collection'
         result = run_target(root, nonce)
+        stage = 'post-target-source-verification'
         verify_tooling(repo, receipt)
         return result
     except (OSError, ValueError) as error:
-        failure = dict(accepted=False, target_succeeded=False, evidence_complete=False,
-                       contained=False, attribution_supported=False, error=str(error)[:512], **FLAGS)
+        if result is not None:
+            # Keep established child/containment outcomes and raw result.json.
+            # Source drift invalidates acceptance, not the observed exit status.
+            failure = dict(result)
+        else:
+            not_launched = stage == 'pre-target-source-verification'
+            failure = dict(target_succeeded=False, contained=not_launched,
+                           target_launched=False if not_launched else None,
+                           attribution_supported=False, error=str(error)[:512], **FLAGS)
+        failure.update(accepted=False, evidence_complete=False,
+                       collection_error=str(error)[:512], collection_stage=stage,
+                       source_verification_passed=False)
         path = root / 'collection-failure.json'
         if not path.exists():
             write_json(path, failure)
