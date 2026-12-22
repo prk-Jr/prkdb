@@ -14,7 +14,7 @@
 use crate::vfs::{OpenMode, Vfs, VfsFile};
 use crate::wal::config::{FrontRelease, SyncMode, WalConfig};
 use crate::wal::frame::{encode_frame, FrameKind, Lsn, MAX_PAYLOAD_LEN};
-use crate::wal::log_state::LogState;
+use crate::wal::log_state::{LogState, StateFile};
 use crate::wal::segment::{
     read_frame, scan_segment, scan_segment_flow, scan_segment_from, segment_file_name,
     write_segment_header, RecordLoc, ScanFlowVisitor, ScanVisitor, SegmentScan, SEGMENT_HEADER_LEN,
@@ -256,7 +256,7 @@ struct Shared {
     vfs: Arc<dyn Vfs>,
     /// The durable `LOG_STATE` as last written (or read at open). The mutex serialises
     /// its rewrites.
-    log_state: std::sync::Mutex<LogState>,
+    log_state: std::sync::Mutex<StateFile>,
     /// `log_state.deletes_compacted_through`, readable without the lock. Raised *before*
     /// the file is written and before any rename it covers, so a reader that checks it
     /// after scanning never misses a rewrite that could have dropped a delete it scanned
@@ -491,7 +491,8 @@ impl Wal {
             .collect();
         segment_lsns.sort_unstable();
 
-        let log_state = LogState::read(&*vfs, dir)?;
+        let mut state = StateFile::read(&*vfs, dir)?;
+        let log_state = state.log;
         // Stream offsets reserve the final LSN block for their terminal cursor.
         // Reject exhausted input before recovery can remove retention leftovers,
         // truncate a torn tail, or create a new active segment. Far from the bound,
@@ -591,6 +592,7 @@ impl Wal {
                         reason: "zero-length segment before the last one".to_string(),
                     });
                 }
+                state.check_recovery(dir, first_lsn)?;
                 write_segment_header(&*file, first_lsn)?;
                 file.sync_data()?;
                 segments.insert(first_lsn, SegmentHandle::new(file.clone()));
@@ -613,6 +615,7 @@ impl Wal {
 
             if let Some((offset, fault)) = scan.stopped {
                 if is_last {
+                    state.check_recovery(dir, scan.next_lsn)?;
                     tracing::warn!(
                         path = %path.display(),
                         offset,
@@ -637,6 +640,7 @@ impl Wal {
         }
 
         if segments.is_empty() {
+            state.check_recovery(dir, next_lsn)?;
             // First segment: created and made durable before `open` returns, in either
             // mode, so a power cut right after leaves a valid empty log.
             let path = dir.join(segment_file_name(next_lsn));
@@ -663,6 +667,9 @@ impl Wal {
         // is, so a real power loss right after `open` returns cannot lose it a second time.
         // Idempotent and cheap when the segment was already fully synced.
         active_file.sync_data()?;
+        // The boundary becomes durable only after its recovered prefix and
+        // before a Fast writer can reuse any LSN. This also covers Records.
+        state.begin(&*vfs, dir, next_lsn, opts.sync_mode == SyncMode::Fast)?;
         let write_pos = active_file.len()?;
         let active = ActiveSegment {
             first_lsn: active_first_lsn,
@@ -682,7 +689,7 @@ impl Wal {
             segments: RwLock::new(segments),
             removed_below: AtomicU64::new(0),
             vfs: vfs.clone(),
-            log_state: std::sync::Mutex::new(log_state),
+            log_state: std::sync::Mutex::new(state),
             deletes_compacted_through: AtomicU64::new(log_state.deletes_compacted_through),
             queued_bytes: AtomicUsize::new(0),
             last_progress_ms: AtomicU64::new(now_ms()),
@@ -1289,11 +1296,32 @@ impl Wal {
 
     /// The durable log state: where the log starts and the compaction floor.
     pub fn log_state(&self) -> LogState {
-        *self
-            .shared
+        self.shared
             .log_state
             .lock()
             .expect("log state lock poisoned")
+            .log
+    }
+
+    /// Persist alongside the last consumed LSN, scoped to this WAL directory.
+    pub fn session(&self) -> u64 {
+        self.shared
+            .log_state
+            .lock()
+            .expect("log state lock poisoned")
+            .session()
+    }
+
+    /// Whether a later restart dropped the cursor, even if its bytes were
+    /// reissued. A cursor from outside the known session range is unsafe.
+    pub fn cursor_diverged(&self, lsn: Lsn, session: u64) -> bool {
+        lsn > self.acked_lsn()
+            || self
+                .shared
+                .log_state
+                .lock()
+                .expect("log state lock poisoned")
+                .diverged(lsn, session)
     }
 
     /// The change-stream compaction floor: the highest LSN of a `Delete` compaction dropped
@@ -1314,7 +1342,7 @@ impl Wal {
             .log_state
             .lock()
             .expect("log state lock poisoned");
-        if lsn <= state.deletes_compacted_through {
+        if lsn <= state.log.deletes_compacted_through {
             return Ok(());
         }
         self.shared
@@ -1322,10 +1350,9 @@ impl Wal {
             .fetch_max(lsn, Ordering::AcqRel);
         let next = LogState {
             deletes_compacted_through: lsn,
-            ..*state
+            ..state.log
         };
-        next.write(&*self.shared.vfs, &self.shared.dir)?;
-        *state = next;
+        state.update_log(next, &*self.shared.vfs, &self.shared.dir)?;
         Ok(())
     }
 
@@ -1341,7 +1368,7 @@ impl Wal {
             .log_state
             .lock()
             .expect("log state lock poisoned");
-        if upto <= state.log_start {
+        if upto <= state.log.log_start {
             return Ok(());
         }
         let leading: Vec<Lsn> = {
@@ -1360,10 +1387,9 @@ impl Wal {
         }
         let next = LogState {
             log_start: upto,
-            ..*state
+            ..state.log
         };
-        next.write(&*self.shared.vfs, &self.shared.dir)?;
-        *state = next;
+        state.update_log(next, &*self.shared.vfs, &self.shared.dir)?;
         Ok(())
     }
 
@@ -1396,6 +1422,7 @@ impl Wal {
             .log_state
             .lock()
             .expect("log state lock poisoned")
+            .log
             .log_start;
         if upto > log_start {
             return Err(WalError::CompactionRefused(format!(
@@ -1712,9 +1739,23 @@ fn writer_body(
                     drain_after_poison(shared, rx);
                     return;
                 }
-                let final_result = if unsynced_since.is_some() {
-                    active.file.sync_data().map_err(WalError::Io)
+                // Only a synced Fast session may clear its dirty marker.
+                // Sync even an idle handle so a stale pre-crash writer cannot
+                // publish a close against a subsequent incarnation.
+                let final_result = if opts.sync_mode == SyncMode::Fast {
+                    active
+                        .file
+                        .sync_data()
+                        .map_err(WalError::Io)
+                        .and_then(|()| {
+                            shared
+                                .log_state
+                                .lock()
+                                .expect("log state lock poisoned")
+                                .finish(&**vfs, dir, last_written_lsn + 1)
+                        })
                 } else {
+                    debug_assert!(unsynced_since.is_none());
                     Ok(())
                 };
                 if final_result.is_ok() {

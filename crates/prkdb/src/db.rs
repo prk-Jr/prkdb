@@ -616,13 +616,44 @@ impl PrkDb {
         collection: &str,
         offset: u64,
     ) -> Result<Vec<prkdb_types::replication::Change>, Error> {
-        use prkdb_types::replication::Change;
-
         let changes = self
             .storage
             .get_changes_since(offset)
             .await
             .map_err(Error::Storage)?;
+        self.filter_collection_changes(collection, changes).await
+    }
+
+    /// Checked resume on a namespace-aware feed. The cursor covers the
+    /// whole scan, including changes filtered out for other collections.
+    pub async fn changes_in_collection_checked(
+        &self,
+        collection: &str,
+        cursor: prkdb_types::storage::ChangeCursor,
+    ) -> Result<
+        (
+            Vec<prkdb_types::replication::Change>,
+            prkdb_types::storage::ChangeCursor,
+        ),
+        Error,
+    > {
+        let (changes, next) = self
+            .storage
+            .get_changes_checked(cursor)
+            .await
+            .map_err(Error::Storage)?;
+        Ok((
+            self.filter_collection_changes(collection, changes).await?,
+            next,
+        ))
+    }
+
+    async fn filter_collection_changes(
+        &self,
+        collection: &str,
+        changes: Vec<prkdb_types::replication::Change>,
+    ) -> Result<Vec<prkdb_types::replication::Change>, Error> {
+        use prkdb_types::replication::Change;
         if collection.is_empty() {
             return Ok(changes);
         }

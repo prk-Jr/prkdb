@@ -7,6 +7,7 @@ use prkdb_metrics::storage::StorageMetrics;
 use prkdb_types::error::StorageError;
 use prkdb_types::replication::Change;
 use prkdb_types::snapshot::CompressionType;
+use prkdb_types::storage::ChangeCursor;
 use prkdb_types::storage::{StorageAdapter, WritePathHealth};
 
 use std::path::PathBuf;
@@ -475,6 +476,30 @@ impl StorageAdapter for CollectionPartitionedAdapter {
                 Change::Put { key, .. } | Change::Delete { key, .. } => key.starts_with(&prefix),
             })
             .collect())
+    }
+
+    async fn get_changes_checked(
+        &self,
+        cursor: ChangeCursor,
+    ) -> Result<(Vec<Change>, ChangeCursor), StorageError> {
+        self.inner.get_changes_checked(cursor).await
+    }
+
+    async fn changes_in_collection_checked(
+        &self,
+        collection: &str,
+        cursor: ChangeCursor,
+    ) -> Result<(Vec<Change>, ChangeCursor), StorageError> {
+        let (mut changes, next) = self.inner.get_changes_checked(cursor).await?;
+        if !collection.is_empty() {
+            if let Some(coll) = self.catalog.lookup(collection).await? {
+                let prefix = collection_prefix(&[], coll);
+                changes.retain(|change| change.key().starts_with(&prefix));
+            } else {
+                changes.clear();
+            }
+        }
+        Ok((changes, next))
     }
 
     async fn take_snapshot(

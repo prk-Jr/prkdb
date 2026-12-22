@@ -25,7 +25,8 @@ use std::path::Path;
 pub type EntryPoint = fn(&[u8]);
 
 /// Every entry point, by the name of its cargo-fuzz target and seed-corpus directory.
-pub const TARGETS: [(&str, EntryPoint); 13] = [
+pub const TARGETS: [(&str, EntryPoint); 14] = [
+    ("log_state_decode", log_state_decode),
     ("frame_decode", frame_decode),
     ("batch_decode", batch_decode),
     ("segment_scan", segment_scan),
@@ -337,4 +338,15 @@ pub fn consumer_position(data: &[u8]) {
             .expect("fuzz runtime")
     });
     let _ = runtime.block_on(decode_consumer_position(data));
+}
+
+/// Exercise both the on-disk CRC and the restart-history checks behind it.
+pub fn log_state_decode(data: &[u8]) {
+    use prkdb_core::wal::LogState;
+    let _ = LogState::decode(data);
+    if data.len() <= 4096 {
+        let mut sealed = data.to_vec();
+        fix_checkpoint_crc(&mut sealed);
+        let _ = LogState::decode(&sealed);
+    }
 }

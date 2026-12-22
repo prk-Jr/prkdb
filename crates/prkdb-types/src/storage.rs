@@ -7,6 +7,15 @@ use crate::error::StorageError;
 use crate::replication::Change;
 use async_trait::async_trait;
 
+/// Last completely consumed WAL frame and its restart session. Persist both
+/// values together and resume only against the original directory and feed.
+/// The default cursor rebuilds from an empty state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChangeCursor {
+    pub lsn: u64,
+    pub session: u64,
+}
+
 /// Whether an adapter's write path is still keeping the promises it has accepted.
 ///
 /// # Why this is not just a `bool`
@@ -252,6 +261,29 @@ pub trait StorageAdapter: Send + Sync + 'static {
     async fn get_changes_since(&self, _offset: u64) -> Result<Vec<Change>, StorageError> {
         Err(StorageError::BackendError(
             "get_changes_since not supported".into(),
+        ))
+    }
+
+    /// Read complete frames after a checked cursor. Persist the returned
+    /// cursor only after applying every change. On OffsetDiverged discard the
+    /// local view and rebuild. The legacy u64 API cannot detect reused LSNs.
+    async fn get_changes_checked(
+        &self,
+        _cursor: ChangeCursor,
+    ) -> Result<(Vec<Change>, ChangeCursor), StorageError> {
+        Err(StorageError::BackendError(
+            "checked change cursors not supported".into(),
+        ))
+    }
+
+    /// Checked collection feed. Adapters without this contract fail closed.
+    async fn changes_in_collection_checked(
+        &self,
+        _collection: &str,
+        _cursor: ChangeCursor,
+    ) -> Result<(Vec<Change>, ChangeCursor), StorageError> {
+        Err(StorageError::BackendError(
+            "checked collection cursors not supported".into(),
         ))
     }
 

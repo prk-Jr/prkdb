@@ -485,6 +485,7 @@ fn check_valid(target: &str, seeds: &[Vec<u8>]) -> Result<()> {
             "stream_manifest_parse" => {
                 prkdb::stream_log::manifest::StreamManifest::decode(seed).is_ok()
             }
+            "log_state_decode" => prkdb_core::wal::LogState::decode(seed).is_ok(),
             "checkpoint_load" => decode_checkpoint(seed).is_ok(),
             "snapshot_restore" => parse_snapshot(seed).is_ok(),
             "snapshot_entries" => {
@@ -577,6 +578,21 @@ async fn main() -> Result<()> {
     let real = real_files().await?;
     for (target, _) in TARGETS {
         let seeds = match target {
+            "log_state_decode" => {
+                let clean = prkdb_core::wal::LogState::default().encode();
+                let mut legacy = clean[..40].to_vec();
+                legacy[8..12].copy_from_slice(&1u32.to_le_bytes());
+                prkdb_verify::fuzz_entry::fix_checkpoint_crc(&mut legacy);
+                let mut dirty = clean.clone();
+                dirty[36..44].copy_from_slice(&0u64.to_le_bytes());
+                dirty[48..52].copy_from_slice(&2u32.to_le_bytes());
+                dirty.truncate(52);
+                dirty.extend_from_slice(&3u64.to_le_bytes());
+                dirty.extend_from_slice(&5u64.to_le_bytes());
+                dirty.extend_from_slice(&[0; 4]);
+                prkdb_verify::fuzz_entry::fix_checkpoint_crc(&mut dirty);
+                vec![legacy, clean, dirty]
+            }
             "frame_decode" => frame_seeds()?,
             "batch_decode" => batch_seeds()?,
             "segment_scan" => segment_seeds(&real)?,

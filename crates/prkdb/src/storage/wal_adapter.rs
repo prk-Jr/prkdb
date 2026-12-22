@@ -18,7 +18,7 @@ use prkdb_core::wal::{
 use prkdb_metrics::storage::StorageMetrics;
 use prkdb_types::error::StorageError;
 use prkdb_types::replication::Change;
-use prkdb_types::storage::{StorageAdapter, WritePathHealth};
+use prkdb_types::storage::{ChangeCursor, StorageAdapter, WritePathHealth};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -651,6 +651,65 @@ fn raft_key() -> Vec<u8> {
 }
 
 impl WalStorageAdapter {
+    /// Return the exact scan limit, including a trailing run of dropped
+    /// deletes. Never advance over an unreadable acknowledged frame.
+    fn scan_changes(&self, offset: Lsn) -> Result<(Vec<Change>, Lsn), StorageError> {
+        let below_floor = |floor: u64| offset != 0 && offset < floor;
+        let floor = self.inner.wal.deletes_compacted_through();
+        if below_floor(floor) {
+            return Err(StorageError::CompactedCursor {
+                cursor: offset,
+                floor,
+            });
+        }
+        let mut changes = Vec::new();
+        let cap = self.inner.wal.acked_lsn();
+        let mut visited = offset;
+        let _flow = self
+            .inner
+            .wal
+            .scan_from_loc_capped(
+                offset.saturating_add(1),
+                cap,
+                None,
+                &mut |loc, kind, payload| {
+                    // Elided frames advance the cursor even though they have no operations.
+                    visited = loc.lsn;
+                    if kind != FrameKind::Batch {
+                        return Ok(std::ops::ControlFlow::Continue(()));
+                    }
+                    for op in Batch::decode(payload)?.ops {
+                        changes.push(match op {
+                            BatchOp::Put { key, value } => Change::Put {
+                                key,
+                                value,
+                                version: loc.lsn,
+                            },
+                            BatchOp::Delete { key } => Change::Delete {
+                                key,
+                                version: loc.lsn,
+                            },
+                        });
+                    }
+                    Ok(std::ops::ControlFlow::Continue(()))
+                },
+            )
+            .map_err(wal_err)?;
+        let floor = self.inner.wal.deletes_compacted_through();
+        if below_floor(floor) {
+            return Err(StorageError::CompactedCursor {
+                cursor: offset,
+                floor,
+            });
+        }
+        if visited < cap && self.inner.wal.log_state().log_start <= cap {
+            return Err(StorageError::Corruption(format!(
+                "change scan ended at {visited} before acknowledged LSN {cap}"
+            )));
+        }
+        Ok((changes, cap))
+    }
+
     pub(crate) async fn acquire_transaction_write_guard(&self) -> OwnedRwLockWriteGuard<()> {
         self.inner.transaction_barrier.clone().write_owned().await
     }
@@ -1767,45 +1826,39 @@ impl StorageAdapter for WalStorageAdapter {
     ///   delete. The floor is checked again after the scan, since a compaction raises it
     ///   before renaming anything it covers.
     async fn get_changes_since(&self, offset: u64) -> Result<Vec<Change>, StorageError> {
-        let below_floor = |floor: u64| offset != 0 && offset < floor;
-        let floor = self.inner.wal.deletes_compacted_through();
-        if below_floor(floor) {
-            return Err(StorageError::CompactedCursor {
-                cursor: offset,
-                floor,
+        self.scan_changes(offset).map(|(changes, _)| changes)
+    }
+
+    async fn get_changes_checked(
+        &self,
+        cursor: ChangeCursor,
+    ) -> Result<(Vec<Change>, ChangeCursor), StorageError> {
+        let wal = &self.inner.wal;
+        if wal.cursor_diverged(cursor.lsn, cursor.session) {
+            return Err(StorageError::OffsetDiverged {
+                committed: cursor.lsn,
+                reason: format!(
+                    "change cursor from session {} is outside the surviving WAL prefix",
+                    cursor.session
+                ),
             });
         }
-        let mut changes = Vec::new();
-        self.inner
-            .wal
-            .scan_from(offset.saturating_add(1), &mut |loc, kind, payload| {
-                if kind != FrameKind::Batch {
-                    return Ok(());
-                }
-                for op in Batch::decode(payload)?.ops {
-                    changes.push(match op {
-                        BatchOp::Put { key, value } => Change::Put {
-                            key,
-                            value,
-                            version: loc.lsn,
-                        },
-                        BatchOp::Delete { key } => Change::Delete {
-                            key,
-                            version: loc.lsn,
-                        },
-                    });
-                }
-                Ok(())
-            })
-            .map_err(wal_err)?;
-        let floor = self.inner.wal.deletes_compacted_through();
-        if below_floor(floor) {
-            return Err(StorageError::CompactedCursor {
-                cursor: offset,
-                floor,
-            });
-        }
-        Ok(changes)
+        let (changes, lsn) = self.scan_changes(cursor.lsn)?;
+        Ok((
+            changes,
+            ChangeCursor {
+                lsn,
+                session: wal.session(),
+            },
+        ))
+    }
+
+    async fn changes_in_collection_checked(
+        &self,
+        _collection: &str,
+        cursor: ChangeCursor,
+    ) -> Result<(Vec<Change>, ChangeCursor), StorageError> {
+        self.get_changes_checked(cursor).await
     }
 
     /// Every live key in `[start, end)`, sorted by key, from the index.

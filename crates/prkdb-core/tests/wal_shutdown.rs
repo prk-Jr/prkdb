@@ -13,6 +13,7 @@ use std::time::Duration;
 enum Event {
     SyncEntered,
     SyncCompleted,
+    MarkerSynced,
     ShutdownReturned,
 }
 
@@ -24,12 +25,15 @@ struct SyncGate {
 #[derive(Default)]
 struct Probe {
     syncs: AtomicU64,
+    marker_syncs: AtomicU64,
     fail_sync: AtomicBool,
     gate: Mutex<Option<SyncGate>>,
+    marker_events: Mutex<Option<mpsc::Sender<Event>>>,
 }
 
 struct ProbeFile {
     inner: Arc<dyn VfsFile>,
+    marker: bool,
     probe: Arc<Probe>,
 }
 
@@ -47,6 +51,14 @@ impl VfsFile for ProbeFile {
         self.inner.len()
     }
     fn sync_data(&self) -> io::Result<()> {
+        if self.marker {
+            self.inner.sync_data()?;
+            self.probe.marker_syncs.fetch_add(1, Ordering::SeqCst);
+            if let Some(events) = self.probe.marker_events.lock().unwrap().as_ref() {
+                events.send(Event::MarkerSynced).unwrap();
+            }
+            return Ok(());
+        }
         self.probe.syncs.fetch_add(1, Ordering::SeqCst);
         if self.probe.fail_sync.load(Ordering::SeqCst) {
             return Err(io::Error::other("injected shutdown sync failure"));
@@ -67,9 +79,10 @@ impl VfsFile for ProbeFile {
 struct ProbeVfs(Arc<Probe>);
 
 impl ProbeVfs {
-    fn wrap(&self, inner: Arc<dyn VfsFile>) -> Arc<dyn VfsFile> {
+    fn wrap(&self, path: &Path, inner: Arc<dyn VfsFile>) -> Arc<dyn VfsFile> {
         Arc::new(ProbeFile {
             inner,
+            marker: path.ends_with(prkdb_core::wal::log_state::LOG_STATE_TMP_FILE),
             probe: self.0.clone(),
         })
     }
@@ -77,10 +90,10 @@ impl ProbeVfs {
 
 impl Vfs for ProbeVfs {
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Arc<dyn VfsFile>> {
-        Ok(self.wrap(StdVfs.open(path, mode)?))
+        Ok(self.wrap(path, StdVfs.open(path, mode)?))
     }
     fn create(&self, path: &Path) -> io::Result<Arc<dyn VfsFile>> {
-        Ok(self.wrap(StdVfs.create(path)?))
+        Ok(self.wrap(path, StdVfs.create(path)?))
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         StdVfs.rename(from, to)
@@ -126,6 +139,11 @@ fn acknowledged_unsynced_wal(dir: &Path, probe: &Arc<Probe>) -> Wal {
         &mut |_, _, _| Ok(()),
     )
     .unwrap();
+    assert_eq!(
+        probe.marker_syncs.load(Ordering::SeqCst),
+        1,
+        "dirty marker must be synced once"
+    );
     let before = probe.syncs.load(Ordering::SeqCst);
     let loc = wal
         .append_blocking(b"acknowledged Fast write".to_vec(), None)
@@ -143,8 +161,14 @@ fn assert_shutdown_waits_for_final_sync(explicit_close: bool) {
     let dir = tempfile::tempdir().unwrap();
     let probe = Arc::new(Probe::default());
     let wal = acknowledged_unsynced_wal(dir.path(), &probe);
+    assert_eq!(
+        probe.marker_syncs.load(Ordering::SeqCst),
+        1,
+        "dirty marker must be synced once"
+    );
     let before = probe.syncs.load(Ordering::SeqCst);
     let (events_tx, events_rx) = mpsc::channel();
+    *probe.marker_events.lock().unwrap() = Some(events_tx.clone());
     let (release_tx, release_rx) = mpsc::channel();
     *probe.gate.lock().unwrap() = Some(SyncGate {
         events: events_tx.clone(),
@@ -169,7 +193,15 @@ fn assert_shutdown_waits_for_final_sync(explicit_close: bool) {
     let remaining: Vec<_> = events_rx.try_iter().collect();
     assert_eq!(first, Event::SyncEntered, "shutdown skipped its final sync");
     assert!(matches!(premature_return, Err(mpsc::TryRecvError::Empty)));
-    assert_eq!(remaining, [Event::SyncCompleted, Event::ShutdownReturned]);
+    assert_eq!(
+        remaining,
+        [
+            Event::SyncCompleted,
+            Event::MarkerSynced,
+            Event::ShutdownReturned
+        ]
+    );
+    assert_eq!(probe.marker_syncs.load(Ordering::SeqCst), 2);
     assert_eq!(probe.syncs.load(Ordering::SeqCst), before + 1);
 }
 
@@ -188,6 +220,11 @@ fn close_returns_final_fast_sync_failure() {
     let dir = tempfile::tempdir().unwrap();
     let probe = Arc::new(Probe::default());
     let wal = acknowledged_unsynced_wal(dir.path(), &probe);
+    assert_eq!(
+        probe.marker_syncs.load(Ordering::SeqCst),
+        1,
+        "dirty marker must be synced once"
+    );
     let before = probe.syncs.load(Ordering::SeqCst);
     probe.fail_sync.store(true, Ordering::SeqCst);
     let err = wal
@@ -200,5 +237,10 @@ fn close_returns_final_fast_sync_failure() {
         }
         other => panic!("expected the injected final-sync I/O error, got {other:?}"),
     }
+    assert_eq!(
+        probe.marker_syncs.load(Ordering::SeqCst),
+        1,
+        "failed data sync must leave the dirty marker"
+    );
     assert_eq!(probe.syncs.load(Ordering::SeqCst), before + 1);
 }

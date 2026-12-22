@@ -424,3 +424,185 @@ async fn a_missing_first_segment_is_refused_after_compaction() {
         .expect("a lost first segment must refuse to open");
     assert!(err.to_string().contains("missing"), "{err}");
 }
+
+/// A cursor may be saved before a Fast write reaches disk. The same LSN and
+/// even the same bytes do not identify the same incarnation after a cut.
+#[tokio::test(flavor = "multi_thread")]
+async fn fast_power_loss_under_a_committed_cursor_is_detected() {
+    let fs = fresh();
+    let db = open(&fs, SyncMode::Fast);
+    db.put(b"k", b"stable").await.unwrap();
+    db.flush().await.unwrap();
+    let (_, stable) = db.get_changes_checked(Default::default()).await.unwrap();
+    db.put(b"k", b"lost").await.unwrap();
+    let (_, lost) = db.get_changes_checked(stable).await.unwrap();
+    assert!(lost.lsn > stable.lsn);
+    fs.power_loss(&mut ChaCha8Rng::seed_from_u64(1), Tear::None);
+    drop(db);
+
+    let db = open(&fs, SyncMode::Durable);
+    assert_eq!(db.get(b"k").await.unwrap().unwrap(), b"stable");
+    db.put(b"k", b"lost").await.unwrap();
+    let (changes, replacement) = db.get_changes_checked(stable).await.unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(lost.lsn, replacement.lsn);
+    assert_ne!(lost.session, replacement.session);
+    assert!(db.get_changes_since(lost.lsn).await.unwrap().is_empty());
+    assert!(matches!(
+        db.get_changes_checked(lost).await,
+        Err(StorageError::OffsetDiverged { .. })
+    ));
+    drop(db);
+    let db = open(&fs, SyncMode::Fast);
+    db.put(b"k", b"later").await.unwrap();
+    fs.power_loss(&mut ChaCha8Rng::seed_from_u64(2), Tear::None);
+    drop(db);
+    let db = open(&fs, SyncMode::Durable);
+    assert!(matches!(
+        db.get_changes_checked(lost).await,
+        Err(StorageError::OffsetDiverged { .. })
+    ));
+    assert!(db
+        .get_changes_checked(replacement)
+        .await
+        .unwrap()
+        .0
+        .is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_under_a_committed_cursor_is_not_divergence() {
+    let fs = fresh();
+    let db = open(&fs, SyncMode::Fast);
+    db.put(b"k", b"original").await.unwrap();
+    let (_, cursor) = db.get_changes_checked(Default::default()).await.unwrap();
+    for i in 0..180u8 {
+        db.put(b"k", &[i; 256]).await.unwrap();
+    }
+    db.flush().await.unwrap();
+    fs.power_loss(&mut ChaCha8Rng::seed_from_u64(3), Tear::None);
+    drop(db);
+    let db = open(&fs, SyncMode::Durable);
+    let report = db.compact().await.unwrap();
+    assert!(report.segments_rewritten > 0 || report.segments_removed > 0);
+    let (changes, next) = db.get_changes_checked(cursor).await.unwrap();
+    assert!(!changes.is_empty());
+    assert!(next.lsn > cursor.lsn);
+    assert_eq!(next.session, cursor.session + 1);
+}
+
+#[test]
+fn identical_records_at_a_reused_lsn_belong_to_different_sessions() {
+    use prkdb_core::wal::{
+        frame::FrameKind,
+        records::{Record, RecordBatch},
+        CompressionConfig, FrontRelease, Wal, WalOptions,
+    };
+    let fs = fresh();
+    let records = RecordBatch {
+        append_time_ms: 7,
+        records: vec![Record {
+            key: None,
+            value: b"same".to_vec(),
+            headers: vec![],
+        }],
+    }
+    .encode(&CompressionConfig::default())
+    .unwrap();
+    let open = || {
+        let opts = WalOptions {
+            append_kind: FrameKind::Records,
+            front_release: FrontRelease::Retention,
+            ..WalOptions::from_config(&config(SyncMode::Fast).wal)
+        };
+        Wal::open(
+            Arc::new(fs.clone()),
+            Path::new("/db"),
+            opts,
+            1,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap()
+        .0
+    };
+    let wal = open();
+    let session = wal.session();
+    let first = wal.append_blocking(records.clone(), None).unwrap();
+    fs.power_loss(&mut ChaCha8Rng::seed_from_u64(4), Tear::None);
+    drop(wal);
+    let wal = open();
+    let second = wal.append_blocking(records, None).unwrap();
+    assert_eq!(first.lsn, second.lsn);
+    assert!(wal.cursor_diverged(first.lsn, session));
+    assert!(!wal.cursor_diverged(second.lsn, wal.session()));
+    let next = wal.session();
+    wal.close().unwrap();
+    let wal = open();
+    assert_eq!(next, wal.session());
+    assert!(wal.cursor_diverged(first.lsn, session));
+}
+
+/// Simulate process death after recovery has renamed the marker for a
+/// Fast-to-Durable transition, but before it has synced the directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_reopen_persists_a_visible_boundary_before_refilling() {
+    let fs = fresh();
+    let db = open(&fs, SyncMode::Fast);
+    db.put(b"k", b"old").await.unwrap();
+    let (_, lost) = db.get_changes_checked(Default::default()).await.unwrap();
+    assert_eq!(lost.lsn, 1);
+    fs.power_loss(&mut ChaCha8Rng::seed_from_u64(8), Tear::None);
+    drop(db);
+
+    let dir = Path::new("/db/wal");
+    let mut state = prkdb_core::wal::LogState::default().encode();
+    state[48..52].copy_from_slice(&1u32.to_le_bytes());
+    state.truncate(52);
+    state.extend_from_slice(&1u64.to_le_bytes());
+    state.extend_from_slice(&crc32fast::hash(&state).to_le_bytes());
+    let tmp = dir.join("LOG_STATE.tmp");
+    let file = fs.create(&tmp).unwrap();
+    file.write_at(0, &state).unwrap();
+    file.sync_data().unwrap();
+    drop(file);
+    fs.rename(&tmp, &dir.join("LOG_STATE")).unwrap();
+
+    let db = open(&fs, SyncMode::Durable);
+    db.put(b"k", b"new").await.unwrap();
+    let (_, new) = db.get_changes_checked(Default::default()).await.unwrap();
+    assert_eq!(new.session, lost.session + 1);
+    fs.power_loss(&mut ChaCha8Rng::seed_from_u64(9), Tear::None);
+    drop(db);
+    let db = open(&fs, SyncMode::Durable);
+    assert_eq!(db.get(b"k").await.unwrap().unwrap(), b"new");
+    assert!(matches!(
+        db.get_changes_checked(lost).await,
+        Err(StorageError::OffsetDiverged { .. })
+    ));
+    assert!(db.get_changes_checked(new).await.unwrap().0.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rebuild_advances_through_elided_tail_frames() {
+    use rand::RngCore;
+    let fs = fresh();
+    let db = open(&fs, SyncMode::Fast);
+    db.put(b"survivor", b"stable").await.unwrap();
+    db.put(b"victim", b"gone").await.unwrap();
+    db.delete(b"victim").await.unwrap();
+    let (_, before) = db.get_changes_checked(Default::default()).await.unwrap();
+    let mut force_roll = vec![0u8; 20 * 1024];
+    ChaCha8Rng::seed_from_u64(42).fill_bytes(&mut force_roll);
+    db.put(b"lost", &force_roll).await.unwrap();
+    fs.power_loss(&mut ChaCha8Rng::seed_from_u64(10), Tear::None);
+    drop(db);
+    let db = open(&fs, SyncMode::Durable);
+    assert!(db.get(b"lost").await.unwrap().is_none());
+    let report = db.compact().await.unwrap();
+    assert!(report.segments_rewritten > 0);
+    assert_eq!(db.compaction_floor(), before.lsn);
+    let (changes, cursor) = db.get_changes_checked(Default::default()).await.unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(cursor.lsn, before.lsn);
+    assert!(db.get_changes_checked(cursor).await.unwrap().0.is_empty());
+}
