@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -178,6 +179,7 @@ class PackageTests(unittest.TestCase):
     def test_source_nonregular_oversize_and_links_refused(self):
         path = self.repo / PLAN
         for kind in ('link', 'fifo', 'oversize'):
+            self.output = self.base / ('preflight-' + os.urandom(16).hex())
             data = path.read_bytes()
             path.unlink()
             if kind == 'link':
@@ -213,12 +215,14 @@ class PackageTests(unittest.TestCase):
     def test_closure_duplicates_escaping_and_extra_paths_refused(self):
         for paths in (EXPECTED[:-1], EXPECTED + ('extra.py',),
                       EXPECTED[:-1] + (EXPECTED[0],), EXPECTED[:-1] + ('../escape',)):
+            self.output = self.base / ('preflight-' + os.urandom(16).hex())
             with self.subTest(paths=paths[-1]), patch.object(self.d, 'SOURCE_PATHS', paths):
                 with self.assertRaises(ValueError):
                     self.package()
 
     def test_historical_source_wrapper_type_refused(self):
         for value in (None, [], True):
+            self.output = self.base / ('preflight-' + os.urandom(16).hex())
             with self.subTest(value=value), patch.object(q, 'sources', return_value=value):
                 with self.assertRaises(ValueError):
                     self.package()
@@ -228,6 +232,7 @@ class PackageTests(unittest.TestCase):
         path = self.repo / PLAN
         data = path.read_bytes()
         for kind in ('link', 'fifo', 'hardlink', 'oversize'):
+            self.output = self.base / ('preflight-' + os.urandom(16).hex())
             path.unlink()
             if kind == 'link':
                 path.symlink_to(self.repo / SPEC)
@@ -275,6 +280,91 @@ class PackageTests(unittest.TestCase):
         self.output.chmod(0o755)
         with self.assertRaises(ValueError):
             self.d.validate_root(self.output, 'a' * 32)
+
+
+    def cli(self, command, *extra, expected=0):
+        argv = [sys.executable, '-B', 'scripts/perf_preflight_diagnostic.py', command,
+                '--repo', str(self.repo), '--root', str(self.output), '--nonce', 'a'*32, *extra]
+        env = dict(os.environ, GITHUB_OUTPUT=str(self.base / 'outputs'))
+        run = subprocess.run(argv, cwd=self.repo, capture_output=True, text=True, env=env, timeout=10)
+        self.assertEqual(run.returncode, expected, run.stderr)
+
+    def test_cli_partial_collection_inventory_and_exclusive_finalization(self):
+        self.cli('package')
+        self.assertTrue((self.output / 'tooling-receipt.json').exists())
+        (self.output / 'stdout.txt').touch()
+        self.cli('finalize', expected=1)
+        inventory = self.d.read_json(self.output / 'inventory.json')
+        self.assertFalse(inventory['accepted'])
+        self.assertEqual(inventory['files']['stdout.txt'], q.identity(b''))
+        self.assertFalse((self.output / 'result.json').exists())
+        self.assertEqual((self.base / 'outputs').read_text(), f'upload_root={self.output}\n')
+        self.assertEqual(set(inventory['files']), {str(p.relative_to(self.output))
+                         for p in self.output.rglob('*') if p.is_file() and p.name != 'inventory.json'})
+        self.cli('finalize', expected=1)
+        self.assertEqual(self.d.read_json(self.output / 'inventory.json'), inventory)
+        self.assertFalse(list(self.repo.rglob('*.pyc')))
+
+    def test_cli_rejects_overrides_and_unrelated_files(self):
+        self.cli('collect', '--command', 'invalid', expected=2)
+        self.cli('package')
+        (self.output / 'unrelated').write_text('unexpected')
+        self.cli('finalize', expected=1)
+        self.assertFalse((self.base / 'outputs').exists())
+
+    def test_cli_post_verification_failure_overrides_raw_success(self):
+        self.cli('package')
+        self.d.write_json(self.output / 'result.json', dict(accepted=True, **self.d.FLAGS))
+        self.d.write_json(self.output / 'collection-failure.json', dict(accepted=False))
+        self.cli('finalize', expected=1)
+        self.assertFalse(self.d.read_json(self.output / 'inventory.json')['accepted'])
+
+    def test_cli_interrupted_setup_before_binding(self):
+        args = ['package', '--repo', str(self.repo), '--root', str(self.output), '--nonce', 'a'*32]
+        with patch.object(self.d, 'bound_sources', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.d.main(args)
+        self.cli('finalize', expected=1)
+        inventory = self.d.read_json(self.output / 'inventory.json')
+        self.assertFalse(inventory['accepted'])
+        self.assertFalse(inventory['source_verified'])
+        self.assertIn('diagnostic-root.json', inventory['files'])
+        self.assertIn('upload_root=', (self.base / 'outputs').read_text())
+
+    def test_cli_dirty_setup_retains_failure(self):
+        (self.repo / PLAN).write_text('dirty')
+        self.cli('package', expected=1)
+        self.cli('finalize', expected=1)
+        inventory = self.d.read_json(self.output / 'inventory.json')
+        self.assertIn('package-failure.json', inventory['files'])
+        self.assertFalse(inventory['source_verified'])
+
+    def successful_collection(self):
+        self.cli('package')
+        result = dict(accepted=True, target_succeeded=True, evidence_complete=True,
+                      contained=True, **self.d.FLAGS)
+        for name in self.d.REQUIRED:
+            self.d.write_json(self.output / name, result if name == 'result.json' else {})
+        args = ['collect', '--repo', str(self.repo), '--root', str(self.output), '--nonce', 'a'*32]
+        with patch.object(self.d, 'collect', return_value=result):
+            self.assertEqual(self.d.main(args), 0)
+
+    def test_cli_complete_inventory(self):
+        self.successful_collection()
+        self.cli('finalize')
+        self.assertTrue(self.d.read_json(self.output / 'inventory.json')['accepted'])
+
+    def test_cli_observation_drift_before_finalization(self):
+        self.successful_collection()
+        (self.output / 'observation-00.json').write_text('changed')
+        self.cli('finalize', expected=1)
+        self.assertFalse(self.d.read_json(self.output / 'inventory.json')['accepted'])
+
+    def test_cli_collect_propagates_failure(self):
+        args = ['collect', '--repo', str(self.repo), '--root', str(self.output), '--nonce', 'a'*32]
+        with patch.object(self.d, 'collect', return_value={'accepted': False}) as collect:
+            self.assertEqual(self.d.main(args), 1)
+            collect.assert_called_once_with(self.repo, self.output, 'a'*32)
 
 
 class CollectorTests(unittest.TestCase):

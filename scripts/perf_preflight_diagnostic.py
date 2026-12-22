@@ -4,6 +4,7 @@
 Packaging never launches perf. The ordinary-Linux collect API runs one fixed
 version target; evidence cannot establish the historical host's cause.
 """
+import argparse
 import errno
 import hashlib
 import json
@@ -220,9 +221,9 @@ def package_tooling(repo, output):
     output, temp = root_location(output, nonce)
     require(not output.exists() and output != repo and repo not in output.parents
             and output not in repo.parents, 'fresh external output required')
-    git, files = bound_sources(repo)
     output.mkdir(mode=0o700)
     write_json(output / 'diagnostic-root.json', root_record(output, nonce, temp))
+    git, files = bound_sources(repo)
     for name in SOURCE_PATHS:
         data = read_regular(repo / name)
         require(identity(data) == files[name], 'source drift during packaging')
@@ -889,3 +890,101 @@ def collect(repo, root, nonce):
         if not path.exists():
             write_json(path, failure)
         return failure
+
+
+FAILURES = (OSError, ValueError, subprocess.SubprocessError)
+REQUIRED = {'command.json', 'host.json', 'launch-begin.json', 'launch-return.json',
+            'cleanup.json', 'observer.json', 'outputs.json', 'stdout.txt', 'stderr.txt',
+            'observation-00.json', 'result.json'}
+OPTIONAL = {'diagnostic-root.json', 'tooling-receipt.json', 'package-failure.json',
+            'collection-failure.json', 'collection-complete.json'}
+
+
+def inventory_files(root):
+    # validate_root bounds traversal and refuses links before any inventory reads.
+    allowed = REQUIRED | OPTIONAL | {'tooling/' + name for name in SOURCE_PATHS}
+    files = {}
+    observer_bytes = 0
+    for path in sorted(root.rglob('*')):
+        if path.is_dir():
+            continue
+        name = path.relative_to(root).as_posix()
+        sample = re.fullmatch(r'observation-(?:[0-5][0-9]|6[0-3])[.]json', name)
+        require(name in allowed or sample, 'unexpected evidence member: ' + name)
+        size = path.stat().st_size
+        if sample or name == 'observer.json':
+            observer_bytes += size
+        # Failed commands and interrupted writers may leave an empty regular file.
+        files[name] = q.identity(read_regular(path) if size else b'')
+    require(observer_bytes <= OBSERVER_LIMIT, 'observer inventory cap')
+    return files
+
+
+def finalize(repo, root, nonce):
+    root = validate_root(root, nonce)
+    files = inventory_files(root)
+    summary = dict(version=1, files=files, source_verified=False, accepted=False, **FLAGS)
+    try:
+        receipt = read_json(root / 'tooling-receipt.json')
+        require(isinstance(receipt, dict) and receipt.get('output') == str(root),
+                'receipt does not identify this root')
+        verify_tooling(repo, receipt)
+        summary['source_verified'] = True
+        require('collection-failure.json' not in files and 'package-failure.json' not in files,
+                'failed stage recorded')
+        require(REQUIRED <= files.keys(), 'incomplete evidence')
+        complete = read_json(root / 'collection-complete.json')
+        expected = {k: v for k, v in files.items() if k != 'collection-complete.json'}
+        require(complete == expected, 'collected evidence changed before finalization')
+        result = read_json(root / 'result.json')
+        require(isinstance(result, dict) and all(result.get(key) is True for key in
+                ('target_succeeded', 'contained', 'evidence_complete', 'accepted')),
+                'diagnostic did not pass')
+        summary['accepted'] = True
+    except FAILURES as error:
+        summary['error'] = str(error)[:512]
+    size = len(json.dumps(summary, sort_keys=True, indent=2, allow_nan=False).encode()) + 1
+    require(evidence_bytes(root) + size <= EVIDENCE_LIMIT, 'aggregate inventory cap')
+    write_json(root / 'inventory.json', summary)
+    # Only expose a bounded, validated path, even for a failed diagnostic.
+    if os.environ.get('GITHUB_OUTPUT'):
+        require(not any(c in str(root) for c in '\r\n*?[]!'), 'unsafe artifact path')
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
+            print(f'upload_root={root}', file=stream)
+    return summary['accepted']
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('command', choices=('package', 'collect', 'finalize'))
+    for option in ('repo', 'root', 'nonce'):
+        parser.add_argument('--' + option, required=True)
+    args = parser.parse_args(argv)
+    try:
+        root, _ = root_location(args.root, args.nonce)
+        repo = canonical(args.repo)
+        if args.command == 'package':
+            require(not root.exists() and repo not in root.parents and repo != root,
+                    'fresh external output required')
+            try:
+                package_tooling(repo, root)
+            except FAILURES as error:
+                validate_root(root, args.nonce)
+                write_json(root / 'package-failure.json', dict(error=str(error)[:512], **FLAGS))
+                raise
+            return 0
+        if args.command == 'collect':
+            result = collect(repo, root, args.nonce)
+            if result['accepted'] is not True:
+                return 1
+            validate_root(root, args.nonce)
+            write_json(root / 'collection-complete.json', inventory_files(root))
+            return 0
+        return 0 if finalize(repo, root, args.nonce) else 1
+    except FAILURES as error:
+        print(str(error)[:512], file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -2,7 +2,7 @@ name: Remediation Gate
 
 # Dispatched by the maintainer against a phase PR's head ref (spec §5, step 3).
 # Must exist on main to be dispatchable, which is why it ships in Phase 0.
-run-name: ${{ inputs.probe == 'stream-framed-qualification' && 'DIAGNOSTIC recorder-only qualification' || 'Remediation gate' }} — phase ${{ inputs.phase }} @ ${{ inputs.ref }}
+run-name: ${{ inputs.probe == 'stream-framed-qualification' && 'DIAGNOSTIC recorder-only qualification' || inputs.probe == 'perf-preflight-diagnostic' && 'DIAGNOSTIC startup' || 'Remediation gate' }} — phase ${{ inputs.phase }} @ ${{ inputs.ref }}
 
 on:
   workflow_dispatch:
@@ -19,7 +19,7 @@ on:
         description: Manual diagnostic probe (no database invocation)
         type: choice
         default: none
-        options: [none, stream-framed-qualification]
+        options: [none, stream-framed-qualification, perf-preflight-diagnostic]
 
 permissions:
   contents: read
@@ -57,7 +57,7 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: |
           sha="$(git rev-parse HEAD)"
-          if [ "$PROBE" = "stream-framed-qualification" ]; then
+          if [ "$PROBE" = "stream-framed-qualification" ] || [ "$PROBE" = "perf-preflight-diagnostic" ]; then
             [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "Exact lowercase 40-hex SHA required" >&2; exit 1; }
             [ "$REF" = "$sha" ] && [ "$WORKFLOW_SHA" = "$sha" ] || { echo "Workflow/source SHA mismatch" >&2; exit 1; }
             [ "$WORKFLOW_REF" = "$REPOSITORY/.github/workflows/remediation-gate.yml@$SELECTED_REF" ] || { echo "Workflow ref mismatch" >&2; exit 1; }
@@ -68,7 +68,7 @@ jobs:
 
   ledger-and-tests:
     name: Ledger and Tests
-    if: ${{ inputs.probe != 'stream-framed-qualification' }}
+    if: ${{ inputs.probe != 'stream-framed-qualification' && inputs.probe != 'perf-preflight-diagnostic' }}
     needs: resolve
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -97,7 +97,7 @@ jobs:
     # Phases 0 and 5 don't touch the storage/WAL path this harness exercises: phase 0
     # only stands the gate workflow up, and phase 5 is close-out. Every other phase
     # gate runs it.
-    if: ${{ inputs.probe != 'stream-framed-qualification' && inputs.phase != '0' && inputs.phase != '5' }}
+    if: ${{ inputs.probe != 'stream-framed-qualification' && inputs.probe != 'perf-preflight-diagnostic' && inputs.phase != '0' && inputs.phase != '5' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     # Ten shards, not because ten are needed to fit the time budget, but for headroom
@@ -144,7 +144,7 @@ jobs:
   # set still produces a red result instead of being skipped itself.
   harness-result:
     name: Harness result
-    if: ${{ always() && inputs.probe != 'stream-framed-qualification' }}
+    if: ${{ always() && inputs.probe != 'stream-framed-qualification' && inputs.probe != 'perf-preflight-diagnostic' }}
     needs: harness
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -304,6 +304,70 @@ jobs:
         with:
           name: stream-framed-controls-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.ROOT }}
+          if-no-files-found: error
+          retention-days: 30
+          include-hidden-files: true
+
+  perf-preflight-diagnostic:
+    name: DIAGNOSTIC startup (no database)
+    needs: resolve
+    if: ${{ inputs.probe == 'perf-preflight-diagnostic' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Start setup clock before checkout
+        timeout-minutes: 1
+        run: |
+          python3 -B - <<'PY'
+          import os, time, uuid
+          deadline = time.monotonic_ns() + 60_000_000_000
+          with open(os.environ['GITHUB_ENV'], 'a') as out:
+              out.write(f"SETUP_DEADLINE_NS={deadline}\nNONCE={uuid.uuid4().hex}\n")
+          PY
+      - uses: actions/checkout@v4
+        timeout-minutes: 1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - name: Verify collector and package within remaining setup budget
+        id: setup
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          remaining="$(python3 -B -c 'import os,time; print((int(os.environ["SETUP_DEADLINE_NS"]) - time.monotonic_ns()) // 1000000)')"
+          (( remaining > 0 ))
+          printf -v budget '%d.%03ds' "$(( remaining / 1000 ))" "$(( remaining % 1000 ))"
+          timeout --signal=KILL "$budget" bash -euo pipefail <<'SETUP'
+            expected="$(git show HEAD:scripts/perf_preflight_diagnostic.py | sha256sum)"
+            actual="$(sha256sum scripts/perf_preflight_diagnostic.py)"
+            echo "$actual"
+            [[ "${actual%% *}" == "${expected%% *}" ]]
+            echo "verified=true" >> "$GITHUB_OUTPUT"
+            exec python3 -B scripts/perf_preflight_diagnostic.py package --repo "$GITHUB_WORKSPACE" --root "$RUNNER_TEMP/preflight-$NONCE" --nonce "$NONCE"
+          SETUP
+          python3 -B -c 'import os,time,sys; sys.exit(time.monotonic_ns() >= int(os.environ["SETUP_DEADLINE_NS"]))'
+      - name: Collect one startup observation
+        timeout-minutes: 1
+        run: |
+          timeout --signal=KILL 30s python3 -B scripts/perf_preflight_diagnostic.py collect --repo "$GITHUB_WORKSPACE" --root "$RUNNER_TEMP/preflight-$NONCE" --nonce "$NONCE"
+      - name: Finalize evidence even after failed collection
+        id: finalize
+        if: always()
+        timeout-minutes: 1
+        env:
+          VERIFIED: ${{ steps.setup.outputs.verified }}
+        run: |
+          test "$VERIFIED" = true
+          timeout --signal=KILL 30s python3 -B scripts/perf_preflight_diagnostic.py finalize --repo "$GITHUB_WORKSPACE" --root "$RUNNER_TEMP/preflight-$NONCE" --nonce "$NONCE"
+      - name: Upload validated evidence including failure receipts
+        if: ${{ always() && steps.finalize.outputs.upload_root != '' }}
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 2
+        with:
+          name: perf-preflight-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.finalize.outputs.upload_root }}
           if-no-files-found: error
           retention-days: 30
           include-hidden-files: true

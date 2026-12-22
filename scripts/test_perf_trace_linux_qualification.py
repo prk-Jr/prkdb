@@ -3,6 +3,7 @@ import copy
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import ast
@@ -715,7 +716,7 @@ class QualificationTests(unittest.TestCase):
         workflow = (REPO / '.github/workflows/remediation-gate.yml').read_text()
         lines = workflow.splitlines()
         for index, line in enumerate(lines):
-            if line.strip() == "python3 - <<'PY'":
+            if line.strip() in ("python3 - <<'PY'", "python3 -B - <<'PY'"):
                 indent = len(line)-len(line.lstrip())
                 end = next(i for i in range(index+1, len(lines)) if lines[i].strip() == 'PY')
                 ast.parse('\n'.join(value[indent:] for value in lines[index+1:end]))
@@ -724,21 +725,86 @@ class QualificationTests(unittest.TestCase):
         script = '\n'.join(line[10:] for line in lines[begin:end])
         gitroot = Path(os.environ.get('GITHUB_WORKSPACE', str(REPO)))
         head = subprocess.check_output(['git', '-C', str(gitroot), 'rev-parse', 'HEAD'], text=True).strip()
-        for probe, ref, workflow_sha, accepted in [('none', 'branch', 'irrelevant', True), ('stream-framed-qualification', head, head, True), ('stream-framed-qualification', 'branch', head, False), ('stream-framed-qualification', head, 'a'*40, False)]:
+        cases = [('none', 'branch', 'irrelevant', True, True)]
+        for probe in ('stream-framed-qualification', 'perf-preflight-diagnostic'):
+            cases.extend([(probe, head, head, True, True),
+                          (probe, 'branch', head, True, False),
+                          (probe, 'a'*40, head, True, False),
+                          (probe, head.upper(), head, True, False),
+                          (probe, head, 'a'*40, True, False),
+                          (probe, head, head, False, False)])
+        for probe, ref, workflow_sha, matching_ref, accepted in cases:
             env = dict(os.environ, PROBE=probe, REF=ref, WORKFLOW_SHA=workflow_sha, PHASE='2', SELECTED_REF='refs/heads/probe', REPOSITORY='owner/repo', WORKFLOW_REF='owner/repo/.github/workflows/remediation-gate.yml@refs/heads/probe', GITHUB_OUTPUT=str(self.base/'out'), GITHUB_STEP_SUMMARY=str(self.base/'summary'))
+            if not matching_ref:
+                env['WORKFLOW_REF'] += '-other'
             result = subprocess.run(['bash', '-e', '-c', script], cwd=gitroot, env=env, capture_output=True, text=True, timeout=5)
-            self.assertEqual(result.returncode == 0, accepted, result.stderr)
+            self.assertEqual(result.returncode == 0, accepted, (probe, ref, workflow_sha, matching_ref, result.stderr))
         self.assertEqual(workflow.count(' qualify-recorders --output '), 1)
-        self.assertIn("if: ${{ always() && inputs.probe != 'stream-framed-qualification' }}", workflow)
+        self.assertIn("if: ${{ always() && inputs.probe != 'stream-framed-qualification' && inputs.probe != 'perf-preflight-diagnostic' }}", workflow)
         self.assertIn("needs: [resolve, stream-framed-recorders]", workflow)
         self.assertIn("needs.resolve.result == 'success'", workflow)
         probes = workflow[workflow.index('  stream-framed-recorders:'):]
         for forbidden in ('cargo ', ' restore ', 'download-artifact', 'apt-get', 'secrets.'):
             self.assertNotIn(forbidden, probes)
-        self.assertEqual(probes.count('runs-on: ubuntu-24.04'), 2)
-        self.assertEqual(probes.count('if-no-files-found: error'), 2)
-        self.assertEqual(probes.count('retention-days: 30'), 2)
-        self.assertEqual(probes.count('persist-credentials: false'), 2)
+        original, diagnostic = probes.split('  perf-preflight-diagnostic:\n')
+        recorders, controls = original.split('  stream-framed-controls:\n')
+        for job, minutes, upload in ((recorders, 35, 8), (controls, 10, 5), (diagnostic, 5, 2)):
+            self.assertIn(f'\n    timeout-minutes: {minutes}\n', job)
+            self.assertIn(f'uses: actions/upload-artifact@v4\n        timeout-minutes: {upload}\n', job)
+        for contract in ('runs-on: ubuntu-24.04', 'if-no-files-found: error', 'retention-days: 30',
+                         'persist-credentials: false', 'include-hidden-files: true', 'actions/upload-artifact@v4'):
+            self.assertEqual(original.count(contract), 2)
+            self.assertEqual(probes.count(contract), 3)
+            for job in (recorders, controls, diagnostic):
+                self.assertEqual(job.count(contract), 1)
+
+    def test_workflow_probe_graph_and_harness_results(self):
+        workflow = (REPO / '.github/workflows/remediation-gate.yml').read_text()
+        self.assertIn('default: none\n        options: [none, stream-framed-qualification, perf-preflight-diagnostic]', workflow)
+        self.assertIn('permissions:\n  contents: read\n', workflow)
+        names = re.findall(r'^  ([a-z-]+):$', workflow, re.M)
+        self.assertEqual(names, ['resolve', 'ledger-and-tests', 'harness', 'harness-result',
+                                 'stream-framed-recorders', 'stream-framed-controls', 'perf-preflight-diagnostic'])
+        jobs = dict(zip(names, re.split(r'^  [a-z-]+:$', workflow, flags=re.M)[1:], strict=True))
+        ordinary = "inputs.probe != 'stream-framed-qualification' && inputs.probe != 'perf-preflight-diagnostic'"
+        recorder = "inputs.probe == 'stream-framed-qualification'"
+        guards = [None, ordinary, ordinary + " && inputs.phase != '0' && inputs.phase != '5'",
+                  'always() && ' + ordinary, recorder,
+                  "always() && " + recorder + " && needs.resolve.result == 'success'",
+                  "inputs.probe == 'perf-preflight-diagnostic'"]
+        for name, guard in zip(names, guards, strict=True):
+            self.assertEqual(re.findall(r'^    if: (.+)$', jobs[name], re.M),
+                             [] if guard is None else ['${{ ' + guard + ' }}'], name)
+        script = jobs['harness-result'].split('        run: |\n')[1]
+        for phase in '012345':
+            for result in ('success', 'skipped', 'failure', 'cancelled'):
+                env = dict(os.environ, RESULT=result, PHASE=phase, GITHUB_STEP_SUMMARY=str(self.base/'summary'))
+                run = subprocess.run(['bash', '-e', '-c', script], env=env, capture_output=True, timeout=5)
+                accepted = result == 'success' or (result == 'skipped' and phase in '05')
+                self.assertEqual(run.returncode, 0 if accepted else 1, (phase, result, run.stderr))
+
+    def test_workflow_preflight_limits_and_upload(self):
+        workflow = (REPO / '.github/workflows/remediation-gate.yml').read_text()
+        job = workflow.split('  perf-preflight-diagnostic:\n')[-1]
+        self.assertIn('    needs: resolve\n', job)
+        self.assertIn("PYTHONDONTWRITEBYTECODE: '1'", job)
+        self.assertIn('ref: ${{ needs.resolve.outputs.sha }}\n          persist-credentials: false', job)
+        self.assertEqual(re.findall(r'uses: (.+)', job), ['actions/checkout@v4', 'actions/upload-artifact@v4'])
+        for forbidden in ('sudo', 'sysctl', 'perf ', 'continue-on-error', 'restore', 'secrets.', 'install', 'cargo'):
+            self.assertNotIn(forbidden, job)
+        self.assertLess(job.index('time.monotonic_ns() + 60_000_000_000'), job.index('actions/checkout'))
+        self.assertLess(job.index('sha256sum scripts/perf_preflight_diagnostic.py'), job.index('diagnostic.py package'))
+        self.assertIn('git show HEAD:scripts/perf_preflight_diagnostic.py | sha256sum', job)
+        self.assertEqual(job.count('python3 -B scripts/perf_preflight_diagnostic.py '), 3)
+        args = ' --repo "$GITHUB_WORKSPACE" --root "$RUNNER_TEMP/preflight-$NONCE" --nonce "$NONCE"'
+        for action in ('package', 'collect', 'finalize'):
+            prefix = '' if action == 'package' else 'timeout --signal=KILL 30s '
+            self.assertIn(prefix + 'python3 -B scripts/perf_preflight_diagnostic.py ' + action + args + '\n', job)
+        self.assertEqual(job.count('        timeout-minutes: 1\n'), 5)
+        self.assertIn('id: finalize\n        if: always()', job)
+        self.assertIn("if: ${{ always() && steps.finalize.outputs.upload_root != '' }}", job)
+        self.assertIn('path: ${{ steps.finalize.outputs.upload_root }}', job)
+        self.assertIn('name: perf-preflight-${{ github.run_id }}-${{ github.run_attempt }}', job)
 
 
 if __name__ == '__main__':
