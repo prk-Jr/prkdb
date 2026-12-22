@@ -858,7 +858,7 @@ def collect(repo, root, nonce):
         stage = 'post-target-source-verification'
         verify_tooling(repo, receipt)
         return result
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         if result is not None:
             # Keep established child/containment outcomes and raw result.json.
             # Source drift invalidates acceptance, not the observed exit status.

@@ -908,6 +908,12 @@ class CollectorTests(unittest.TestCase):
         self.assertFalse(backend.mandatory_failed)
 
     def test_collect_post_source_failure_preserves_known_target_and_containment(self):
+        self.check_post_failure(ValueError('post-target source drift'))
+
+    def test_post_target_git_timeout_preserves_failure_receipt(self):
+        self.check_post_failure(subprocess.TimeoutExpired(['git', 'status'], 10))
+
+    def check_post_failure(self, error):
         self.d.write_json(self.root / 'tooling-receipt.json', {})
         raw = dict(accepted=True, target_succeeded=True, evidence_complete=True,
                    contained=True, attribution_supported=False, exit_code=0,
@@ -916,7 +922,7 @@ class CollectorTests(unittest.TestCase):
         before = (self.root / 'result.json').read_bytes()
         with patch.object(self.d.sys, 'platform', 'linux'), \
              patch.object(self.d.os, 'geteuid', return_value=os.getuid()), \
-             patch.object(self.d, 'verify_tooling', side_effect=[None, ValueError('post-target source drift')]), \
+             patch.object(self.d, 'verify_tooling', side_effect=[None, error]), \
              patch.object(self.d, 'run_target', return_value=raw):
             result = self.d.collect(self.base, self.root, 'b' * 32)
         self.assertTrue(result['target_succeeded'])
@@ -925,7 +931,7 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(result['pid'], 70000)
         self.assertFalse(result['accepted'])
         self.assertFalse(result['evidence_complete'])
-        self.assertIn('post-target source drift', result['collection_error'])
+        self.assertIn(str(error), result['collection_error'])
         self.assertEqual(result['collection_stage'], 'post-target-source-verification')
         marker = json.loads((self.root / 'collection-failure.json').read_text())
         self.assertEqual(marker, result)
