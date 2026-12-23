@@ -1,0 +1,116 @@
+name: Bounded Durable stream diagnostic
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Reviewed commit SHA
+        required: true
+      manifest:
+        description: SHA-256 of reviewed manifest including final newline
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: stream-durable-dedicated
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    if: github.ref == 'refs/heads/wip-2.15b.6-pair' && github.sha == inputs.revision && github.run_attempt == '1'
+    environment: stream-durable-review
+    runs-on:
+      group: stream-durable-isolated
+      labels: linux
+    timeout-minutes: 60
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      TOKIO_WORKER_THREADS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_OFFLINE: 'true'
+      EXPECTED_MANIFEST: ${{ inputs.manifest }}
+    steps:
+      - name: Allocate fresh roots and start wall clock
+        run: |
+          python3 - <<'PY'
+          import os, time, uuid
+          with open(os.environ['GITHUB_ENV'], 'a') as out:
+              print('START_NS=' + str(time.monotonic_ns()), file=out)
+              for key in ('QUAL', 'CTRL', 'EVIDENCE'):
+                  nonce = uuid.uuid4().hex
+                  print(key + '_NONCE=' + nonce, file=out)
+                  print(key + '=' + os.environ['RUNNER_TEMP'] + '/qualification-' + nonce, file=out)
+          PY
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          ref: 355fe9af70fda10a85b99caec37448175fac7317
+          path: tools
+          persist-credentials: false
+      - name: Validate reviewed inputs and recorder tools
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git -C source status --porcelain)"
+          test "$(git -C tools rev-parse HEAD)" = 355fe9af70fda10a85b99caec37448175fac7317
+          mkdir -m 700 "$EVIDENCE"
+          python3 -B source/scripts/stream_durable_pair.py manifest > "$EVIDENCE/review.json"
+          test "$(sha256sum "$EVIDENCE/review.json" | cut -d ' ' -f1)" = "$EXPECTED_MANIFEST"
+          python3 -B tools/scripts/perf_trace_linux_qualification.py package --repo "$PWD/tools" --output "$QUAL" --nonce "$QUAL_NONCE"
+          GITHUB_WORKSPACE="$PWD/tools" PYTHONPATH="$QUAL/tooling/scripts" python3 -B -m unittest test_stream_durable_diagnostic test_stream_durable_restore test_wal_descriptor_diagnostic test_wal_stall_diagnostic test_wal_trace_qualification test_perf_trace_format test_perf_trace_records test_perf_trace_decode test_perf_trace_integration test_perf_trace_linux_qualification > "$QUAL/preparation.stdout.txt" 2> "$QUAL/preparation.stderr.txt"
+          python3 -c 'import time,os,sys; sys.exit(time.monotonic_ns()-int(os.environ["START_NS"]) > 180*10**9)'
+      - name: Qualify CPU syscall and scheduler chains once
+        timeout-minutes: 22
+        run: |
+          python3 -B "$QUAL/tooling/scripts/stream_durable_diagnostic.py" qualify-recorders --output "$QUAL/recorders" > "$QUAL/native.stdout.txt" 2> "$QUAL/native.stderr.txt"
+      - name: Reconcile recorder evidence
+        timeout-minutes: 1
+        run: |
+          python3 -B tools/scripts/perf_trace_linux_qualification.py check-recorders --repo "$PWD/tools" --root "$QUAL" --nonce "$QUAL_NONCE"
+      - name: Finalize QUAL prefix
+        if: always() && env.QUAL != ''
+        timeout-minutes: 1
+        run: |
+          if test -f "$QUAL/control-root.json"; then
+            python3 -B tools/scripts/perf_trace_linux_qualification.py rescue-upload --root "$QUAL" --nonce "$QUAL_NONCE"
+          fi
+      - name: Prepare fresh control root
+        timeout-minutes: 2
+        run: |
+          python3 -B tools/scripts/perf_trace_linux_qualification.py package --repo "$PWD/tools" --output "$CTRL" --nonce "$CTRL_NONCE"
+      - name: Require all three real control proofs
+        timeout-minutes: 2
+        run: |
+          python3 -B tools/scripts/perf_trace_linux_qualification.py controls --repo "$PWD/tools" --root "$CTRL" --nonce "$CTRL_NONCE" > "$CTRL/controls.stdout.txt" 2> "$CTRL/controls.stderr.txt"
+      - name: Finalize CTRL prefix
+        if: always() && env.CTRL != ''
+        timeout-minutes: 1
+        run: |
+          if test -f "$CTRL/control-root.json"; then
+            python3 -B tools/scripts/perf_trace_linux_qualification.py rescue-upload --root "$CTRL" --nonce "$CTRL_NONCE"
+          fi
+      - name: Execute exactly one reviewed schedule
+        run: |
+          cd source
+          export CARGO_TARGET_DIR="$PWD/target"
+          python3 -B scripts/stream_durable_pair.py run > "$EVIDENCE/pair.stdout.txt" 2> "$EVIDENCE/pair.stderr.txt"
+      - uses: actions/upload-artifact@v4
+        if: always() && env.EVIDENCE != '' && env.CTRL != '' && env.QUAL != ''
+        timeout-minutes: 4
+        with:
+          name: stream-durable-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 30
+          include-hidden-files: true
+          path: |
+            ${{ env.QUAL }}
+            ${{ env.CTRL }}
+            ${{ env.EVIDENCE }}
+            !${{ env.EVIDENCE }}/builds/*/src/**
+            !${{ env.EVIDENCE }}/builds/*/target/**
+            !${{ env.EVIDENCE }}/pairs/runtime/**

@@ -1,0 +1,293 @@
+diff --git a/crates/prkdb/benches/wal_write_path.rs b/crates/prkdb/benches/wal_write_path.rs
+--- a/crates/prkdb/benches/wal_write_path.rs
++++ b/crates/prkdb/benches/wal_write_path.rs
+@@ -53,6 +53,7 @@
+ use prkdb::storage::WalStorageAdapter;
+ use prkdb::stream_log::{ReadLimits, Record, RetentionPolicy, StartAt, StreamLog};
+ use prkdb_core::vfs::{StdVfs, Vfs};
++use prkdb_core::wal::log::diagnostic;
+ use prkdb_core::wal::batch::{Batch, BatchOp};
+ use prkdb_core::wal::{CompressionConfig, SyncMode, Wal, WalConfig, WalOptions};
+ use prkdb_types::storage::StorageAdapter;
+@@ -107,7 +108,10 @@
+                 *pos += rec.len();
+             }
+             Target::Wal(wal) => {
+-                wal.append(encode_put(key, value), None)
++                diagnostic::mark("encode_start");
++                let payload = encode_put(key, value);
++                diagnostic::mark("encode_end");
++                wal.append(payload, None)
+                     .await
+                     .expect("wal append");
+             }
+@@ -164,10 +168,14 @@
+                 if t0 >= window.end {
+                     break;
+                 }
++                diagnostic::begin(window.measures(t0));
+                 let k = key_space.map_or(i, |n| i % n);
+                 let key = format!("w{w:03}_k{k:012}").into_bytes();
+                 i += 1;
+                 target.put(key, &value).await;
++                diagnostic::mark("end");
++                let latency_ns = ns(t0.elapsed());
++                diagnostic::finish(latency_ns);
+                 if window.measures(t0) {
+-                    lat.push(ns(t0.elapsed()));
++                    lat.push(latency_ns);
+                 }
+@@ -572,6 +580,7 @@
+     assert_eq!(warmup, Duration::from_millis(1000));
+     assert_eq!(measure, Duration::from_millis(3000));
+     assert_eq!(reps, 1);
++    diagnostic::prepare();
+     let rt = tokio::runtime::Builder::new_multi_thread()
+         .worker_threads(4)
+         .enable_all()
+@@ -675,6 +684,7 @@
+                         drop(target);
+                         r
+                     });
++                    diagnostic::stream_durable_flush(&dir, r.ops);
+                     print_row(&r);
+                     let _ = std::fs::remove_dir_all(&dir);
+                 }
+@@ -713,6 +723,7 @@
+                             )
+                             .await
+                         });
++                        diagnostic::stream_durable_flush(&dir, r.ops);
+                         print_stream_row(
+                             &r,
+                             StreamCounts {
+diff --git a/crates/prkdb-core/src/wal/log.rs b/crates/prkdb-core/src/wal/log.rs
+--- a/crates/prkdb-core/src/wal/log.rs
++++ b/crates/prkdb-core/src/wal/log.rs
+@@ -416,10 +416,145 @@
+     type Output = Result<RecordLoc, WalError>;
+     fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+         match std::pin::Pin::new(&mut self.rx).poll(cx) {
+-            Poll::Ready(Ok(r)) => Poll::Ready(r),
++            Poll::Ready(Ok(r)) => {
++                diagnostic::mark("resume");
++                Poll::Ready(r)
++            }
+             Poll::Ready(Err(_)) => Poll::Ready(Err(WalError::Closed)),
+             Poll::Pending => Poll::Pending,
+         }
++    }
++}
++
++/// Diagnostic overlay only. A single task awaits each acknowledgement before
++/// beginning the next operation. No concurrent append or batching is permitted.
++pub mod diagnostic {
++    use super::{segment_file_name, SEGMENT_HEADER_LEN};
++    use std::io::Write;
++    use std::os::unix::fs::MetadataExt;
++    use std::path::Path;
++    use std::sync::Mutex;
++
++    struct Event {
++        stage: &'static str,
++        ns: u64,
++        tid: i64,
++    }
++
++    struct Operation {
++        first: usize,
++        measured: bool,
++        latency_ns: Option<u64>,
++        frame: Option<(u64, u64, u64, usize)>,
++    }
++
++    static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
++    static OPS: Mutex<Vec<Operation>> = Mutex::new(Vec::new());
++
++    #[cfg(target_os = "linux")]
++    fn tid() -> i64 {
++        thread_local! {
++            // SAFETY: gettid takes no arguments. The bench never forks.
++            static ID: i64 = unsafe { libc::syscall(libc::SYS_gettid) as i64 };
++        }
++        ID.with(|id| *id)
++    }
++
++    #[cfg(not(target_os = "linux"))]
++    fn tid() -> i64 {
++        panic!("Linux required for stream diagnostics")
++    }
++
++    pub fn prepare() {
++        EVENTS.lock().unwrap().reserve(14 * 65536);
++        OPS.lock().unwrap().reserve(65536);
++    }
++
++    pub fn mark(stage: &'static str) {
++        let mut t = libc::timespec {
++            tv_sec: 0,
++            tv_nsec: 0,
++        };
++        // SAFETY: clock_gettime receives a valid, writable timespec.
++        assert_eq!(
++            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) },
++            0
++        );
++        let ns = t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64;
++        let tid = tid();
++        EVENTS.lock().unwrap().push(Event { stage, ns, tid });
++    }
++
++    pub fn begin(measured: bool) {
++        mark("begin");
++        let first = EVENTS.lock().unwrap().len() - 1;
++        OPS.lock().unwrap().push(Operation {
++            first,
++            measured,
++            latency_ns: None,
++            frame: None,
++        });
++    }
++
++    pub fn finish(latency_ns: u64) {
++        let mut ops = OPS.lock().unwrap();
++        let slot = &mut ops.last_mut().unwrap().latency_ns;
++        assert!(slot.replace(latency_ns).is_none());
++    }
++
++    pub(super) fn frame(lsn: u64, segment: u64, offset: u64, bytes: usize) {
++        let mut ops = OPS.lock().unwrap();
++        assert_eq!(lsn, ops.len() as u64);
++        let slot = &mut ops.last_mut().unwrap().frame;
++        assert!(slot.replace((lsn, segment, offset, bytes)).is_none());
++    }
++
++    // Defer filesystem lookups, formatting and output until after measurement.
++    #[no_mangle]
++    #[inline(never)]
++    pub fn stream_durable_flush(dir: &Path, measured: u64) {
++        let path = std::env::var_os("PRKDB_STREAM_DURABLE_DIAGNOSTIC_DIR").unwrap();
++        let file = std::fs::File::create_new(path).unwrap();
++        let mut out = std::io::BufWriter::new(file);
++        let pid = std::process::id();
++        let events = EVENTS.lock().unwrap();
++        let ops = OPS.lock().unwrap();
++        assert_eq!(ops.iter().filter(|o| o.measured).count() as u64, measured);
++        writeln!(
++            out,
++            "pid\ttid\tmonotonic_ns\top\tbatch\tstage\tmeasured\tbytes\tdev\tino\toffset\tlatency_ns"
++        )
++        .unwrap();
++        let mut segments = std::collections::BTreeMap::new();
++        for (i, op) in ops.iter().enumerate() {
++            let latency_ns = op.latency_ns.unwrap();
++            let (batch, segment, offset, bytes) = op.frame.unwrap();
++            let (meta, cursor) = segments.entry(segment).or_insert_with(|| {
++                let meta = dir.join(segment_file_name(segment)).metadata().unwrap();
++                (meta, SEGMENT_HEADER_LEN)
++            });
++            assert_eq!(offset, *cursor);
++            *cursor += bytes as u64;
++            let end = ops.get(i + 1).map_or(events.len(), |next| next.first);
++            for e in &events[op.first..end] {
++                writeln!(
++                    out,
++                    "{pid}\t{}\t{}\t{}\t{batch}\t{}\t{}\t{bytes}\t{}\t{}\t{offset}\t{latency_ns}",
++                    e.tid,
++                    e.ns,
++                    i + 1,
++                    e.stage,
++                    u8::from(op.measured),
++                    meta.dev(),
++                    meta.ino()
++                )
++                .unwrap();
++            }
++        }
++        for (meta, cursor) in segments.values() {
++            assert_eq!(meta.len(), *cursor);
++        }
++        out.flush().unwrap();
+     }
+ }
+
+@@ -793,6 +928,7 @@
+             _permit: r.permit,
+         };
+         self.shared.queued_bytes.fetch_add(r.len, Ordering::AcqRel);
++        diagnostic::mark("enqueue");
+         sender.send(request).map_err(|_| WalError::Closed)?;
+         Ok(PendingAppend { rx })
+     }
+@@ -1780,6 +1916,7 @@
+                 let _ = reply.send(Ok(Some(active.first_lsn)));
+             }
+             Request::Append { .. } => {
++                diagnostic::mark("dequeue");
+                 let mut batch = vec![req];
+                 let mut batch_bytes = request_payload_len(batch.last().expect("just pushed"));
+                 loop {
+@@ -1992,10 +2129,14 @@
+         lsn += 1;
+     }
+
++    assert_eq!(items.len(), 1);
++    diagnostic::frame(start_lsn, active.first_lsn, base_offset, buf.len());
++    diagnostic::mark("write_start");
+     if let Err(e) = active.file.write_at(base_offset, &buf) {
+         fail_batch(shared, items, format!("write_at failed: {e}"));
+         return;
+     }
++    diagnostic::mark("write_end");
+     active.write_pos += buf.len() as u64;
+     shared.next_lsn.store(lsn, Ordering::Release);
+     *last_written_lsn = lsn - 1;
+@@ -2009,10 +2150,12 @@
+     let mut poison_reason: Option<String> = None;
+     match opts.sync_mode {
+         SyncMode::Durable => {
++            diagnostic::mark("sync_start");
+             if let Err(e) = active.file.sync_data() {
+                 fail_batch(shared, items, format!("sync_data failed: {e}"));
+                 return;
+             }
++            diagnostic::mark("sync_end");
+             shared
+                 .durable_lsn
+                 .store(*last_written_lsn, Ordering::Release);
+@@ -2082,6 +2225,7 @@
+         // above (including one whose hook panicked, and everything after it) never reach
+         // this line, so `acked_lsn` only ever covers what was actually acked.
+         shared.acked_lsn.fetch_max(loc.lsn, Ordering::Release);
++        diagnostic::mark("ack");
+         item.reply.answer(Ok(loc));
+     }
+     // Once per batch, after every `Ok` above: a reader woken here finds the whole batch
+diff --git a/crates/prkdb/src/stream_log/log.rs b/crates/prkdb/src/stream_log/log.rs
+--- a/crates/prkdb/src/stream_log/log.rs
++++ b/crates/prkdb/src/stream_log/log.rs
+@@ -152,12 +152,14 @@
+         }
+         let time = inner.cfg.clock.now_ms();
+         let count = records.len();
++        prkdb_core::wal::log::diagnostic::mark("encode_start");
+         let payload = RecordBatch {
+             append_time_ms: time,
+             records,
+         }
+         .encode(&inner.cfg.wal.compression)
+         .map_err(wal_err)?;
++        prkdb_core::wal::log::diagnostic::mark("encode_end");
+         if tokio::time::Instant::now() >= deadline {
+             return Err(StorageError::WriteBackpressure(format!(
+                 "stream admission exceeded {}ms",
+@@ -189,7 +191,9 @@
+                 reservation,
+                 payload,
+                 Some(Box::new(move |loc| {
++                    prkdb_core::wal::log::diagnostic::mark("hook_start");
+                     index.write().insert(loc, time);
++                    prkdb_core::wal::log::diagnostic::mark("hook_end");
+                 })),
+             )
+             .map_err(wal_err)?;
