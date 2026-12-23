@@ -1088,7 +1088,11 @@ impl CollectionIndex {
     }
 
     fn key_shard(&self, pk: &[u8]) -> usize {
-        (self.hasher.hash_one(pk) as usize) % SHARDS
+        // Shard-local maps hash the same bytes with the same seed. Routing
+        // on the low byte would force every key in a shard to start probing
+        // the same bucket in tables up to 256 buckets. Use middle bits so
+        // both the low bucket bits and the high hash tags can still vary.
+        ((self.hasher.hash_one(pk) >> 32) as usize) % SHARDS
     }
 
     /// The shard of a value: its entries, its claims (unique fields) and its place in the
@@ -2690,6 +2694,82 @@ mod tests {
         assert!(futures::poll!(&mut waiting).is_pending());
         index.quarantined.notify_waiters();
         assert!(matches!(waiting.await, Ok(Err(StorageError::Internal(_)))));
+    }
+
+    #[test]
+    fn key_shards_preserve_bucket_diversity_for_record_lookups() {
+        // The shard selector and every key map share a process seed. Fix it
+        // here so the regression is deterministic across test runs.
+        let mut index = CollectionIndex::new("routing");
+        index.hasher = Fast(foldhash::fast::SeedableRandomState::fixed());
+        let records = FastMap::<Pk, ()>::with_hasher(index.hasher.clone());
+        let mut buckets = [(0_u8, u8::MAX); SHARDS];
+        for id in 0..65_536_u64 {
+            let pk = Pk::from(crate::keys::encode_record_key(&[], CollectionId(1), &id).unwrap());
+            let shard = index.key_shard(&pk);
+            let hash = records.hasher().hash_one(&pk);
+            assert_eq!(hash, records.hasher().hash_one(pk.as_ref()));
+            let low = hash as u8;
+            buckets[shard].0 |= low;
+            buckets[shard].1 &= low;
+        }
+        // Every bucket bit should take both values inside every shard.
+        for (shard, (union, intersection)) in buckets.into_iter().enumerate() {
+            assert_eq!(
+                union & !intersection,
+                u8::MAX,
+                "fixed bucket bits in shard {shard}"
+            );
+        }
+    }
+
+    #[test]
+    fn rebuilt_records_and_live_writes_agree_on_key_routing() {
+        let index = CollectionIndex::new("routing");
+        let defs = [IndexDef {
+            field: "version",
+            unique: false,
+        }];
+        let keys: Vec<Pk> = (0..4096_u64)
+            .map(|id| {
+                crate::keys::encode_record_key(b"ns", CollectionId(3), &id)
+                    .unwrap()
+                    .into()
+            })
+            .collect();
+        let old = encode_query_value(&0_u64).unwrap();
+        let new = encode_query_value(&1_u64).unwrap();
+        index.install(
+            &defs,
+            keys.iter()
+                .map(|pk| (pk.clone(), vec![("version", old.clone())]))
+                .collect(),
+        );
+        for pk in &keys {
+            let mut shard = index.keys[index.key_shard(pk)].lock();
+            assert!(shard.records.contains_key(pk.as_ref()));
+            index.apply(
+                &mut shard,
+                pk,
+                2,
+                Some(vec![("version", new.clone())]),
+                &|_| false,
+            );
+            // A stale acknowledgement after the move cannot restore the old posting.
+            index.apply(
+                &mut shard,
+                pk,
+                1,
+                Some(vec![("version", old.clone())]),
+                &|_| false,
+            );
+        }
+        let fields = FieldIndexes(&index);
+        assert_eq!(fields.record_count(), keys.len());
+        assert!(fields.lookup("version", &old).is_empty());
+        let mut expected: Vec<_> = keys.iter().map(|pk| pk.to_vec()).collect();
+        expected.sort_unstable();
+        assert_eq!(fields.lookup("version", &new), expected);
     }
 
     #[test]
