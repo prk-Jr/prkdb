@@ -208,6 +208,30 @@ class CoverageTests(unittest.TestCase):
         wake = d.parse_records(sample('1.000000000', 'sched:sched_wakeup', 'kworker/0:0:9 [120] success=1 CPU:002'))[0]
         self.assertEqual(wake['fields']['pid'], '9')
 
+    def test_lifecycle_names_and_optional_fields(self):
+        for event, body, expected in (
+                ('sched:sched_process_exit', 'comm=.NET Tiered Com pid=1932 prio=120 group_dead=false',
+                 dict(comm='.NET Tiered Com', pid='1932', prio='120', group_dead='false')),
+                ('task:task_rename', 'oldcomm=a b newcomm=c  d oom_score_adj=-1',
+                 dict(oldcomm='a b', newcomm='c  d', oom_score_adj='-1')),
+                ('sched:sched_process_fork', 'comm=a b pid=1 child_comm= c d child_pid=2',
+                 dict(comm='a b', pid='1', child_comm=' c d', child_pid='2'))):
+            with self.subTest(event=event):
+                row, = d.parse_records(sample('1.000000000', event, body))
+                self.assertEqual(row['fields'], expected)
+
+    def test_ambiguous_names_and_damaged_lifecycle_fields_are_refused(self):
+        for event, body in (
+                ('sched:sched_process_exit', 'comm=a pid=8 pid=7 prio=1'),
+                ('sched:sched_process_exit', 'comm=a pid=7 prio=1 extra=2'),
+                ('sched:sched_process_fork', 'comm=a pid=1 child_comm=child'),
+                ('task:task_rename', 'oldcomm=a newcomm=b newcomm=c'),
+                ('task:task_rename', 'oldcomm=a newcomm= '),
+                ('sched:sched_wakeup', 'comm=a pid=2 pid=3 prio=1 target_cpu=0'),
+                ('sched:sched_switch', 'prev_comm=a prev_pid=9 prev_pid=2 prev_prio=1 prev_state=S ==> next_comm=b next_pid=3 next_prio=1')):
+            with self.subTest(body=body), self.assertRaises(d.DiagnosticError):
+                d.parse_records(sample('1.000000000', event, body))
+
     def test_malformed_scheduler_payloads_fail_closed(self):
         for event, detail in (
                 ('sched:sched_switch', 'tokio-short:11 [120] S ==> swapper:0'),

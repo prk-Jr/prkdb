@@ -61,11 +61,10 @@ def task_name(value, label, *, spaces=False):
     return name
 
 
-def switch_name(value, label):
-    # sched_switch delimits each name by its PID field. Keep spaces verbatim
-    # without allowing a name to introduce another field or record.
+def event_name(value, label):
+    # Preserve ASCII spaces, but never emit an ambiguous field boundary.
     name = task_name(value, label, spaces=True)
-    require(name.strip(' ') and ' prev_pid=' not in name and ' next_pid=' not in name,
+    require(name.strip(' ') and not re.search(r' \w+=', name),
             f'unsupported {label}')
     for part in name.split():
         safe_string(part, label, token=True)
@@ -98,8 +97,8 @@ def canonical_detail(event, fields):
         require(pieces, 'empty syscall entry')
         return ' '.join(pieces)
     if event == 'task:task_rename':
-        parts = ['oldcomm=' + task_name(fields.get('oldcomm'), 'oldcomm'),
-                 'newcomm=' + task_name(fields.get('newcomm'), 'newcomm')]
+        parts = ['oldcomm=' + event_name(fields.get('oldcomm'), 'oldcomm'),
+                 'newcomm=' + event_name(fields.get('newcomm'), 'newcomm')]
         if 'pid' in fields:
             parts.insert(0, 'pid=' + str(integer(fields['pid'], 'rename pid', high=(1 << 31) - 1)))
         return ' '.join(parts)
@@ -110,25 +109,25 @@ def canonical_detail(event, fields):
     if event == 'sched:sched_process_fork':
         parent = fields.get('parent_pid', fields.get('pid'))
         comm = fields.get('parent_comm', fields.get('comm'))
-        return ' '.join(('comm=' + task_name(comm, 'parent comm'),
+        return ' '.join(('comm=' + event_name(comm, 'parent comm'),
                          'pid=' + str(integer(parent, 'parent pid', high=(1 << 31) - 1)),
-                         'child_comm=' + task_name(fields.get('child_comm'), 'child comm'),
+                         'child_comm=' + event_name(fields.get('child_comm'), 'child comm'),
                          'child_pid=' + str(integer(fields.get('child_pid'), 'child pid', high=(1 << 31) - 1))))
     if event == 'sched:sched_process_exit':
-        return ' '.join(('comm=' + task_name(fields.get('comm'), 'exit comm'),
+        return ' '.join(('comm=' + event_name(fields.get('comm'), 'exit comm'),
                          'pid=' + str(integer(fields.get('pid'), 'exit pid', high=(1 << 31) - 1)),
                          'prio=' + str(integer(fields.get('prio'), 'exit priority', high=(1 << 31) - 1))))
     if event == 'sched:sched_switch':
         parts = []
         for side in ('prev', 'next'):
-            parts.extend((side + '_comm=' + switch_name(fields.get(side + '_comm'), side + ' comm'),
+            parts.extend((side + '_comm=' + event_name(fields.get(side + '_comm'), side + ' comm'),
                           side + '_pid=' + str(integer(fields.get(side + '_pid'), side + ' pid', high=(1 << 31) - 1)),
                           side + '_prio=' + str(integer(fields.get(side + '_prio'), side + ' priority', high=(1 << 31) - 1))))
             if side == 'prev':
                 parts.extend(('prev_state=' + state_text(fields.get('prev_state')), '==>'))
         return ' '.join(parts)
     if event == 'sched:sched_wakeup':
-        parts = ['comm=' + task_name(fields.get('comm'), 'wake comm'),
+        parts = ['comm=' + event_name(fields.get('comm'), 'wake comm'),
                  'pid=' + str(integer(fields.get('pid'), 'wake pid', high=(1 << 31) - 1)),
                  'prio=' + str(integer(fields.get('prio'), 'wake priority', high=(1 << 31) - 1))]
         if 'success' in fields:

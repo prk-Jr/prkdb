@@ -44,6 +44,36 @@ class DecodeBoundaryTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(DecodeError):
                 decoder.canonical_text([bad])
 
+    def test_task_names_round_trip_without_field_injection(self):
+        import wal_descriptor_diagnostic as legacy
+
+        cases = [
+            ('sched:sched_process_exit', dict(comm=b'.NET Tiered Com\0', pid=1932, prio=120)),
+            ('sched:sched_process_fork', dict(comm=b'parent task', pid=1,
+                                             child_comm=b'child  task ', child_pid=2)),
+            ('task:task_rename', dict(pid=2, oldcomm=b'child  task ', newcomm=b' new name')),
+            ('sched:sched_wakeup', dict(comm=b'.NET TP Worker', pid=2, prio=120,
+                                       success=1, target_cpu=3)),
+            ('sched:sched_switch', dict(prev_comm=b'old name', prev_pid=2, prev_prio=120,
+                                       prev_state=1, next_comm=b'new name', next_pid=3, next_prio=120)),
+        ]
+        for event, fields in cases:
+            row = dict(stamp=321, offset=8, pid=1, tid=2, cpu=3, event=event, fields=fields)
+            with self.subTest(event=event):
+                parsed, = legacy.parse_records(decoder.canonical_text([row]), True)
+                for key, value in fields.items():
+                    if isinstance(value, bytes):
+                        self.assertEqual(parsed['fields'][key], value.rstrip(b'\0').decode())
+                    elif key != 'prev_state':
+                        self.assertEqual(parsed['fields'][key], str(value))
+            for key, value in fields.items():
+                if not isinstance(value, bytes):
+                    continue
+                for bad in (b' ', b'bad\tname', b'bad\nname', b'\xff', b'x'*16, b'x pid=2',
+                            b'x newcomm=y', b'x child_pid=9', b'x prio=4', b'x ==> y'):
+                    with self.subTest(event=event, key=key, bad=bad), self.assertRaises(DecodeError):
+                        decoder.canonical_detail(event, dict(fields, **{key: bad}))
+
     def test_switch_names_round_trip_through_scheduler_parser(self):
         import wal_descriptor_diagnostic as legacy
 

@@ -448,6 +448,38 @@ TASK = re.compile(r'^PERF_RECORD_(FORK|EXIT)\((\d+):(\d+)\):\((\d+):(\d+)\)$')
 SAMPLE = re.compile(r'^([\w:-]+):\s+(.*)$')
 
 
+# Native comm is at most 15 bytes. Match the entire event, including the
+# optional fields printed by perf, so that spaces remain part of the name.
+LIFECYCLE_DETAILS = {
+    'sched:sched_process_exit': re.compile(
+        r'comm=(?P<comm>.{1,15}) pid=(?P<pid>\d+) prio=(?P<prio>\d+)'
+        r'(?: group_dead=(?P<group_dead>true|false|[01]))?'),
+    'sched:sched_process_fork': re.compile(
+        r'comm=(?P<comm>.{1,15}) pid=(?P<pid>\d+) '
+        r'child_comm=(?P<child_comm>.{1,15}) child_pid=(?P<child_pid>\d+)'),
+    RENAME: re.compile(
+        r'(?:pid=(?P<pid>\d+) )?oldcomm=(?P<oldcomm>.{1,15}) newcomm=(?P<newcomm>.{1,15})'
+        r'(?: oom_score_adj=(?P<oom_score_adj>-?\d+))?'),
+}
+
+
+def event_fields(event, detail):
+    if event in LIFECYCLE_DETAILS:
+        match = LIFECYCLE_DETAILS[event].fullmatch(detail)
+        require(match is not None, f'unparsed lifecycle payload: {event}')
+        fields = {k: v for k, v in match.groupdict().items() if v is not None}
+    elif event in ('sched:sched_switch', 'sched:sched_wakeup'):
+        fields = scheduler_fields(event, detail)
+    else:
+        return dict(re.findall(r'(\w+)=([^\s]+)', detail))
+    for key, name in fields.items():
+        if key.endswith('comm'):
+            require(name.strip(' ') and len(name.encode()) <= 15 and name.isprintable()
+                    and not re.search(r' \w+=', name) and '==>' not in name,
+                    f'ambiguous task name: {key}')
+    return fields
+
+
 def scheduler_fields(event, detail):
     # libtraceevent's sched plugin prints compact bodies, overriding TP_printk.
     if event == 'sched:sched_switch':
@@ -490,7 +522,7 @@ def parse_records(text, task_events=False):
         else:
             require(sm is not None and not body.startswith('PERF_RECORD_'), 'unknown/unparsed trace event')
             event, detail = sm.groups()
-            fields = scheduler_fields(event, detail) if event in ('sched:sched_switch', 'sched:sched_wakeup') else dict(re.findall(r'(\w+)=([^\s]+)', detail))
+            fields = event_fields(event, detail)
             row.update(event=event, fields=fields, detail=detail)
         rows.append(row)
     require(rows and all(a['stamp'] <= b['stamp'] for a, b in zip(rows, rows[1:])), 'empty/out-of-order trace')

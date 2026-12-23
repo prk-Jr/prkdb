@@ -31,17 +31,25 @@ DATA = ('README.md', 'provenance.json', 'linux7-syscalls.perf', 'linux617-syscal
 IMPORTED = tuple('scripts/' + prefix + name + '.py' for name in RUNTIME_MODULES for prefix in ('', 'test_')) + tuple('scripts/testdata/perf_trace/' + name for name in DATA)
 SOURCE_MANIFEST = 'scripts/testdata/perf_trace/linux-qualification-sources.json'
 SOURCE_MANIFEST_SHA256 = 'e45a97433b27ade26e98ab3ed00b6184a14d3a571283b59115eccfa7c7aa6a1a'
-# Exact replacements from c8120de99bd664119dc9329ecbb9a64aca6d8a8c.
-# The pinned historical manifest still identifies the original two blobs.
-SWITCH_DECODER = {
+# e2c3cff lifecycle handling on top of the reviewed bytecode-safe launches.
+# The descriptor parser starts from the launch blob, not the original donor.
+LIFECYCLE_FILES = {
     'scripts/perf_trace_decode.py': dict(
         base_blob='29e5bc7a2679138b67768b9b07ab3149ea893e58',
-        blob='8320d76050dd039504b0de49451cd836eb6d899d', bytes=10748,
-        sha256='3ea952d8f230971d9e864733fab41396d37f1160ce357170f7135a53aa2accfa'),
+        blob='c1a3945b3718f1e269f4e36a94149962119ee280', bytes=10656,
+        sha256='718a0e228ee7a1a6f0fbd18f130b31da937345752a6e4b6e2bd537490ed45143'),
     'scripts/test_perf_trace_decode.py': dict(
         base_blob='c772e19ee772a8ee65d9ee60a82397f9420cffb1',
-        blob='0a3333286e6d74558bfe6ccee75a3c26eb742df7', bytes=8120,
-        sha256='d5f60abed1498838d600ab48915f4b844fbba21c9953e4ae94aa7549f13ca7bd'),
+        blob='f3ad4851bab2c7cdff72e8abaf49705507249592', bytes=10022,
+        sha256='f130077a95801faf104b15e0383fc4d10799e4a31099c8dc7fa201cd96b2ac02'),
+    'scripts/wal_descriptor_diagnostic.py': dict(
+        base_blob='34e5b9e513a94d715e407f5d8b6a36de4ed91429',
+        blob='2cf70e02f70b3b733ef5c1bd0ae605358176fa40', bytes=54569,
+        sha256='d79e83169429a690d071a6898331322cd41767adde00f9c37319f28f29365bca'),
+    'scripts/test_wal_descriptor_diagnostic.py': dict(
+        base_blob='bc3816a5c10b32e4dad97570d873c51622a92b9f',
+        blob='9727a56d615917afcf7cd7325fe71d1c3a67dad0', bytes=33155,
+        sha256='e56bdcf2709df57f3f4cd85bca75c85c9d4fb6e25ee5c4728e393a7da31e7ae1'),
 }
 LAUNCH_MANIFEST = 'scripts/testdata/perf_trace/linux-qualification-launches.json'
 LAUNCH_BASE = 'e4542a1d1e3aac00bc949d99a0442c258a08e348'
@@ -142,6 +150,9 @@ def sources(repo):
     require(type(manifest) is dict and set(manifest) == {'version', 'public_base', 'tooling_donor', 'files'}, 'source manifest schema')
     require(type(manifest['version']) is int and manifest['version'] == 1 and manifest['public_base'] == PUBLIC_BASE and manifest['tooling_donor'] == DONOR, 'source manifest identity')
     require(type(manifest['files']) is dict and set(manifest['files']) == set(IMPORTED), 'exact imported source inventory required')
+    require(identity(read_regular(repo / LAUNCH_MANIFEST))['sha256'] ==
+            '97bbb3ef133e5857ba0c2f56b13006770f3fa3c5eba291aac9f85154536ee0a4',
+            'historical launch manifest changed')
     launches = strict_json(repo / LAUNCH_MANIFEST)
     require(type(launches) is dict and set(launches) == {'version', 'base_revision', 'reason', 'files'}, 'launch manifest schema')
     require(type(launches['version']) is int and launches['version'] == 1
@@ -160,15 +171,21 @@ def sources(repo):
             require(type(row['bytes']) is int and row['bytes'] > 0 and row['donor'] == DONOR
                     and type(row['sha256']) is str and re.fullmatch('[0-9a-f]{64}', row['sha256'])
                     and type(row['blob']) is str and re.fullmatch('[0-9a-f]{40}', row['blob']), 'donor entry identity')
-            if name in SWITCH_DECODER:
-                require(SWITCH_DECODER[name] == dict(files[name], blob=blob, base_blob=row['blob']),
-                        'switch decoder source binding changed: ' + name)
-            elif name in LAUNCH_PATHS:
+            base_blob = row['blob']
+            if name in LAUNCH_PATHS:
                 launch = launches['files'][name]
                 require(type(launch) is dict and set(launch) == {'base_blob', 'base_sha256', 'blob', 'sha256', 'bytes'}, 'launch entry schema')
                 require(type(launch['bytes']) is int and launch['bytes'] > 0
                         and all(type(launch[key]) is str for key in ('base_blob', 'base_sha256', 'blob', 'sha256')), 'launch entry types')
-                require(launch == dict(files[name], blob=blob, base_blob=row['blob'], base_sha256=row['sha256']), 'launch source binding changed: ' + name)
+                require(launch['base_blob'] == base_blob and launch['base_sha256'] == row['sha256'],
+                        'launch base binding changed: ' + name)
+                base_blob = launch['blob']
+            if name in LIFECYCLE_FILES:
+                require(LIFECYCLE_FILES[name] == dict(files[name], blob=blob, base_blob=base_blob),
+                        'lifecycle source binding changed: ' + name)
+            elif name in LAUNCH_PATHS:
+                require(launch == dict(files[name], blob=blob, base_blob=row['blob'], base_sha256=row['sha256']),
+                        'launch source binding changed: ' + name)
             else:
                 require(row == dict(files[name], blob=blob, donor=DONOR), 'donor source bytes changed: ' + name)
     return files

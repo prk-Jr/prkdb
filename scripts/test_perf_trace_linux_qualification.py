@@ -281,12 +281,14 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaises(q.Error):
             q.sources(root)
 
-    def test_switch_decoder_package_rejects_source_and_archive_drift(self):
+    def test_lifecycle_decoder_package_rejects_source_and_archive_drift(self):
         q = self.driver()
         root, receipt = self.package(q)
         expected = {
-            'scripts/perf_trace_decode.py': '3ea952d8f230971d9e864733fab41396d37f1160ce357170f7135a53aa2accfa',
-            'scripts/test_perf_trace_decode.py': 'd5f60abed1498838d600ab48915f4b844fbba21c9953e4ae94aa7549f13ca7bd',
+            'scripts/perf_trace_decode.py': '718a0e228ee7a1a6f0fbd18f130b31da937345752a6e4b6e2bd537490ed45143',
+            'scripts/test_perf_trace_decode.py': 'f130077a95801faf104b15e0383fc4d10799e4a31099c8dc7fa201cd96b2ac02',
+            'scripts/wal_descriptor_diagnostic.py': 'd79e83169429a690d071a6898331322cd41767adde00f9c37319f28f29365bca',
+            'scripts/test_wal_descriptor_diagnostic.py': 'e56bdcf2709df57f3f4cd85bca75c85c9d4fb6e25ee5c4728e393a7da31e7ae1',
         }
         for name, digest in expected.items():
             with self.subTest(name=name):
