@@ -606,3 +606,33 @@ async fn rebuild_advances_through_elided_tail_frames() {
     assert_eq!(cursor.lsn, before.lsn);
     assert!(db.get_changes_checked(cursor).await.unwrap().0.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn put_with_outbox_is_atomic_under_power_loss() {
+    let fs = fresh();
+    let db = open(&fs, SyncMode::Fast);
+    for i in 0..50u8 {
+        db.put_with_outbox(&[i], &[i], &format!("event{i}"), &[i])
+            .await
+            .unwrap();
+        if i == 9 {
+            db.flush().await.unwrap();
+        }
+    }
+    fs.power_loss(&mut ChaCha8Rng::seed_from_u64(1), Tear::Prefix);
+    drop(db);
+    let db = open(&fs, SyncMode::Fast);
+    let events = db
+        .outbox_list()
+        .await
+        .unwrap()
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+    for i in 0..50u8 {
+        let value = db.get(&[i]).await.unwrap();
+        if i < 10 {
+            assert_eq!(value, Some(vec![i]));
+        }
+        assert_eq!(value.as_ref(), events.get(&format!("event{i}")));
+    }
+}

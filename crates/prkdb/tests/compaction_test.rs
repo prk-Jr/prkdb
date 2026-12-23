@@ -1115,3 +1115,56 @@ async fn a_stop_during_the_renames_keeps_the_renamed_prefix() {
     assert!(db.compact().await.unwrap().segments_rewritten > 0);
     assert_eq!(contents(&db).await, expected);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_keeps_live_outbox_entries() {
+    use prkdb_core::wal::WalConfig;
+    let dir = tempfile::tempdir().unwrap();
+    let config = || {
+        no_retention(WalConfig {
+            log_dir: dir.path().to_path_buf(),
+            segment_bytes: 8192,
+            ..WalConfig::test_config()
+        })
+    };
+    let db = WalStorageAdapter::new_with_config(config()).unwrap();
+    let mut expected = HashMap::new();
+    for i in 0..20u8 {
+        let id = format!("event{i}");
+        db.put_with_outbox(b"same", &[i], &id, &[i; 512])
+            .await
+            .unwrap();
+        if i % 2 == 1 {
+            expected.insert(id, vec![i; 512]);
+        }
+    }
+    for i in 0..64u8 {
+        db.put(b"other", &[i; 512]).await.unwrap();
+    }
+    for i in (0..20).step_by(2) {
+        db.outbox_remove(&format!("event{i}")).await.unwrap();
+    }
+    for i in 0..64u8 {
+        db.put(b"other", &[i; 512]).await.unwrap();
+    }
+    db.flush().await.unwrap();
+    db.compact().await.unwrap();
+    assert_eq!(
+        db.outbox_list()
+            .await
+            .unwrap()
+            .into_iter()
+            .collect::<HashMap<_, _>>(),
+        expected
+    );
+    drop(db);
+    let db = WalStorageAdapter::new_with_config(config()).unwrap();
+    assert_eq!(
+        db.outbox_list()
+            .await
+            .unwrap()
+            .into_iter()
+            .collect::<HashMap<_, _>>(),
+        expected
+    );
+}
