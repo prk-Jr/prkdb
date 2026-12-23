@@ -1,3 +1,7 @@
+//! Set RECOVERY_BENCH_T5=1 for ten matched stream/keyed 1 GiB reopen pairs.
+//! This separate mode excludes teardown, writes an exact partial last batch,
+//! and rejects RECOVERY_BENCH_BYTES. The default Criterion suite follows.
+//!
 //! Recovery time for a large WAL (spec §6.1: "Recovery time for a 1 GiB WAL").
 //!
 //! Writes `RECOVERY_BENCH_BYTES` (default: 1 GiB) of 1 KiB values via `put_batch`,
@@ -13,7 +17,7 @@
 //! budget; see `docs/benchmarks/baseline-2026-09.toml` for the size actually used to
 //! produce the committed baseline.
 
-use criterion::{criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, Criterion};
 use prkdb::storage::WalStorageAdapter;
 use prkdb_core::wal::WalConfig;
 use prkdb_types::storage::StorageAdapter;
@@ -128,4 +132,41 @@ fn bench_recovery(c: &mut Criterion) {
 }
 
 criterion_group!(benches, bench_recovery);
-criterion_main!(benches);
+fn main() {
+    match std::env::var_os("RECOVERY_BENCH_T5") {
+        Some(value) if value == "1" => run_t5(),
+        Some(_) => panic!("RECOVERY_BENCH_T5 must be 1 or unset"),
+        None => {
+            benches();
+            Criterion::default().configure_from_args().final_summary();
+        }
+    }
+}
+
+#[path = "support/stream_recovery.rs"]
+mod stream_recovery;
+
+// Separate opt-in mode. Keep the historical Criterion suite and its size override intact.
+fn run_t5() {
+    use stream_recovery::{measure, verdict, GIB_RECORDS};
+    assert!(
+        std::env::var_os("RECOVERY_BENCH_BYTES").is_none(),
+        "T5 requires exactly 1 GiB per fixture. Unset RECOVERY_BENCH_BYTES."
+    );
+    let rows = Runtime::new().unwrap().block_on(measure(GIB_RECORDS, 10));
+    let mut keyed = 0;
+    let mut stream = 0;
+    println!("pair,records,keyed_first,keyed_ns,stream_ns");
+    for (i, row) in rows.iter().enumerate() {
+        println!(
+            "{i},{},{},{},{}",
+            row.records, row.keyed_first, row.keyed_ns, row.stream_ns
+        );
+        keyed += row.keyed_ns;
+        stream += row.stream_ns;
+    }
+    // Equal sample counts, so comparing sums compares arithmetic means exactly.
+    let result = verdict(GIB_RECORDS, keyed, stream);
+    println!("T5 {result} keyed_total_ns={keyed} stream_total_ns={stream}");
+    assert_eq!(result, "PASS", "T5 stream reopen exceeded keyed recovery");
+}
