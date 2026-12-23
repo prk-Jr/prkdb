@@ -1148,7 +1148,10 @@ async fn compaction_keeps_live_outbox_entries() {
         db.put(b"other", &[i; 512]).await.unwrap();
     }
     db.flush().await.unwrap();
-    db.compact().await.unwrap();
+    let report = db.compact().await.unwrap();
+    assert!(report.segments_rewritten > 0);
+    assert_eq!(db.compaction_floor(), 0);
+
     assert_eq!(
         db.outbox_list()
             .await

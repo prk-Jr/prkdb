@@ -27,10 +27,11 @@
 //! ```text
 //! magic   b"PRKDBCKP"
 //! format  u32            FORMAT_VERSION
-//! flags   u32            reserved: written as 0; a reader refuses any bit it does not know
+//! flags   u32            bit 0 adds an outbox section. Other bits are reserved.
 //! covered u64            every frame with lsn <= covered is reflected in the entries
 //! count   u64
 //! count × entry          klen u32 | key | lsn u64 | segment u64 | offset u64 | payload_len u32
+//! [outbox count u64 | count × entry with UTF-8 id instead of key]
 //! crc     u32            CRC-32 (crc32fast) of every preceding byte
 //! ```
 //!
@@ -63,11 +64,8 @@ const TMP_SUFFIX: &str = ".tmp";
 /// `magic(8) + format(4) + flags(4) + covered(8) + count(8)`.
 const HEADER_LEN: usize = 32;
 
-/// Header flag bits this build understands: none yet. The field exists so a later
-/// format-2 build can mark an optional feature of the file. A reader refuses a checkpoint
-/// with any bit outside this mask, and recovery then falls back to the log, so a newer
-/// writer's file is never misread as an older one.
-const KNOWN_FLAGS: u32 = 0;
+/// Keep the original encoding for checkpoints with no pending events.
+const OUTBOX: u32 = 1;
 const CRC_LEN: usize = 4;
 /// `klen(4) + lsn(8) + segment(8) + offset(8) + payload_len(4)`, with an empty key.
 const MIN_ENTRY_LEN: usize = 32;
@@ -77,6 +75,7 @@ pub type Entry = (Vec<u8>, RecordLoc);
 
 /// A decoded checkpoint: the LSN it covers and its entries, sorted by key.
 pub type Decoded = (Lsn, Vec<Entry>);
+pub(crate) type FullCheckpoint = (Lsn, Vec<Entry>, Vec<(String, RecordLoc)>);
 
 /// `<log_dir>/checkpoints`.
 pub fn checkpoint_dir(log_dir: &Path) -> PathBuf {
@@ -109,15 +108,31 @@ fn io_err(path: &Path, e: std::io::Error) -> StorageError {
 /// Encodes a checkpoint. `entries` must be sorted by key, strictly ascending (what
 /// [`decode_checkpoint`] accepts).
 pub fn encode_checkpoint(covered: Lsn, entries: &[Entry]) -> Vec<u8> {
+    encode_indexes(covered, entries, &[])
+}
+
+fn encode_indexes(covered: Lsn, entries: &[Entry], outbox: &[Entry]) -> Vec<u8> {
     let body: usize = entries
         .iter()
+        .chain(outbox)
         .map(|(key, _)| MIN_ENTRY_LEN + key.len())
         .sum();
     let mut out = Vec::with_capacity(HEADER_LEN + body + CRC_LEN);
     out.extend_from_slice(&CHECKPOINT_MAGIC);
     out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&KNOWN_FLAGS.to_le_bytes());
+    let flags = if outbox.is_empty() { 0 } else { OUTBOX };
+    out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&covered.to_le_bytes());
+    append_entries(&mut out, entries);
+    if !outbox.is_empty() {
+        append_entries(&mut out, outbox);
+    }
+    let crc = crc32fast::hash(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+fn append_entries(out: &mut Vec<u8>, entries: &[Entry]) {
     out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
     for (key, loc) in entries {
         out.extend_from_slice(&(key.len() as u32).to_le_bytes());
@@ -127,9 +142,6 @@ pub fn encode_checkpoint(covered: Lsn, entries: &[Entry]) -> Vec<u8> {
         out.extend_from_slice(&loc.offset.to_le_bytes());
         out.extend_from_slice(&loc.payload_len.to_le_bytes());
     }
-    let crc = crc32fast::hash(&out);
-    out.extend_from_slice(&crc.to_le_bytes());
-    out
 }
 
 /// Bounds-checked little-endian reader over the checkpoint body.
@@ -172,6 +184,11 @@ impl<'a> Reader<'a> {
 /// no larger than a frame can hold). Whether the locations exist in the log is the
 /// caller's check ([`validate_against_log`]), since it needs the log.
 pub fn decode_checkpoint(bytes: &[u8]) -> Result<Decoded, StorageError> {
+    let (covered, entries, _) = decode_indexes(bytes)?;
+    Ok((covered, entries))
+}
+
+fn decode_indexes(bytes: &[u8]) -> Result<FullCheckpoint, StorageError> {
     if bytes.len() < HEADER_LEN + CRC_LEN {
         return Err(corrupt(format!(
             "{} bytes, shorter than the {}-byte header and checksum",
@@ -200,17 +217,44 @@ pub fn decode_checkpoint(bytes: &[u8]) -> Result<Decoded, StorageError> {
             "format {format}; this build reads format {FORMAT_VERSION}"
         )));
     }
-    let unknown = r.u32()? & !KNOWN_FLAGS;
+    let flags = r.u32()?;
+    let unknown = flags & !OUTBOX;
     if unknown != 0 {
         return Err(corrupt(format!("unknown header flags {unknown:#010x}")));
     }
     let covered = r.u64()?;
+    let entries = read_entries(&mut r)?;
+    let outbox = if flags & OUTBOX != 0 {
+        let rows = read_entries(&mut r)?;
+        if rows.is_empty() {
+            return Err(corrupt("empty outbox section"));
+        }
+        rows.into_iter()
+            .map(|(key, loc)| {
+                String::from_utf8(key)
+                    .map(|id| (id, loc))
+                    .map_err(|_| corrupt("invalid outbox id"))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
+    if r.pos != body.len() {
+        return Err(corrupt(format!(
+            "{} trailing bytes after checkpoint entries",
+            body.len() - r.pos
+        )));
+    }
+    Ok((covered, entries, outbox))
+}
+
+fn read_entries(r: &mut Reader<'_>) -> Result<Vec<Entry>, StorageError> {
     let count = r.u64()?;
-    let room = (body.len() - HEADER_LEN) / MIN_ENTRY_LEN;
+    let room = (r.buf.len() - r.pos) / MIN_ENTRY_LEN;
     if count > room as u64 {
         return Err(corrupt(format!(
             "{count} entries cannot fit in {} bytes",
-            body.len()
+            r.buf.len()
         )));
     }
 
@@ -240,13 +284,7 @@ pub fn decode_checkpoint(bytes: &[u8]) -> Result<Decoded, StorageError> {
         }
         entries.push((key, loc));
     }
-    if r.pos != body.len() {
-        return Err(corrupt(format!(
-            "{} trailing bytes after {count} entries",
-            body.len() - r.pos
-        )));
-    }
-    Ok((covered, entries))
+    Ok(entries)
 }
 
 /// Checks a decoded checkpoint against the opened log: `covered` and every entry's LSN
@@ -302,6 +340,16 @@ pub fn write_checkpoint(
     covered: Lsn,
     entries: &[Entry],
 ) -> Result<PathBuf, StorageError> {
+    write_indexes(vfs, log_dir, covered, entries, &[])
+}
+
+pub(crate) fn write_indexes(
+    vfs: &dyn Vfs,
+    log_dir: &Path,
+    covered: Lsn,
+    entries: &[Entry],
+    outbox: &[Entry],
+) -> Result<PathBuf, StorageError> {
     let dir = checkpoint_dir(log_dir);
     if !vfs.exists(&dir).map_err(|e| io_err(&dir, e))? {
         vfs.create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
@@ -311,7 +359,7 @@ pub fn write_checkpoint(
     let name = checkpoint_file_name(covered);
     let path = dir.join(&name);
     let tmp = dir.join(format!("{name}{TMP_SUFFIX}"));
-    let bytes = encode_checkpoint(covered, entries);
+    let bytes = encode_indexes(covered, entries, outbox);
     {
         let file = vfs.create(&tmp).map_err(|e| io_err(&tmp, e))?;
         file.write_at(0, &bytes).map_err(|e| io_err(&tmp, e))?;
@@ -387,6 +435,15 @@ pub fn list_checkpoints(
 
 /// Reads and decodes one checkpoint file. Its name's LSN must match the `covered` inside.
 pub fn read_checkpoint(vfs: &dyn Vfs, path: &Path, named: Lsn) -> Result<Decoded, StorageError> {
+    let (covered, entries, _) = read_indexes(vfs, path, named)?;
+    Ok((covered, entries))
+}
+
+pub(crate) fn read_indexes(
+    vfs: &dyn Vfs,
+    path: &Path,
+    named: Lsn,
+) -> Result<FullCheckpoint, StorageError> {
     let file = vfs
         .open(path, OpenMode::Read)
         .map_err(|e| io_err(path, e))?;
@@ -404,7 +461,7 @@ pub fn read_checkpoint(vfs: &dyn Vfs, path: &Path, named: Lsn) -> Result<Decoded
         read += n;
     }
     buf.truncate(read);
-    let decoded = decode_checkpoint(&buf)?;
+    let decoded = decode_indexes(&buf)?;
     if decoded.0 != named {
         return Err(corrupt(format!(
             "file name says LSN {named}, contents say {}",
@@ -435,6 +492,27 @@ mod tests {
             (b"b".to_vec(), loc(9)),
             (b"c".to_vec(), loc(4)),
         ]
+    }
+
+    #[test]
+    fn outbox_section_is_checked_independently() {
+        let rows = vec![(b"key".to_vec(), loc(1))];
+        let bytes = encode_indexes(1, &rows, &rows);
+        assert_eq!(
+            decode_indexes(&bytes).unwrap(),
+            (1, rows.clone(), vec![("key".into(), loc(1))])
+        );
+        for bad in [
+            vec![(vec![255], loc(1))],
+            vec![rows[0].clone(), rows[0].clone()],
+        ] {
+            assert!(decode_checkpoint(&encode_indexes(1, &rows, &bad)).is_err());
+        }
+        for n in 0..bytes.len() - CRC_LEN {
+            let mut truncated = bytes[..n].to_vec();
+            truncated.extend_from_slice(&crc32fast::hash(&truncated).to_le_bytes());
+            assert!(decode_checkpoint(&truncated).is_err());
+        }
     }
 
     #[test]
@@ -503,7 +581,10 @@ mod tests {
         let e = decode_checkpoint(&reseal(format)).unwrap_err();
         assert!(e.to_string().contains("format"), "{e}");
 
-        for bit in 0..32 {
+        let mut missing = good.clone();
+        missing[12..16].copy_from_slice(&OUTBOX.to_le_bytes());
+        assert!(decode_checkpoint(&reseal(missing)).is_err());
+        for bit in 1..32 {
             let mut flags = good.clone();
             flags[12..16].copy_from_slice(&(1u32 << bit).to_le_bytes());
             let e = decode_checkpoint(&reseal(flags)).unwrap_err();

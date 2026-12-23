@@ -386,8 +386,7 @@ impl StorageAdapter for CollectionPartitionedAdapter {
         StorageAdapter::flush(self.inner.as_ref()).await
     }
 
-    /// Until Task 2.19 the outbox is the inner adapter's memory-only map, as for
-    /// `WalStorageAdapter`; it is no longer dropped.
+    /// Persist the event through the same WAL as the partitioned data.
     async fn outbox_save(&self, id: &str, payload: &[u8]) -> Result<(), StorageError> {
         self.inner.outbox_save(id, payload).await
     }

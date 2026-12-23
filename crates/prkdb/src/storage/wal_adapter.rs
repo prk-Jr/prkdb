@@ -553,7 +553,7 @@ struct WalStorageInner {
     applied_lsn: Arc<AtomicU64>,
     /// A validated memo: an entry is used only when its LSN equals the index's.
     cache: Arc<ValueCache>,
-    outbox: Arc<LockFreeHashMap<String, Vec<u8>>>, // memory-only until Task 2.19 (EVT-02)
+    outbox: Arc<LockFreeHashMap<String, RecordLoc>>,
     /// Collection-id allocation lock (`StorageAdapter::allocation_lock`), created at open.
     allocation: Arc<tokio::sync::Mutex<()>>,
     metrics: Arc<StorageMetrics>,
@@ -680,6 +680,7 @@ impl WalStorageAdapter {
                     }
                     for op in Batch::decode(payload)?.ops {
                         changes.push(match op {
+                            BatchOp::OutboxPut { .. } | BatchOp::OutboxRemove { .. } => continue,
                             BatchOp::Put { key, value } => Change::Put {
                                 key,
                                 value,
@@ -787,11 +788,13 @@ impl WalStorageAdapter {
         // a full replay when there is none or it does not fit the log.
         let start = std::time::Instant::now();
         let index: LockFreeHashMap<Vec<u8>, RecordLoc> = LockFreeHashMap::new();
+        let outbox = LockFreeHashMap::new();
         let (wal, recovered) = open_and_recover(
             vfs.clone(),
             &log_dir,
             WalOptions::from_config(&config.wal),
             &index,
+            &outbox,
         )
         .map_err(wal_err)?;
         info!(
@@ -817,7 +820,7 @@ impl WalStorageAdapter {
                 config.cache_capacity,
                 metrics.clone(),
             )),
-            outbox: Arc::new(LockFreeHashMap::new()),
+            outbox: Arc::new(outbox),
             allocation: Arc::new(tokio::sync::Mutex::new(())),
             metrics,
             transaction_barrier: Arc::new(RwLock::new(())),
@@ -841,28 +844,32 @@ impl WalStorageAdapter {
     }
 
     /// Encodes `batch`, appends it as one frame, and publishes it into the index from
-    /// the WAL writer thread (LSN order) before returning its location. `outbox`, if set,
-    /// is published in the same step (memory-only until Task 2.19).
+    /// the WAL writer thread (LSN order) before returning its location.
+    /// Derive both index updates from the exact operations encoded in the frame.
     ///
     /// Admission and completion are timed separately, which is what makes the two error
     /// kinds honest: waiting for admission past the client bound is `WriteBackpressure`
     /// (nothing was queued), no answer after the request was queued is
     /// `WriteNotConfirmed` (the write is with the writer and may still land).
-    async fn commit(
-        &self,
-        batch: &Batch,
-        outbox: Option<(String, Vec<u8>)>,
-    ) -> Result<RecordLoc, StorageError> {
+    async fn commit(&self, batch: &Batch) -> Result<RecordLoc, StorageError> {
         let inner = &self.inner;
         let payload = batch
             .encode(&inner.config.wal.compression)
             .map_err(wal_err)?;
-        let keys: Vec<(Vec<u8>, bool)> = batch
+        enum Update {
+            Put(Vec<u8>),
+            Delete(Vec<u8>),
+            Save(String),
+            Remove(String),
+        }
+        let updates: Vec<_> = batch
             .ops
             .iter()
             .map(|op| match op {
-                BatchOp::Put { key, .. } => (key.clone(), true),
-                BatchOp::Delete { key } => (key.clone(), false),
+                BatchOp::Put { key, .. } => Update::Put(key.clone()),
+                BatchOp::Delete { key } => Update::Delete(key.clone()),
+                BatchOp::OutboxPut { id, .. } => Update::Save(id.clone()),
+                BatchOp::OutboxRemove { id } => Update::Remove(id.clone()),
             })
             .collect();
         let (index, publish, applied) = (
@@ -895,15 +902,21 @@ impl WalStorageAdapter {
             {
                 let _visible = publish.write();
                 let pinned = index.pin();
-                for (key, is_put) in keys {
-                    if is_put {
-                        pinned.insert(key, loc);
-                    } else {
-                        pinned.remove(&key);
+                for update in updates {
+                    match update {
+                        Update::Put(key) => {
+                            pinned.insert(key, loc);
+                        }
+                        Update::Delete(key) => {
+                            pinned.remove(&key);
+                        }
+                        Update::Save(id) => {
+                            outbox_map.pin().insert(id, loc);
+                        }
+                        Update::Remove(id) => {
+                            outbox_map.pin().remove(&id);
+                        }
                     }
-                }
-                if let Some((id, event)) = outbox {
-                    outbox_map.pin().insert(id, event);
                 }
                 applied.store(loc.lsn, Ordering::Release);
             }
@@ -934,13 +947,9 @@ impl WalStorageAdapter {
     /// Commits `ops` as one frame, then refreshes the cache from them. The cache is only
     /// a memo keyed by LSN, so this is never needed for correctness, only for the next
     /// read of a key just written.
-    async fn write(
-        &self,
-        ops: Vec<BatchOp>,
-        outbox: Option<(String, Vec<u8>)>,
-    ) -> Result<RecordLoc, StorageError> {
+    async fn write(&self, ops: Vec<BatchOp>) -> Result<RecordLoc, StorageError> {
         let batch = Batch { ops };
-        let loc = self.commit(&batch, outbox).await?;
+        let loc = self.commit(&batch).await?;
 
         let mut deleted = Vec::new();
         let mut written = Vec::new();
@@ -948,6 +957,7 @@ impl WalStorageAdapter {
             match op {
                 BatchOp::Put { key, value } => written.push((key, (loc.lsn, value))),
                 BatchOp::Delete { key } => deleted.push(key),
+                BatchOp::OutboxPut { .. } | BatchOp::OutboxRemove { .. } => {}
             }
         }
         if !deleted.is_empty() {
@@ -974,7 +984,7 @@ impl WalStorageAdapter {
             .into_iter()
             .map(|(key, value)| BatchOp::Put { key, value })
             .collect();
-        self.write(ops, None).await.map(|_| ())
+        self.write(ops).await.map(|_| ())
     }
 
     async fn delete_many_impl(&self, keys: Vec<Vec<u8>>) -> Result<(), StorageError> {
@@ -990,7 +1000,7 @@ impl WalStorageAdapter {
             .into_iter()
             .map(|key| BatchOp::Delete { key })
             .collect();
-        self.write(ops, None).await.map(|_| ())
+        self.write(ops).await.map(|_| ())
     }
 
     pub(crate) async fn put_batch_unlocked(
@@ -1030,7 +1040,7 @@ impl WalStorageAdapter {
             key: raft_key(),
             value: data.to_vec(),
         }];
-        Ok(self.commit(&Batch { ops }, None).await?.lsn)
+        Ok(self.commit(&Batch { ops }).await?.lsn)
     }
 
     /// Append multiple Raft entries as one frame: one write and one sync for the batch.
@@ -1052,7 +1062,7 @@ impl WalStorageAdapter {
                 value: data.clone(),
             })
             .collect();
-        let loc = self.commit(&Batch { ops }, None).await?;
+        let loc = self.commit(&Batch { ops }).await?;
         Ok(vec![loc.lsn; entries.len()])
     }
 
@@ -1302,9 +1312,17 @@ impl WalStorageAdapter {
         // Sorted, so the same index always encodes to the same bytes.
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
+        let mut outbox: Vec<_> = inner
+            .outbox
+            .pin()
+            .iter()
+            .map(|(id, loc)| (id.as_bytes().to_vec(), *loc))
+            .collect();
+        outbox.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let durable = inner.wal.sync_blocking().map_err(wal_err)?;
         let newest = entries
             .iter()
+            .chain(&outbox)
             .map(|(_, loc)| loc.lsn)
             .max()
             .unwrap_or(0)
@@ -1318,11 +1336,12 @@ impl WalStorageAdapter {
                  snapshot references LSN {newest}"
             )));
         }
-        checkpoint::write_checkpoint(
+        checkpoint::write_indexes(
             inner.vfs.as_ref(),
             &inner.config.wal.log_dir,
             covered,
             &entries,
+            &outbox,
         )?;
         Ok(())
     }
@@ -1411,6 +1430,7 @@ impl WalStorageAdapter {
         compaction::Ctx {
             wal: &inner.wal,
             index: &inner.index,
+            outbox: &inner.outbox,
             vfs: inner.vfs.as_ref(),
             log_dir: &inner.config.wal.log_dir,
             compression: &inner.config.wal.compression,
@@ -1677,7 +1697,7 @@ impl StorageAdapter for WalStorageAdapter {
             .into_iter()
             .map(|(key, value)| BatchOp::Put { key, value })
             .collect();
-        self.write(ops, None).await.map(|_| ())
+        self.write(ops).await.map(|_| ())
     }
 
     /// Delete a key
@@ -1736,30 +1756,72 @@ impl StorageAdapter for WalStorageAdapter {
     }
 
     async fn outbox_save(&self, id: &str, payload: &[u8]) -> Result<(), StorageError> {
-        self.inner
-            .outbox
-            .pin()
-            .insert(id.to_string(), payload.to_vec());
-        Ok(())
+        let _guard = self.inner.transaction_barrier.read().await;
+        self.write(vec![BatchOp::OutboxPut {
+            id: id.into(),
+            payload: payload.to_vec(),
+        }])
+        .await
+        .map(|_| ())
     }
 
     async fn outbox_list(&self) -> Result<Vec<(String, Vec<u8>)>, StorageError> {
-        Ok(self
-            .inner
-            .outbox
-            .pin()
-            .iter()
-            .map(|(key, value)| (key.to_string(), value.to_vec()))
-            .collect())
+        // Resolve a consistent set of locations without holding publication locks
+        // across I/O. A compaction can move a frame after the snapshot.
+        'snapshot: for _ in 0..=STALE_READ_RETRIES {
+            let locations: Vec<_> = {
+                let _visible = self.inner.publish.read();
+                self.inner
+                    .outbox
+                    .pin()
+                    .iter()
+                    .map(|(id, loc)| (id.clone(), *loc))
+                    .collect()
+            };
+            let mut messages = Vec::with_capacity(locations.len());
+            for (id, loc) in locations {
+                let bytes = match self.inner.wal.read(loc) {
+                    Ok(bytes) => bytes,
+                    Err(WalError::Moved { .. }) => continue 'snapshot,
+                    Err(error) => return Err(wal_err(error)),
+                };
+                let batch = Batch::decode(&bytes).map_err(wal_err)?;
+                let payload = batch
+                    .ops
+                    .into_iter()
+                    .rev()
+                    .find_map(|op| match op {
+                        BatchOp::OutboxPut { id: key, payload } if key == id => Some(Some(payload)),
+                        BatchOp::OutboxRemove { id: key } if key == id => Some(None),
+                        _ => None,
+                    })
+                    .flatten();
+                match payload {
+                    Some(payload) => messages.push((id, payload)),
+                    None if self.inner.outbox.pin().get(&id) != Some(&loc) => continue 'snapshot,
+                    None => {
+                        return Err(StorageError::Corruption(format!(
+                            "missing outbox entry at LSN {}",
+                            loc.lsn
+                        )))
+                    }
+                }
+            }
+            return Ok(messages);
+        }
+        Err(StorageError::Corruption(
+            "outbox snapshot locations remained stale".into(),
+        ))
     }
 
     async fn outbox_remove(&self, id: &str) -> Result<(), StorageError> {
-        self.inner.outbox.pin().remove(id);
-        Ok(())
+        let _guard = self.inner.transaction_barrier.read().await;
+        self.write(vec![BatchOp::OutboxRemove { id: id.into() }])
+            .await
+            .map(|_| ())
     }
 
-    /// The put and its event are one frame and one publish step: both visible, or
-    /// neither. The event itself is memory-only until Task 2.19 persists it in the frame.
+    /// Commit the key and event in one WAL frame and one publication step.
     async fn put_with_outbox(
         &self,
         key: &[u8],
@@ -1771,12 +1833,17 @@ impl StorageAdapter for WalStorageAdapter {
         self.inner
             .metrics
             .record_write((key.len() + value.len()) as u64);
-        let ops = vec![BatchOp::Put {
-            key: key.to_vec(),
-            value: value.to_vec(),
-        }];
-        let event = (outbox_id.to_string(), outbox_payload.to_vec());
-        self.write(ops, Some(event)).await.map(|_| ())
+        let ops = vec![
+            BatchOp::Put {
+                key: key.to_vec(),
+                value: value.to_vec(),
+            },
+            BatchOp::OutboxPut {
+                id: outbox_id.to_owned(),
+                payload: outbox_payload.to_vec(),
+            },
+        ];
+        self.write(ops).await.map(|_| ())
     }
 
     /// The delete and its event are one frame; see `put_with_outbox`.
@@ -1788,9 +1855,14 @@ impl StorageAdapter for WalStorageAdapter {
     ) -> Result<(), StorageError> {
         let _guard = self.inner.transaction_barrier.read().await;
         self.inner.metrics.record_write_batch(1, key.len() as u64);
-        let ops = vec![BatchOp::Delete { key: key.to_vec() }];
-        let event = (outbox_id.to_string(), outbox_payload.to_vec());
-        self.write(ops, Some(event)).await.map(|_| ())
+        let ops = vec![
+            BatchOp::Delete { key: key.to_vec() },
+            BatchOp::OutboxPut {
+                id: outbox_id.to_owned(),
+                payload: outbox_payload.to_vec(),
+            },
+        ];
+        self.write(ops).await.map(|_| ())
     }
 
     /// Every live key beginning with `prefix`, sorted by key, from the index.
@@ -1825,6 +1897,7 @@ impl StorageAdapter for WalStorageAdapter {
     ///   intermediate overwrites that compaction dropped, never a key's last write or a
     ///   delete. The floor is checked again after the scan, since a compaction raises it
     ///   before renaming anything it covers.
+    /// Outbox operations are replicated separately by id and never appear as user keys.
     async fn get_changes_since(&self, offset: u64) -> Result<Vec<Change>, StorageError> {
         self.scan_changes(offset).map(|(changes, _)| changes)
     }
@@ -2581,16 +2654,13 @@ mod tests {
         // `survivor` ends on a put, `casualty` ends on a delete: between them they cover
         // switching in both directions and a trailing delete.
         adapter
-            .write(
-                vec![
-                    put(b"survivor", b"first"),
-                    put(b"casualty", b"doomed"),
-                    delete(b"survivor"),
-                    put(b"survivor", b"second"),
-                    delete(b"casualty"),
-                ],
-                None,
-            )
+            .write(vec![
+                put(b"survivor", b"first"),
+                put(b"casualty", b"doomed"),
+                delete(b"survivor"),
+                put(b"survivor", b"second"),
+                delete(b"casualty"),
+            ])
             .await
             .expect("the batch commits");
         assert_eq!(adapter.max_offset(), 1, "the whole batch is one frame");

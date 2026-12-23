@@ -9,7 +9,7 @@
 //! invalid is ignored with a warning naming the file, and recovery falls back to an older
 //! one or to a full replay. Nothing repairs mid-log corruption automatically.
 
-use super::checkpoint::{self, Decoded};
+use super::checkpoint::{self, FullCheckpoint};
 use papaya::HashMap as LockFreeHashMap;
 use prkdb_core::vfs::{OpenMode, Vfs};
 use prkdb_core::wal::batch::{Batch, BatchOp};
@@ -42,11 +42,13 @@ pub struct RecoveryStats {
     pub rejected_checkpoints: Vec<String>,
 }
 
+type Outbox = LockFreeHashMap<String, RecordLoc>;
 type Index = LockFreeHashMap<Vec<u8>, RecordLoc>;
 
 /// Applies one frame to the index: puts insert the frame's location, deletes remove it.
 fn apply_frame(
     index: &Index,
+    outbox: &Outbox,
     loc: RecordLoc,
     kind: FrameKind,
     payload: &[u8],
@@ -68,6 +70,12 @@ fn apply_frame(
             BatchOp::Delete { key } => {
                 pinned.remove(&key);
             }
+            BatchOp::OutboxPut { id, .. } => {
+                outbox.pin().insert(id, loc);
+            }
+            BatchOp::OutboxRemove { id } => {
+                outbox.pin().remove(&id);
+            }
         }
     }
     Ok(())
@@ -85,8 +93,17 @@ fn reject(stats: &mut RecoveryStats, path: &Path, reason: impl std::fmt::Display
 }
 
 /// Loads a decoded checkpoint into the (empty) index; returns the LSN it covers.
-fn load_into(index: &Index, checkpoint: Decoded, stats: &mut RecoveryStats) -> Lsn {
-    let (covered, entries) = checkpoint;
+fn load_into(
+    index: &Index,
+    outbox: &Outbox,
+    checkpoint: FullCheckpoint,
+    stats: &mut RecoveryStats,
+) -> Lsn {
+    let (covered, entries, messages) = checkpoint;
+    let pending = outbox.pin();
+    for (id, loc) in messages {
+        pending.insert(id, loc);
+    }
     stats.checkpoint_lsn = Some(covered);
     stats.checkpoint_entries = entries.len() as u64;
     let pinned = index.pin();
@@ -116,6 +133,7 @@ pub(crate) fn open_and_recover(
     log_dir: &Path,
     opts: WalOptions,
     index: &Index,
+    outbox: &Outbox,
 ) -> Result<(Wal, RecoveryStats), WalError> {
     let mut stats = RecoveryStats::default();
     let mut candidates = match checkpoint::list_checkpoints(vfs.as_ref(), log_dir) {
@@ -131,10 +149,15 @@ pub(crate) fn open_and_recover(
     let mut replay_from = 1;
     let mut pending_check: Option<(PathBuf, Lsn, Vec<RecordLoc>)> = None;
     for (named, path) in candidates.by_ref() {
-        match checkpoint::read_checkpoint(vfs.as_ref(), &path, named) {
+        match checkpoint::read_indexes(vfs.as_ref(), &path, named) {
             Ok(decoded) => {
-                let locations = decoded.1.iter().map(|(_, loc)| *loc).collect();
-                replay_from = load_into(index, decoded, &mut stats) + 1;
+                let locations = decoded
+                    .1
+                    .iter()
+                    .map(|(_, loc)| *loc)
+                    .chain(decoded.2.iter().map(|(_, loc)| *loc))
+                    .collect();
+                replay_from = load_into(index, outbox, decoded, &mut stats) + 1;
                 pending_check = Some((path, named, locations));
                 break;
             }
@@ -150,7 +173,7 @@ pub(crate) fn open_and_recover(
             if loc.lsn >= replay_from {
                 replayed += 1;
             }
-            apply_frame(index, loc, kind, payload)?;
+            apply_frame(index, outbox, loc, kind, payload)?;
         }
         Ok(())
     })?;
@@ -174,31 +197,37 @@ pub(crate) fn open_and_recover(
     // The loaded checkpoint does not fit this log: start over on the open log.
     reject(&mut stats, &path, reason);
     index.pin().clear();
+    outbox.pin().clear();
     stats.checkpoint_lsn = None;
     stats.checkpoint_entries = 0;
     let mut from = 1;
     for (named, path) in candidates {
-        let older = match checkpoint::read_checkpoint(vfs.as_ref(), &path, named) {
+        let older = match checkpoint::read_indexes(vfs.as_ref(), &path, named) {
             Ok(older) => older,
             Err(e) => {
                 reject(&mut stats, &path, e);
                 continue;
             }
         };
-        let locations: Vec<RecordLoc> = older.1.iter().map(|(_, loc)| *loc).collect();
+        let locations: Vec<RecordLoc> = older
+            .1
+            .iter()
+            .map(|(_, loc)| *loc)
+            .chain(older.2.iter().map(|(_, loc)| *loc))
+            .collect();
         if let Err(reason) =
             checkpoint::validate_against_log(older.0, &locations, last_lsn, &segments)
         {
             reject(&mut stats, &path, reason);
             continue;
         }
-        from = load_into(index, older, &mut stats) + 1;
+        from = load_into(index, outbox, older, &mut stats) + 1;
         break;
     }
     let mut replayed = 0u64;
     wal.scan_from(from, &mut |loc, kind, payload| {
         replayed += 1;
-        apply_frame(index, loc, kind, payload)
+        apply_frame(index, outbox, loc, kind, payload)
     })?;
     stats.frames_replayed = replayed;
     Ok((wal, stats))

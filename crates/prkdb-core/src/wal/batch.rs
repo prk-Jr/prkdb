@@ -15,8 +15,9 @@
 //! the wrong decompressor.
 //!
 //! Ops: `u32 count`, then per op a tag byte: `1 Put: u32 klen | key | u32 vlen | value`,
-//! `2 Delete: u32 klen | key`. Tags 3-5 (outbox put, outbox remove, event) are added in
-//! Tasks 2.19-2.20, before the format is frozen by the golden directory in Task 2.24.
+//! `2 Delete: u32 klen | key`. Tags 3 and 4 carry an outbox put and remove
+//! respectively with the same layouts and a UTF-8 id in place of the key.
+//! The two namespaces are independent even when their bytes match.
 
 use super::frame::MAX_PAYLOAD_LEN;
 use super::{compress, decompress_bounded, CompressionConfig, CompressionType, WalError};
@@ -24,6 +25,8 @@ use super::{compress, decompress_bounded, CompressionConfig, CompressionType, Wa
 const BATCH_VERSION: u8 = 1;
 const TAG_PUT: u8 = 1;
 const TAG_DELETE: u8 = 2;
+const TAG_OUTBOX_PUT: u8 = 3;
+const TAG_OUTBOX_REMOVE: u8 = 4;
 /// Smallest possible encoded op: a `Delete` with a zero-length key (tag byte + 4-byte
 /// length prefix). Used only to cap a preallocation, not to reject anything.
 const MIN_OP_LEN: usize = 5;
@@ -32,6 +35,8 @@ const MIN_OP_LEN: usize = 5;
 pub enum BatchOp {
     Put { key: Vec<u8>, value: Vec<u8> },
     Delete { key: Vec<u8> },
+    OutboxPut { id: String, payload: Vec<u8> },
+    OutboxRemove { id: String },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -55,6 +60,18 @@ fn encode_ops(ops: &[BatchOp]) -> Vec<u8> {
                 buf.push(TAG_DELETE);
                 buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
                 buf.extend_from_slice(key);
+            }
+            BatchOp::OutboxPut { id, payload } => {
+                buf.push(TAG_OUTBOX_PUT);
+                buf.extend_from_slice(&(id.len() as u32).to_le_bytes());
+                buf.extend_from_slice(id.as_bytes());
+                buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                buf.extend_from_slice(payload);
+            }
+            BatchOp::OutboxRemove { id } => {
+                buf.push(TAG_OUTBOX_REMOVE);
+                buf.extend_from_slice(&(id.len() as u32).to_le_bytes());
+                buf.extend_from_slice(id.as_bytes());
             }
         }
     }
@@ -102,6 +119,19 @@ fn decode_ops(raw: &[u8]) -> Result<Batch, WalError> {
             TAG_DELETE => {
                 let key = take_bytes(raw, &mut pos)?.to_vec();
                 ops.push(BatchOp::Delete { key });
+            }
+            TAG_OUTBOX_PUT | TAG_OUTBOX_REMOVE => {
+                let id = std::str::from_utf8(take_bytes(raw, &mut pos)?)
+                    .map_err(|_| WalError::Serialization("invalid UTF-8 outbox id".into()))?
+                    .to_owned();
+                ops.push(if tag == TAG_OUTBOX_PUT {
+                    BatchOp::OutboxPut {
+                        id,
+                        payload: take_bytes(raw, &mut pos)?.to_vec(),
+                    }
+                } else {
+                    BatchOp::OutboxRemove { id }
+                });
             }
             other => {
                 return Err(WalError::Serialization(format!(
@@ -213,6 +243,36 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outbox_codec_checks_ids_and_lengths() {
+        let batch = Batch {
+            ops: vec![
+                BatchOp::OutboxPut {
+                    id: "é".into(),
+                    payload: vec![0xff, 0, 1],
+                },
+                BatchOp::OutboxRemove {
+                    id: "removed".into(),
+                },
+            ],
+        };
+        for cfg in [CompressionConfig::none(), lz4()] {
+            let bytes = batch.encode(&cfg).unwrap();
+            assert_eq!(Batch::decode(&bytes).unwrap(), batch);
+        }
+        let raw = encode_ops(&batch.ops);
+        assert_eq!(raw[4], 3);
+        assert_eq!(raw[18], 4);
+        for end in 0..raw.len() {
+            assert!(decode_ops(&raw[..end]).is_err());
+        }
+        for offset in [9, 23] {
+            let mut broken = raw.clone();
+            broken[offset] = 0xff;
+            assert!(decode_ops(&broken).is_err());
+        }
+    }
 
     fn lz4() -> CompressionConfig {
         CompressionConfig {

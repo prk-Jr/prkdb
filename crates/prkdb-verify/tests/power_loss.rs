@@ -636,3 +636,47 @@ async fn put_with_outbox_is_atomic_under_power_loss() {
         assert_eq!(value.as_ref(), events.get(&format!("event{i}")));
     }
 }
+
+/// A fresh checkpoint would force a sync and hide a missing compaction barrier.
+#[tokio::test(flavor = "multi_thread")]
+async fn outbox_replacement_is_durable_before_compaction_swap() {
+    for remove in [false, true] {
+        let fs = fresh();
+        let db = open(&fs, SyncMode::Fast);
+        db.outbox_save("id", b"old").await.unwrap();
+        for i in 0..100u32 {
+            db.put(&i.to_le_bytes(), &[1; 200]).await.unwrap();
+        }
+        db.flush().await.unwrap();
+        db.put(b"marker", b"before").await.unwrap();
+        if remove {
+            db.outbox_remove("id").await.unwrap();
+        } else {
+            db.outbox_save("id", b"new").await.unwrap();
+        }
+        let power = fs.clone();
+        let cut = db
+            .compact_with_hook(move |step| {
+                if matches!(step, CompactionStep::SegmentReplaced { .. }) {
+                    power.power_loss(&mut ChaCha8Rng::seed_from_u64(42), Tear::None);
+                    return Err("power cut".into());
+                }
+                Ok(())
+            })
+            .await;
+        assert!(cut.unwrap_err().to_string().contains("power cut"));
+        drop(db);
+        let db = open(&fs, SyncMode::Fast);
+        assert_eq!(
+            db.get(b"marker").await.unwrap().as_deref(),
+            Some(&b"before"[..])
+        );
+        let expected = if remove {
+            vec![]
+        } else {
+            vec![("id".to_owned(), b"new".to_vec())]
+        };
+        assert_eq!(db.outbox_list().await.unwrap(), expected);
+        assert_eq!(db.compaction_floor(), 0);
+    }
+}

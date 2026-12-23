@@ -172,6 +172,7 @@ pub(crate) type Index = LockFreeHashMap<Vec<u8>, RecordLoc>;
 pub(crate) struct Ctx<'a> {
     pub wal: &'a Wal,
     pub index: &'a Index,
+    pub outbox: &'a LockFreeHashMap<String, RecordLoc>,
     pub vfs: &'a dyn Vfs,
     pub log_dir: &'a Path,
     pub compression: &'a CompressionConfig,
@@ -256,8 +257,13 @@ impl Throttle {
 }
 
 /// An index entry to move when the segment's rewrite is swapped in.
+enum Target {
+    Key(Vec<u8>),
+    Outbox(String),
+}
+
 struct Relocation {
-    key: Vec<u8>,
+    target: Target,
     lsn: Lsn,
     to: RecordLoc,
 }
@@ -346,6 +352,7 @@ fn plan_segment(
     let mut superseded_by_delete = false;
     let mut max_dropped_delete: Lsn = 0;
     let index = ctx.index.pin();
+    let outbox = ctx.outbox.pin();
 
     ctx.wal
         .scan_sealed(seg.first_lsn, &mut |loc, kind, payload| {
@@ -361,6 +368,7 @@ fn plan_segment(
             // the only one replay leaves in effect. A delete marks its key seen (an earlier
             // put of that key in the frame is superseded inside the frame, durably).
             let mut seen: HashSet<&[u8]> = HashSet::new();
+            let mut seen_ids = HashSet::new();
             let mut keep = vec![false; ops.len()];
             for (i, op) in ops.iter().enumerate().rev() {
                 match op {
@@ -375,6 +383,21 @@ fn plan_segment(
                             // Superseded by a delete whose LSN is not known here.
                             None => superseded_by_delete = true,
                         }
+                    }
+                    BatchOp::OutboxPut { id, .. } => {
+                        if !seen_ids.insert(id.as_str()) {
+                            continue;
+                        }
+                        match outbox.get(id) {
+                            Some(at) if at.lsn == loc.lsn => keep[i] = true,
+                            Some(at) => durable_needed = durable_needed.max(at.lsn),
+                            None => superseded_by_delete = true,
+                        }
+                    }
+                    BatchOp::OutboxRemove { id } => {
+                        seen_ids.insert(id.as_str());
+                        // Outbox tombstones do not advance the key change-feed floor.
+                        keep[i] = loc.lsn >= horizon;
                     }
                     BatchOp::Delete { key } => {
                         seen.insert(key.as_slice());
@@ -413,13 +436,19 @@ fn plan_segment(
                 payload_len: new_payload.len() as u32,
             };
             for (op, k) in ops.iter().zip(&keep) {
-                if let (BatchOp::Put { key, .. }, true) = (op, *k) {
-                    relocations.push(Relocation {
-                        key: key.clone(),
-                        lsn: loc.lsn,
-                        to,
-                    });
+                if !*k {
+                    continue;
                 }
+                let target = match op {
+                    BatchOp::Put { key, .. } => Target::Key(key.clone()),
+                    BatchOp::OutboxPut { id, .. } => Target::Outbox(id.clone()),
+                    _ => continue,
+                };
+                relocations.push(Relocation {
+                    target,
+                    lsn: loc.lsn,
+                    to,
+                });
             }
             if sink.file.is_some() {
                 throttle.charge((FRAME_HEADER_LEN + new_payload.len()) as u64, ctx.stop);
@@ -526,10 +555,19 @@ fn step(hook: &mut StepHook<'_>, at: CompactionStep) -> Result<(), StorageError>
 /// Moves the index entries of a rewritten segment's live puts to their new offsets: only
 /// an entry whose LSN is still the frame's (a key overwritten meanwhile keeps its newer
 /// location).
-fn relocate(index: &Index, relocations: Vec<Relocation>) {
-    let pinned = index.pin();
+fn relocate(ctx: &Ctx<'_>, relocations: Vec<Relocation>) {
+    let keys = ctx.index.pin();
+    let outbox = ctx.outbox.pin();
     for r in relocations {
-        pinned.update(r.key, |at| if at.lsn == r.lsn { r.to } else { *at });
+        let update = |at: &RecordLoc| if at.lsn == r.lsn { r.to } else { *at };
+        match r.target {
+            Target::Key(key) => {
+                keys.update(key, update);
+            }
+            Target::Outbox(id) => {
+                outbox.update(id, update);
+            }
+        }
     }
 }
 
@@ -684,7 +722,6 @@ pub(crate) fn run(
                 return stopped(report, &lengths);
             }
             let seg = &sealed[i];
-            let index = ctx.index;
             let relocations = plan.relocations;
             let generation = ctx.wal.segment_generation(seg.first_lsn);
             if let Err(e) = ctx.wal.replace_segment(seg.first_lsn, &path) {
@@ -692,13 +729,13 @@ pub(crate) fn run(
                 // Swapped despite the error (a failed directory sync after the rename):
                 // move the index anyway, so reads never depend on the replaced file.
                 if ctx.wal.segment_generation(seg.first_lsn) != generation {
-                    relocate(index, relocations);
+                    relocate(ctx, relocations);
                     ctx.wal.release_replaced(seg.first_lsn);
                 }
                 return Err(wal_storage_err(e));
             }
             let start = Instant::now();
-            relocate(index, relocations);
+            relocate(ctx, relocations);
             let held = start.elapsed();
             ctx.wal.release_replaced(seg.first_lsn);
             report.longest_index_update = report.longest_index_update.max(held);
