@@ -181,12 +181,22 @@ title = "Default WAL adapter keeps outbox in memory only; partitioned adapter di
 area = "events"
 severity = "high"
 phase = 2
-status = "open"
+status = "fixed"
 sources = ["audit-2026-09-23#10"]
 evidence = [
   "crates/prkdb/src/storage/wal_adapter.rs:2482",
   "crates/prkdb/src/storage/collection_partitioned_adapter.rs:525",
 ]
+regression_tests = [
+  "test:crates/prkdb/tests/outbox_cdc_tests.rs::wal_outbox_survives_restart",
+  "test:crates/prkdb/tests/outbox_cdc_tests.rs::partitioned_outbox_survives_restart_with_its_data",
+  "test:crates/prkdb/tests/outbox_cdc_tests.rs::changes_since_skips_outbox_ops",
+  "test:crates/prkdb/tests/outbox_cdc_tests.rs::checkpoint_preserves_outbox_and_replays_later_changes",
+  "test:crates/prkdb-verify/tests/power_loss.rs::put_with_outbox_is_atomic_under_power_loss",
+  "test:crates/prkdb-verify/tests/power_loss.rs::outbox_replacement_is_durable_before_compaction_swap",
+  "test:crates/prkdb/tests/compaction_test.rs::compaction_keeps_live_outbox_entries",
+]
+changes = ["acd3e84bfc74d276082e4682e85a35ee04f38cc3"]
 
 [[finding]]
 id = "EVT-03"

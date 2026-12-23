@@ -28,7 +28,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | STO-02 | critical | 2 | fixed | Writes acked before fsync; SyncMode::Durable never honored |
 | DOC-02 | high | 5 | open | Rust client samples use PrkDbClient::new without credentials; Python client has no credential parameter |
 | DOC-03 | high | 5 | open | Transactions, TTL, secondary-index, custom-adapter, and ORM doc samples do not compile |
-| EVT-02 | high | 2 | open | Default WAL adapter keeps outbox in memory only; partitioned adapter discards outbox writes and returns Ok |
+| EVT-02 | high | 2 | fixed | Default WAL adapter keeps outbox in memory only; partitioned adapter discards outbox writes and returns Ok |
 | EVT-03 | high | 3 | open | Mixed-partition batch routes all events to the first item's partition |
 | EVT-04 | high | 3 | open | Sled "atomic" outbox methods apply two independent tree batches |
 | EVT-05 | high | 3 | open | put_with_outbox errors fall back to a non-atomic path, hiding real errors |
