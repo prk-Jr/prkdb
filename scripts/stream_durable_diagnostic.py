@@ -14,6 +14,7 @@ import re
 import resource
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -187,18 +188,91 @@ def contain_owned_root(directory,deadline):
     return proof
 
 
-def ownership_command(output,directory,deadline):
+WITNESS_UID = 0
+
+
+def ownership_witness(path, binding, launcher):
+    def unique(items):
+        require(len(items)==len(dict(items)), 'duplicate witness key')
+        return dict(items)
+
+    require(not path.parent.is_symlink(), 'unsafe ownership directory')
+    fd=os.open(path,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW)
+    with os.fdopen(fd,'rb') as stream:
+        info=os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid==WITNESS_UID and info.st_nlink==1
+                and not info.st_mode & 0o022 and 0<info.st_size<=1024,'unsafe ownership witness')
+        data=stream.read(1025)
+        require(len(data)==info.st_size,'ownership witness changed')
+    witness=json.loads(data,object_pairs_hook=unique)
+    keys={'child_pid','supervisor_pid','pgid','invocation','deadline_ns'}
+    if path.name=='root-wait.json':
+        keys.update(('status','completed_ns'))
+    require(type(witness) is dict and set(witness)==keys
+            and all(type(witness[k]) is int for k in keys-{'invocation'})
+            and all(witness[k]==v for k,v in binding.items()),'ownership witness identity differs')
+    group=witness['pgid']
+    supervisor=witness['supervisor_pid']
+    require(1<group<2**31 and 1<supervisor<2**31 and witness['child_pid']==group
+            and group not in (supervisor,launcher,os.getpid(),os.getpgrp())
+            and supervisor not in (os.getpid(),os.getpgrp()),'unsafe ownership group')
+    return witness
+
+
+def contain_ownership(directory,launcher,binding):
+    # Keep sudo alive until the privileged parent has collected its child.
+    deadline=Deadline(binding['deadline_ns']+5*10**9)
+    proof=dict(actual_group_known=False,qualified_cleanup=False,uncontained=True,
+               signal=None,probe=None,deadline_ns=deadline.end_ns)
+    def send(name,flag):
+        argv=['sudo','-n','kill',flag,'--',f'-{group}']
+        timeout=min(5,deadline.remaining())
+        proof[name]=dict(argv=argv,timeout_s=timeout)
+        result=subprocess.run(argv,capture_output=True,text=True,check=False,timeout=timeout,start_new_session=True)
+        proof[name].update(exit_code=result.returncode,stdout=result.stdout,stderr=result.stderr)
+        deadline.remaining()
+        return result.returncode!=0 and result.stderr.strip().lower().endswith('no such process')
+    try:
+        witness=ownership_witness(directory/'root-group.json',binding,launcher.pid)
+        group=witness['pgid']
+        proof.update(actual_group_known=True,actual_group=group,witness=witness)
+        proof['signal_ns']=time.monotonic_ns()
+        require(proof['signal_ns']>=binding['deadline_ns'],'ownership deadline not reached')
+        absent=send('signal','-KILL')
+        require(absent or proof['signal']['exit_code']==0,'group signal refused')
+        proof['launcher_exit']=launcher.wait(timeout=deadline.remaining())
+        proof['launcher_ns']=time.monotonic_ns()
+        deadline.remaining()
+        receipt=ownership_witness(directory/'root-wait.json',witness,launcher.pid)
+        proof['receipt']=receipt
+        require(proof['signal_ns']<=receipt['completed_ns']<=proof['launcher_ns']
+                and receipt['status']==-signal.SIGKILL
+                and proof['launcher_exit']==receipt['status']%256,'ownership wait or launcher status differs')
+        require(send('probe','-0'),'child group absence not established')
+        proof.update(qualified_cleanup=True,uncontained=False)
+    except (OSError,DiagnosticError,ValueError,RecursionError,subprocess.SubprocessError) as failure:
+        proof['error']=str(failure)
+    finally:
+        dump(directory/'root-containment.json',proof)
+    require(proof['qualified_cleanup'],'ownership containment unqualified')
+    return proof['launcher_exit']
+
+
+def ownership_command(output,directory,deadline,invocation=None):
     return ['sudo','-n','env','-i','PATH='+os.environ.get('PATH','/usr/bin:/bin'),'LANG=C.UTF-8',
             'python3','-B',SELF,'ownership-supervisor','--output',str(output),'--directory',str(directory),
-            '--owner',f'{os.getuid()}:{os.getgid()}','--deadline-ns',str(deadline.end_ns)]
+            '--owner',f'{os.getuid()}:{os.getgid()}','--deadline-ns',str(deadline.end_ns),
+            '--invocation',invocation or os.urandom(16).hex()]
 
 
 def ownership_cleanup(output,final_deadline):
     directory=Path(output)/'finalization';directory.mkdir()
     # Reserve 15 seconds for containment/reaping and final hashing/metadata.
-    command_deadline=Deadline(final_deadline.end_ns-15*10**9)
-    command=ownership_command(output,directory,command_deadline)
-    dump(directory/'command.json',dict(argv=command,deadline_ns=command_deadline.end_ns))
+    command_deadline=Deadline(min(final_deadline.end_ns-15*10**9,time.monotonic_ns()+120*10**9))
+    binding=dict(invocation=os.urandom(16).hex(),deadline_ns=command_deadline.end_ns)
+    command=ownership_command(output,directory,command_deadline,binding['invocation'])
+    dump(directory/'command.json',dict(argv=command,**binding))
+    timed_out=False
     p=None;code=None;error=None;cleanup=[];root_contained=None
     try:
         with (directory/'stdout.txt').open('w') as stdout,(directory/'stderr.txt').open('w') as stderr:
@@ -206,19 +280,20 @@ def ownership_cleanup(output,final_deadline):
             code=p.wait(timeout=command_deadline.timeout())
     except (OSError,DiagnosticError,subprocess.SubprocessError) as failure:
         error=str(failure)
-        if p is not None and (directory/'root-group.json').exists():
-            try:
-                proof=contain_owned_root(directory,Deadline(final_deadline.end_ns-10*10**9))
-                root_contained=proof['qualified_cleanup']
-            except (OSError,DiagnosticError,subprocess.SubprocessError) as failure:cleanup.append(str(failure))
-        elif p is not None and command[:1]==['sudo']:
-            cleanup.append('ownership actual root group unknown')
-    finally:
+        timed_out=isinstance(failure,subprocess.TimeoutExpired)
         if p is not None:
+            root_contained=False
+            try:
+                code=contain_ownership(directory,p,binding)
+                root_contained=True
+            except (OSError,DiagnosticError,subprocess.SubprocessError) as containment:
+                cleanup.append(str(containment))
+    finally:
+        if p is not None and not root_contained:
             try:
                 legacy.kill_group(p.pid);code=p.wait(timeout=min(5,final_deadline.remaining()))
             except (OSError,DiagnosticError,subprocess.SubprocessError) as failure:cleanup.append(str(failure))
-        proof=dict(exit_code=code,error=error,cleanup_errors=cleanup,outer_cleanup_complete=not cleanup,
+        proof=dict(exit_code=code,error=error,timed_out=timed_out,cleanup_errors=cleanup,outer_cleanup_complete=not cleanup,
                    root_contained=root_contained,remaining_aggregate_s=max(0,(final_deadline.end_ns-time.monotonic_ns())/1e9))
         dump(directory/'exit.json',proof);dump(Path(output)/'ownership.json',proof)
     require(code==0 and error is None and not cleanup,'ownership repair failed; contained cleanup prefix retained')
@@ -227,17 +302,24 @@ def ownership_cleanup(output,final_deadline):
 def ownership_targets(output,owner):
     # Native runtime entries already belong to the ordinary native UID. Prune
     # their top-level directory before asking chown to recurse through observers.
-    return ['chown','-R',owner,'--',*[str(p) for p in Path(output).iterdir() if p.name!='runtime']]
+    # Snapshot finalization entries before supervise publishes the root witnesses.
+    entries=[p for p in Path(output).iterdir() if p.name not in ('runtime','finalization')]
+    entries.extend((Path(output)/'finalization').iterdir())
+    return ['chown','-R',owner,'--',*map(str,entries)]
 
 
-def ownership_supervisor(output,directory,owner,deadline):
+def ownership_supervisor(output,directory,owner,deadline,invocation):
     require(os.geteuid()==0,'ownership supervisor requires root')
     require(re.fullmatch(r'\d+:\d+',owner),'invalid ordinary ownership identity')
     directory=Path(directory)
     before=legacy.resource_proof();dump(directory/'root-before.json',before)
-    code=legacy.supervise(ownership_targets(output,owner),directory/'root-group.json',timeout=deadline.timeout())
+    code=legacy.supervise(ownership_targets(output,owner),directory/'root-group.json',
+                          ownership=dict(invocation=invocation,deadline_ns=deadline.end_ns))
     after=legacy.resource_proof();dump(directory/'root-after.json',after)
     uid,gid=map(int,owner.split(':'));os.chown(directory/'root-after.json',uid,gid)
+    if code==0:
+        for name in ('root-group.json','root-wait.json'):
+            os.chown(directory/name,uid,gid,follow_symlinks=False)
     require(before['nofile']==after['nofile'],'ownership supervisor changed root NOFILE')
     return code
 
@@ -1238,13 +1320,14 @@ def main():
     for name in ('proof','directory','output'):p.add_argument('--'+name,required=True)
     p.add_argument('--deadline-ns',type=int,required=True);p.add_argument('command',nargs=argparse.REMAINDER)
     p=sub.add_parser('ownership-supervisor')
+    p.add_argument('--invocation',required=True)
     for name in ('output','directory','owner'):p.add_argument('--'+name,required=True)
     p.add_argument('--deadline-ns',type=int,required=True)
     args=parser.parse_args()
     try:
         if args.operation=='snapshot-source':snapshot_source(args.root,args.side,args.output)
         elif args.operation=='build-manifest':build_manifest(args)
-        elif args.operation=='ownership-supervisor':return ownership_supervisor(args.output,args.directory,args.owner,Deadline(args.deadline_ns))
+        elif args.operation=='ownership-supervisor':return ownership_supervisor(args.output,args.directory,args.owner,Deadline(args.deadline_ns),args.invocation)
         elif args.operation=='qualify-recorders':print(json.dumps(qualify_recorders_only(args.output),indent=2))
         elif args.operation in ('run','qualify'):print(json.dumps(run(args.manifest,args.output,args.operation=='qualify'),indent=2))
         else:

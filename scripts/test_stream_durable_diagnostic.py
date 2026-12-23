@@ -643,6 +643,16 @@ class DurableDiagnosticTests(unittest.TestCase):
             self.assertFalse(saved['complete'])
             self.assertEqual(saved['verdict'],'inconclusive')
 
+    def test_ownership_success_returns_both_witnesses_to_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);directory=root/'finalization';directory.mkdir()
+            owner=f'{os.getuid()}:{os.getgid()}'
+            with patch.object(d.os,'geteuid',return_value=0),patch.object(d.legacy,'resource_proof',return_value=dict(nofile=1024)), \
+                 patch.object(d,'ownership_targets',return_value=[os.sys.executable,'-c','pass']),patch.object(d.os,'chown') as chown:
+                self.assertEqual(d.ownership_supervisor(root,directory,owner,d.Deadline(d.time.monotonic_ns()+10**10),'c'*32),0)
+            self.assertEqual(json.loads((directory/'root-wait.json').read_text())['status'],0)
+            self.assertEqual([c.args[0].name for c in chown.call_args_list],['root-after.json','root-group.json','root-wait.json'])
+
     def test_ownership_cleanup_is_contained_and_preserves_real_exit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
@@ -792,10 +802,12 @@ class DurableDiagnosticTests(unittest.TestCase):
     def test_ownership_prunes_runtime_before_recursive_chown(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);(root/'runtime').mkdir();(root/'finalization').mkdir();(root/'cpu.data').write_bytes(b'raw')
+            (root/'finalization/root-before.json').touch()
             argv=d.ownership_targets(root,'1000:1000')
             self.assertNotIn(str(root/'runtime'),argv)
             self.assertIn(str(root/'cpu.data'),argv)
-            self.assertIn(str(root/'finalization'),argv)
+            self.assertIn(str(root/'finalization/root-before.json'),argv)
+            self.assertNotIn(str(root/'finalization'),argv)
 
     def test_interval_analysis_obeys_nonresetting_operation_deadline(self):
         rep=d.validate_observations(self.metadata(),self.events(),d.SOURCES['A'],0,10)

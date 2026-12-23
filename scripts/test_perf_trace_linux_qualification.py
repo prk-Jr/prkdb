@@ -285,6 +285,10 @@ class QualificationTests(unittest.TestCase):
         q = self.driver()
         root, receipt = self.package(q)
         expected = {
+            'scripts/stream_durable_diagnostic.py': 'c7e1c2ff66d73b2d7698e43c71722b56913590f0bc2aef791d9f835cc6b7c2db',
+            'scripts/test_stream_durable_diagnostic.py': '99d65df24fa6a67056bcfef18a9ee3c1024a7c9ed1342503929940ad7a52432e',
+            'scripts/wal_stall_diagnostic.py': '4394d1703e811b108b0100cf2f4aea7de6150042b776d086cfb27f06df89735b',
+            'scripts/test_wal_stall_diagnostic.py': '3b8aedc4f2580486ddeea094aa21afe2c4c6d92f61e4cd5b7d34558cd22aea05',
             'scripts/perf_trace_decode.py': '718a0e228ee7a1a6f0fbd18f130b31da937345752a6e4b6e2bd537490ed45143',
             'scripts/test_perf_trace_decode.py': 'f130077a95801faf104b15e0383fc4d10799e4a31099c8dc7fa201cd96b2ac02',
             'scripts/wal_descriptor_diagnostic.py': 'd79e83169429a690d071a6898331322cd41767adde00f9c37319f28f29365bca',
@@ -619,6 +623,9 @@ class QualificationTests(unittest.TestCase):
             else:
                 (root / mode / 'finalization').mkdir(parents=True)
             args = q.parser().parse_args(['root-fixture', '--mode', mode, '--root', str(root), '--runner-temp', str(temp), '--nonce', nonce, '--uid', str(os.getuid()), '--gid', str(os.getgid()), '--deadline-ns', str(time.monotonic_ns()+60*10**9)])
+            if mode == 'deadline':
+                args.invocation = 'b'*32
+                args.command_deadline_ns = time.monotonic_ns()+10**9
             with patch.object(q.sys, 'platform', 'linux'), patch.object(q.os, 'geteuid', return_value=0), patch.object(native.legacy, 'resource_proof', return_value=resources) as proof, patch.object(native.legacy, 'supervise', return_value=expected) as supervise:
                 self.assertEqual(q.root_fixture(args), expected)
             if mode == 'protect':
@@ -632,7 +639,10 @@ class QualificationTests(unittest.TestCase):
                 self.assertEqual(proof.call_count, 2)
                 command, witness = supervise.call_args.args
                 self.assertEqual(witness, root / mode / 'finalization/root-group.json')
-                self.assertEqual(supervise.call_args.kwargs, {'timeout': 120})
+                options = dict(timeout=120)
+                if mode == 'deadline':
+                    options.update(ownership=dict(invocation=args.invocation, deadline_ns=args.command_deadline_ns))
+                self.assertEqual(supervise.call_args.kwargs, options)
                 self.assertEqual(q.strict_json(root / mode / 'finalization/fixture-root-before.json'), resources)
                 self.assertEqual(q.strict_json(root / mode / 'finalization/fixture-root-after.json'), resources)
                 if mode == 'rescue':
@@ -701,35 +711,92 @@ class QualificationTests(unittest.TestCase):
                     self.assertFalse((root / 'protected/control-receipt.json').exists())
 
     def test_actual_cleanup_timeout_requires_signal_probe_and_live_witness(self):
-        q = self.driver()
         import stream_durable_diagnostic as native
-        for probe_absent in (True, False):
-            root = self.base / ('deadline-' + str(probe_absent))
-            root.mkdir()
-            class Process:
-                pid = 99999
-                calls = 0
-                def __init__(self, *args, **kwargs):
-                    directory = root / 'deadline'
-                    q.write_json(directory / 'finalization/root-group.json', {'supervisor_pid': 313131, 'child_pid': 424242, 'pgid': 424242})
-                    q.write_json(directory / 'child-live.json', {'pid':424242, 'pgid':424242, 'live_ns':time.monotonic_ns()})
-                def wait(self, timeout):
-                    self.calls += 1
-                    if self.calls == 1:
-                        raise subprocess.TimeoutExpired('fixed root fixture', timeout)
-                    return -9
-            def signal_probe(argv, **kwargs):
-                self.assertEqual(argv[-1], '-424242')
-                is_probe = '-0' in argv
-                return SimpleNamespace(returncode=1 if is_probe and probe_absent else 0, stdout='', stderr='No such process' if is_probe and probe_absent else '')
-            with patch.object(native.subprocess, 'Popen', Process), patch.object(native.subprocess, 'run', side_effect=signal_probe) as signals, patch.object(native.legacy, 'kill_group'), patch.object(q, 'process_absent', return_value={'absent':probe_absent}):
-                if probe_absent:
-                    proof = q.fixed_control(root, 'deadline', 'a'*32, os.getuid(), os.getgid(), time.monotonic_ns()+120*10**9, self.base)
-                    self.assertTrue(proof['timed_out'])
-                    self.assertEqual(signals.call_count, 2)
-                else:
-                    with self.assertRaises(q.Error):
-                        q.fixed_control(root, 'deadline', 'a'*32, os.getuid(), os.getgid(), time.monotonic_ns()+120*10**9, self.base)
+        import threading
+        q = self.driver()
+        for case in ('ok', 'survivor', 'permission', 'unknown', 'postmortem', 'launcher', 'expired',
+                     'missing', 'forged', 'late', 'status', 'mismatch', 'stale', 'unsafe', 'bad-owner'):
+            with self.subTest(case=case):
+                root = self.base / case
+                root.mkdir()
+                directory = root / 'deadline'
+                call = directory / 'finalization'
+                events = []
+                release = threading.Event()
+                now = [time.monotonic_ns()]
+                class Process:
+                    pid = 99999
+                    calls = 0
+                    def __init__(self, *args, **kwargs):
+                        command = q.strict_json(call / 'command.json')
+                        self.end = command['deadline_ns']
+                        self.group = dict(supervisor_pid=313131, child_pid=424242, pgid=424242,
+                                          invocation=command.get('invocation'), deadline_ns=self.end)
+                        if case == 'stale':
+                            self.group['deadline_ns'] -= 1
+                        if case == 'unsafe':
+                            self.group.update(pgid=os.getpgrp(), child_pid=os.getpgrp())
+                        q.write_json(call / 'root-group.json', self.group)
+                        q.write_json(directory / 'child-live.json', dict(pid=424242, pgid=424242, live_ns=now[0]))
+                    def wait(self, timeout):
+                        self.calls += 1
+                        if self.calls == 1:
+                            now[0] = self.end
+                            raise subprocess.TimeoutExpired('fixed root fixture', timeout)
+                        if self.calls == 2 and release.is_set():
+                            receipt = dict(self.group, status=-9, completed_ns=now[0])
+                            if case == 'late':
+                                receipt['completed_ns'] += 6 * 10**9
+                            if case == 'mismatch':
+                                receipt['supervisor_pid'] += 1
+                            if case == 'status':
+                                receipt['status'] = 0
+                            if case == 'forged':
+                                receipt['invocation'] = '0'*32
+                            if case != 'missing':
+                                q.write_json(call / 'root-wait.json', receipt)
+                            if case == 'expired':
+                                now[0] += 5 * 10**9
+                            events.extend(['receipt', 'launcher'])
+                        return 1 if case == 'launcher' else 247
+                def signal_probe(argv, **kwargs):
+                    self.assertEqual(argv[-1], '-424242')
+                    self.assertLessEqual(kwargs['timeout'], 5)
+                    if '-KILL' in argv:
+                        events.append('signal')
+                        release.set()
+                        return SimpleNamespace(returncode=0, stdout='', stderr='')
+                    events.append('probe')
+                    error = {'permission':'Operation not permitted', 'unknown':'unknown'}.get(case, 'No such process')
+                    return SimpleNamespace(returncode=int(case != 'survivor'), stdout='', stderr=error)
+                def postmortem(*args):
+                    self.assertTrue((directory / 'inventory.json').exists())
+                    events.append('postmortem')
+                    return {'absent':case != 'postmortem'}
+                with patch.object(native.subprocess, 'Popen', Process), patch.object(native.subprocess, 'run', side_effect=signal_probe), \
+                     patch.object(native.legacy, 'kill_group') as emergency, patch.object(q, 'process_absent', side_effect=postmortem), \
+                     patch.object(time, 'monotonic_ns', side_effect=lambda:now[0]), \
+                     patch.object(native, 'WITNESS_UID', -1 if case == 'bad-owner' else os.getuid(), create=True):
+                    def run():
+                        return q.fixed_control(root, 'deadline', 'a'*32, os.getuid(), os.getgid(), now[0]+120*10**9, self.base)
+                    if case == 'ok':
+                        proof = run()
+                        self.assertEqual(events, ['signal', 'receipt', 'launcher', 'probe', 'postmortem'])
+                        self.assertTrue(proof['timed_out'])
+                        emergency.assert_not_called()
+                    else:
+                        with self.assertRaises((q.Error, native.DiagnosticError)):
+                            run()
+                        if case != 'postmortem':
+                            emergency.assert_called_once_with(Process.pid)
+                        if case in ('unsafe', 'bad-owner', 'stale'):
+                            self.assertEqual(events, [])
+                    saved = q.strict_json(directory / 'ownership.json')
+                    self.assertTrue(saved['timed_out'])
+                    self.assertEqual(saved['root_contained'], case in ('ok', 'postmortem'))
+                    self.assertEqual(q.strict_json(directory / 'result.json')['verdict'], 'inconclusive')
+                    self.assertIn('finalization/root-containment.json',
+                                  [row['path'] for row in q.strict_json(directory / 'inventory.json')['files']])
 
     def test_controls_stop_after_first_unexpected_result(self):
         q = self.driver()

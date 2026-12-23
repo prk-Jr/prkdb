@@ -51,6 +51,25 @@ LIFECYCLE_FILES = {
         blob='9727a56d615917afcf7cd7325fe71d1c3a67dad0', bytes=33155,
         sha256='e56bdcf2709df57f3f4cd85bca75c85c9d4fb6e25ee5c4728e393a7da31e7ae1'),
 }
+# Ownership wait receipts on top of package 2b234b0.
+OWNERSHIP_FILES = {
+    'scripts/stream_durable_diagnostic.py': dict(
+        base_blob='394d2adfe47907fbf67b2d16e7984986dec21f86',
+        blob='26708ac86039ead64a9066ec28b2b5e5a81a4f48', bytes=83598,
+        sha256='c7e1c2ff66d73b2d7698e43c71722b56913590f0bc2aef791d9f835cc6b7c2db'),
+    'scripts/test_stream_durable_diagnostic.py': dict(
+        base_blob='62a8d10bddb795ce1624b931595e167ae917462d',
+        blob='82b99857d74e5c447798291865c5189c10067f07', bytes=96268,
+        sha256='99d65df24fa6a67056bcfef18a9ee3c1024a7c9ed1342503929940ad7a52432e'),
+    'scripts/wal_stall_diagnostic.py': dict(
+        base_blob='e7ed38987af3ed3065ed28acbe682e226240190e',
+        blob='e82f1031baf016d7b632f2fbfad4f08aad2bd1d4', bytes=33165,
+        sha256='4394d1703e811b108b0100cf2f4aea7de6150042b776d086cfb27f06df89735b'),
+    'scripts/test_wal_stall_diagnostic.py': dict(
+        base_blob='1d736f62ba0d3ec5de4420c2ddbee86c2093262b',
+        blob='52e95297955535539c69ad775d178dac616159d9', bytes=25568,
+        sha256='3b8aedc4f2580486ddeea094aa21afe2c4c6d92f61e4cd5b7d34558cd22aea05'),
+}
 LAUNCH_MANIFEST = 'scripts/testdata/perf_trace/linux-qualification-launches.json'
 LAUNCH_BASE = 'e4542a1d1e3aac00bc949d99a0442c258a08e348'
 LAUNCH_PATHS = tuple('scripts/' + name + '.py' for name in (
@@ -180,7 +199,10 @@ def sources(repo):
                 require(launch['base_blob'] == base_blob and launch['base_sha256'] == row['sha256'],
                         'launch base binding changed: ' + name)
                 base_blob = launch['blob']
-            if name in LIFECYCLE_FILES:
+            if name in OWNERSHIP_FILES:
+                require(OWNERSHIP_FILES[name] == dict(files[name], blob=blob, base_blob=base_blob),
+                        'ownership source binding changed: ' + name)
+            elif name in LIFECYCLE_FILES:
                 require(LIFECYCLE_FILES[name] == dict(files[name], blob=blob, base_blob=base_blob),
                         'lifecycle source binding changed: ' + name)
             elif name in LAUNCH_PATHS:
@@ -425,7 +447,13 @@ def root_fixture(args):
         command = [sys.executable, '-B', '-c', code, str(root / 'deadline/child-live.json')]
     write_json(directory / 'fixture-root-before.json', before)
     try:
-        return legacy.supervise(command, directory / 'root-group.json', timeout=120)
+        options = {}
+        if args.mode == 'deadline':
+            require(args.invocation and re.fullmatch('[0-9a-f]{32}', args.invocation)
+                    and args.command_deadline_ns and args.command_deadline_ns + 15 * 10**9 <= args.deadline_ns,
+                    'invalid ownership control binding')
+            options['ownership'] = dict(invocation=args.invocation, deadline_ns=args.command_deadline_ns)
+        return legacy.supervise(command, directory / 'root-group.json', timeout=120, **options)
     finally:
         write_json(directory / 'fixture-root-after.json', legacy.resource_proof())
 
@@ -436,12 +464,19 @@ def fixture_command(root, mode, nonce, uid, gid, deadline, runner_temp):
             '--uid', str(uid), '--gid', str(gid), '--deadline-ns', str(deadline)]
 
 
-def process_absent(group):
+def process_absent(group, deadline):
     # Group disappearance, including descendants, is established by actual sudo kill -0.
     require(type(group) is int and group > 1, 'unknown root group')
-    p = subprocess.run(['sudo', '-n', 'kill', '-0', '--', '-' + str(group)], capture_output=True, text=True, timeout=5, check=False)
-    return dict(argv=p.args, exit_code=p.returncode, stdout=p.stdout, stderr=p.stderr,
-                absent=p.returncode != 0 and 'no such process' in p.stderr.lower())
+    argv = ['sudo', '-n', 'kill', '-0', '--', '-' + str(group)]
+    if deadline.end_ns <= time.monotonic_ns():
+        return dict(argv=argv, absent=False, error='postmortem budget exhausted')
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=min(5, deadline.remaining()), check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        return dict(argv=argv, absent=False, error=str(error))
+    return dict(argv=argv, exit_code=p.returncode, stdout=p.stdout, stderr=p.stderr,
+                absent=p.returncode != 0 and p.stderr.strip().lower().endswith('no such process')
+                and time.monotonic_ns() < deadline.end_ns)
 
 
 def fixed_control(root, mode, nonce, uid, gid, deadline, runner_temp):
@@ -482,8 +517,11 @@ def fixed_control(root, mode, nonce, uid, gid, deadline, runner_temp):
     else:
         final = native.Deadline(min(deadline, time.monotonic_ns() + 16 * 10**9))
         original = native.ownership_command
-        def factory(output, call, command_deadline):
-            return fixture_command(root, mode, nonce, uid, gid, deadline, runner_temp)
+        def factory(output, call, command_deadline, invocation):
+            command = fixture_command(root, mode, nonce, uid, gid, deadline, runner_temp)
+            if mode == 'deadline':
+                command.extend(['--command-deadline-ns', str(command_deadline.end_ns), '--invocation', invocation])
+            return command
         native.ownership_command = factory
         try:
             try:
@@ -501,18 +539,23 @@ def fixed_control(root, mode, nonce, uid, gid, deadline, runner_temp):
             pass  # The actual failed finalizer preserves its own inconclusive result.
         require(strict_json(directory / 'result.json').get('complete') is False, 'native failure masked')
         exitproof = strict_json(directory / 'ownership.json')
-        group = legacy.read_owned_group(directory / 'finalization/root-group.json')
+        if mode == 'deadline':
+            containment = strict_json(directory / 'finalization/root-containment.json')
+            require(containment.get('actual_group_known') is True, 'untrusted ownership witness')
+            group = containment['actual_group']
+        else:
+            group = legacy.read_owned_group(directory / 'finalization/root-group.json')
         require(group is not None, 'actual root group unknown')
-        probe = process_absent(group)
+        probe = process_absent(group, final)
         write_json(directory / 'postmortem-group-probe.json', probe)
         proof.update(actual_group_known=True, child_absent=probe['absent'], contained=probe['absent'], native_exit=exitproof)
         if mode == 'deadline':
             live = strict_json(directory / 'child-live.json')
-            containment = strict_json(directory / 'finalization/root-containment.json')
             command = strict_json(directory / 'finalization/command.json')
             require(live['pgid'] == live['pid'] == group and live['live_ns'] < command['deadline_ns'], 'child not live before deadline')
-            proof.update(timed_out=exitproof['error'] is not None and exitproof['root_contained'] is True,
-                         contained=containment.get('qualified_cleanup') is True and containment.get('actual_group') == group and probe['absent'], live=live)
+            proof.update(timed_out=exitproof['timed_out'] is True and exitproof['error'] is not None,
+                         contained=exitproof['root_contained'] is True and exitproof['outer_cleanup_complete'] is True
+                         and containment.get('qualified_cleanup') is True and probe['absent'], live=live)
         else:
             prefix = directory / 'unreadable-prefix'
             expected = identity(b'controlled finalization failure prefix\n')
@@ -593,6 +636,8 @@ def parser():
     fixture.add_argument('--uid', type=int, required=True)
     fixture.add_argument('--gid', type=int, required=True)
     fixture.add_argument('--deadline-ns', type=int, required=True)
+    fixture.add_argument('--command-deadline-ns', type=int)
+    fixture.add_argument('--invocation')
     return p
 
 

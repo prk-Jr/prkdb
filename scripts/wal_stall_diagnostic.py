@@ -258,12 +258,31 @@ def snapshot_after(directory, tmpdir):
     return snapshot
 
 
-def supervise(command, group_file, timeout=120):
+def publish_witness(path, value):
+    with path.open('x') as stream:
+        json.dump(value, stream, allow_nan=False)
+        stream.flush()
+        os.fchmod(stream.fileno(), 0o644)
+
+
+def supervise(command, group_file, timeout=120, *, ownership=None):
     """Runs inside sudo, owning the actual command session rather than sudo's PTY."""
     require(os.geteuid() == 0, 'root supervisor required for privileged commands')
     require(0 < timeout <= 120 and command, 'invalid root command/containment budget')
     group_file = Path(group_file)
     require(not group_file.exists(), 'fresh root group witness required')
+    if ownership is not None:
+        wait_file = group_file.with_name('root-wait.json')
+        require(not wait_file.exists() and re.fullmatch('[0-9a-f]{32}', ownership['invocation'])
+                and 0 < ownership['deadline_ns'] - time.monotonic_ns() <= 120 * 10**9,
+                'invalid ownership invocation')
+        cutoff = ownership['deadline_ns'] + 5 * 10**9
+
+    def remaining(limit):
+        if ownership is None:
+            return limit
+        return max(0, min(limit, (cutoff - time.monotonic_ns()) / 1e9))
+
     p = subprocess.Popen(command, start_new_session=True)
     previous = {}
     def kill_group(sig):
@@ -275,23 +294,31 @@ def supervise(command, group_file, timeout=120):
         kill_group(signal.SIGKILL)
         raise DiagnosticError(f'root supervisor interrupted by {signum}')
     try:
-        dump(group_file, {'supervisor_pid': os.getpid(), 'child_pid': p.pid, 'pgid': p.pid})
-        group_file.chmod(0o644)
+        group = dict(supervisor_pid=os.getpid(), child_pid=p.pid, pgid=p.pid)
+        if ownership is None:
+            dump(group_file, group)
+            group_file.chmod(0o644)
+        else:
+            group.update(ownership)
+            publish_witness(group_file, group)
         for sig in (signal.SIGTERM, signal.SIGINT):
             previous[sig] = signal.signal(sig, interrupted)
         try:
-            return p.wait(timeout=timeout)
+            status = p.wait(timeout=remaining(timeout))
+            if ownership is not None:
+                publish_witness(wait_file, dict(group, status=status, completed_ns=time.monotonic_ns()))
+            return status
         except subprocess.TimeoutExpired as error:
             kill_group(signal.SIGTERM)
             try:
-                p.wait(timeout=1)
+                p.wait(timeout=remaining(1))
             except subprocess.TimeoutExpired:
                 pass
             raise DiagnosticError('root command exceeded containment budget') from error
     finally:
         # Even if the parent exited on TERM, a descendant may have ignored it.
         kill_group(signal.SIGKILL)
-        p.wait(timeout=5)
+        p.wait(timeout=remaining(5))
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 

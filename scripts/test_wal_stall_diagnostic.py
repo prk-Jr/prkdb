@@ -440,6 +440,23 @@ class ContainmentTests(unittest.TestCase):
                     os.killpg(child.pid, diagnostic.signal.SIGKILL)
                     child.wait(timeout=5)
 
+    def test_ownership_wait_receipt_is_exclusive_and_records_real_wait(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(diagnostic.os, 'geteuid', return_value=0):
+            group = Path(tmp)/'root-group.json'
+            wait = Path(tmp)/'root-wait.json'
+            binding = dict(invocation='a'*32, deadline_ns=diagnostic.time.monotonic_ns()+10**9)
+            command = [sys.executable, '-c', 'import os; os.kill(os.getpid(),9)']
+            self.assertEqual(diagnostic.supervise(command, group, ownership=binding), -9)
+            receipt = json.loads(wait.read_text())
+            witness = json.loads(group.read_text())
+            self.assertEqual(receipt, dict(witness, status=-9, completed_ns=receipt['completed_ns']))
+            self.assertLessEqual(receipt['completed_ns'], diagnostic.time.monotonic_ns())
+            self.assertEqual(witness, dict(binding, supervisor_pid=os.getpid(), child_pid=witness['pgid'], pgid=witness['pgid']))
+            group.unlink()
+            with self.assertRaises((diagnostic.DiagnosticError, FileExistsError)):
+                diagnostic.supervise(command, group, ownership=binding)
+            self.assertEqual(json.loads(wait.read_text()), receipt)
+
     def test_supervisor_records_own_root_child_group_before_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             groupfile = Path(tmp)/'group.json'
