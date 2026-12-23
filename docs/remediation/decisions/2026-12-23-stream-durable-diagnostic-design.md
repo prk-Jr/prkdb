@@ -136,8 +136,14 @@ incomplete run remains ineligible for timing or attribution. The runner
 requires a clean tools checkout at the reviewed revision before packaging
 and again before importing the tools for the paired run.
 
+Run 51377323521 stopped during scheduler qualification before any database
+work. A process exit contained a spaced thread name. The successor preserves
+names in exit, fork, rename, wakeup and switch records and rejects ambiguous
+fields. Offline analysis of both retained traces passed. Live qualification
+and a complete paired schedule are still required.
+
 The workflow verifies the pinned qualification package at
-`ecd63c0498d295e44be911f407dd6f4004391b05`, three native recorder proofs
+`2b234b0624202ff3bd9b7a6220cfd193b8beb011`, three native recorder proofs
 and three real control proofs. Both evidence inventories must pass before
 building. The marked calls use the scheduler recorder. Write and sync
 intervals come from in-process markers on that same call. The separate
