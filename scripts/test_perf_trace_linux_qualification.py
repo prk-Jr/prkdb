@@ -281,6 +281,31 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaises(q.Error):
             q.sources(root)
 
+    def test_switch_decoder_package_rejects_source_and_archive_drift(self):
+        q = self.driver()
+        root, receipt = self.package(q)
+        expected = {
+            'scripts/perf_trace_decode.py': '3ea952d8f230971d9e864733fab41396d37f1160ce357170f7135a53aa2accfa',
+            'scripts/test_perf_trace_decode.py': 'd5f60abed1498838d600ab48915f4b844fbba21c9953e4ae94aa7549f13ca7bd',
+        }
+        for name, digest in expected.items():
+            with self.subTest(name=name):
+                self.assertEqual(receipt['files'][name]['sha256'], digest)
+                source = root / name
+                archived = Path(receipt['output']) / 'tooling' / name
+                original = source.read_bytes()
+                self.assertEqual(archived.read_bytes(), original)
+                changed = bytes([original[0] ^ 1]) + original[1:]
+                source.write_bytes(changed)
+                with self.assertRaises(q.Error):
+                    q.sources(root)
+                source.write_bytes(original)
+                archived.write_bytes(changed)
+                with self.assertRaises(q.Error):
+                    q.verify_tooling(root, receipt)
+                archived.write_bytes(original)
+                q.verify_tooling(root, receipt)
+
     def test_launch_overlay_archive_and_current_source_drift_are_refused(self):
         q = self.driver()
         root, receipt = self.package(q)

@@ -61,6 +61,17 @@ def task_name(value, label, *, spaces=False):
     return name
 
 
+def switch_name(value, label):
+    # sched_switch delimits each name by its PID field. Keep spaces verbatim
+    # without allowing a name to introduce another field or record.
+    name = task_name(value, label, spaces=True)
+    require(name.strip(' ') and ' prev_pid=' not in name and ' next_pid=' not in name,
+            f'unsupported {label}')
+    for part in name.split():
+        safe_string(part, label, token=True)
+    return name
+
+
 def state_text(value):
     integer(value, 'scheduler state', high=511)
     bits = ((1, 'S'), (2, 'D'), (4, 'T'), (8, 't'), (16, 'X'), (32, 'Z'), (64, 'P'), (128, 'I'))
@@ -110,7 +121,7 @@ def canonical_detail(event, fields):
     if event == 'sched:sched_switch':
         parts = []
         for side in ('prev', 'next'):
-            parts.extend((side + '_comm=' + task_name(fields.get(side + '_comm'), side + ' comm'),
+            parts.extend((side + '_comm=' + switch_name(fields.get(side + '_comm'), side + ' comm'),
                           side + '_pid=' + str(integer(fields.get(side + '_pid'), side + ' pid', high=(1 << 31) - 1)),
                           side + '_prio=' + str(integer(fields.get(side + '_prio'), side + ' priority', high=(1 << 31) - 1))))
             if side == 'prev':

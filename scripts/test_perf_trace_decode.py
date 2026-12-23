@@ -44,6 +44,35 @@ class DecodeBoundaryTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(DecodeError):
                 decoder.canonical_text([bad])
 
+    def test_switch_names_round_trip_through_scheduler_parser(self):
+        import wal_descriptor_diagnostic as legacy
+
+        fields = dict(prev_pid=2214, prev_prio=120, prev_state=1,
+                      next_pid=43125, next_prio=120)
+        for prev, nxt in (('.NET Timer', 'tokio-rt-worker'),
+                          ('tokio-rt-worker', '.NET TP Worker'),
+                          ('.NET TP Gate', 'a  b c ')):
+            with self.subTest(prev=prev, nxt=nxt):
+                event = dict(stamp=123, offset=8, pid=2205, tid=2214, cpu=3,
+                             event='sched:sched_switch',
+                             fields=dict(fields, prev_comm=prev.encode().ljust(16, b'\0'),
+                                         next_comm=nxt.encode().ljust(16, b'\0')))
+                row, = legacy.parse_records(decoder.canonical_text([event]), True)
+                self.assertEqual(row['fields'], dict(prev_comm=prev, next_comm=nxt,
+                                 prev_pid='2214', next_pid='43125', prev_state='S',
+                                 prev_prio='120', next_prio='120'))
+
+    def test_switch_spaces_do_not_relax_other_token_checks(self):
+        fields = dict(prev_pid=1, prev_prio=120, prev_state=1, prev_comm=b'worker',
+                      next_pid=2, next_prio=120, next_comm=b'other')
+        for key in ('prev_comm', 'next_comm'):
+            for bad in (b'', b' ', b'a\tb', b'a\nb', b'a\rb', b'a\x7fb', b'\xff',
+                        b'a|b', b'a ==> b', b'a'*16, b'a prev_pid=9'):
+                with self.subTest(key=key, bad=bad), self.assertRaises(DecodeError):
+                    decoder.canonical_detail('sched:sched_switch', dict(fields, **{key: bad}))
+        with self.assertRaises(DecodeError):
+            decoder.task_name(b'two words', 'wake comm')
+
     def test_scheduler_state_and_caller_sentinel_are_preserved(self):
         event = dict(stamp=123, offset=8, pid=3067, tid=-1, cpu=0, comm=b'',
                      event='sched:sched_switch', fields=dict(common_pid=3069,

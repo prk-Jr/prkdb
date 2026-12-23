@@ -31,6 +31,18 @@ DATA = ('README.md', 'provenance.json', 'linux7-syscalls.perf', 'linux617-syscal
 IMPORTED = tuple('scripts/' + prefix + name + '.py' for name in RUNTIME_MODULES for prefix in ('', 'test_')) + tuple('scripts/testdata/perf_trace/' + name for name in DATA)
 SOURCE_MANIFEST = 'scripts/testdata/perf_trace/linux-qualification-sources.json'
 SOURCE_MANIFEST_SHA256 = 'e45a97433b27ade26e98ab3ed00b6184a14d3a571283b59115eccfa7c7aa6a1a'
+# Exact replacements from c8120de99bd664119dc9329ecbb9a64aca6d8a8c.
+# The pinned historical manifest still identifies the original two blobs.
+SWITCH_DECODER = {
+    'scripts/perf_trace_decode.py': dict(
+        base_blob='29e5bc7a2679138b67768b9b07ab3149ea893e58',
+        blob='8320d76050dd039504b0de49451cd836eb6d899d', bytes=10748,
+        sha256='3ea952d8f230971d9e864733fab41396d37f1160ce357170f7135a53aa2accfa'),
+    'scripts/test_perf_trace_decode.py': dict(
+        base_blob='c772e19ee772a8ee65d9ee60a82397f9420cffb1',
+        blob='0a3333286e6d74558bfe6ccee75a3c26eb742df7', bytes=8120,
+        sha256='d5f60abed1498838d600ab48915f4b844fbba21c9953e4ae94aa7549f13ca7bd'),
+}
 LAUNCH_MANIFEST = 'scripts/testdata/perf_trace/linux-qualification-launches.json'
 LAUNCH_BASE = 'e4542a1d1e3aac00bc949d99a0442c258a08e348'
 LAUNCH_PATHS = tuple('scripts/' + name + '.py' for name in (
@@ -148,7 +160,10 @@ def sources(repo):
             require(type(row['bytes']) is int and row['bytes'] > 0 and row['donor'] == DONOR
                     and type(row['sha256']) is str and re.fullmatch('[0-9a-f]{64}', row['sha256'])
                     and type(row['blob']) is str and re.fullmatch('[0-9a-f]{40}', row['blob']), 'donor entry identity')
-            if name in LAUNCH_PATHS:
+            if name in SWITCH_DECODER:
+                require(SWITCH_DECODER[name] == dict(files[name], blob=blob, base_blob=row['blob']),
+                        'switch decoder source binding changed: ' + name)
+            elif name in LAUNCH_PATHS:
                 launch = launches['files'][name]
                 require(type(launch) is dict and set(launch) == {'base_blob', 'base_sha256', 'blob', 'sha256', 'bytes'}, 'launch entry schema')
                 require(type(launch['bytes']) is int and launch['bytes'] > 0
