@@ -55,8 +55,8 @@ LIFECYCLE_FILES = {
 OWNERSHIP_FILES = {
     'scripts/stream_durable_diagnostic.py': dict(
         base_blob='394d2adfe47907fbf67b2d16e7984986dec21f86',
-        blob='26708ac86039ead64a9066ec28b2b5e5a81a4f48', bytes=83598,
-        sha256='c7e1c2ff66d73b2d7698e43c71722b56913590f0bc2aef791d9f835cc6b7c2db'),
+        blob='8f234dd71176777cdee74955f4b19d876c63cd07', bytes=84724,
+        sha256='d5e83115919c8809aa80fa61e27ffa7131de76a20dd1abb4575d236e0bca3534'),
     'scripts/test_stream_durable_diagnostic.py': dict(
         base_blob='62a8d10bddb795ce1624b931595e167ae917462d',
         blob='82b99857d74e5c447798291865c5189c10067f07', bytes=96268,
@@ -465,18 +465,16 @@ def fixture_command(root, mode, nonce, uid, gid, deadline, runner_temp):
 
 
 def process_absent(group, deadline):
+    import stream_durable_diagnostic as native
     # Group disappearance, including descendants, is established by actual sudo kill -0.
     require(type(group) is int and group > 1, 'unknown root group')
     argv = ['sudo', '-n', 'kill', '-0', '--', '-' + str(group)]
-    if deadline.end_ns <= time.monotonic_ns():
-        return dict(argv=argv, absent=False, error='postmortem budget exhausted')
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=min(5, deadline.remaining()), check=False)
-    except (OSError, subprocess.SubprocessError) as error:
+    except (OSError, subprocess.SubprocessError, native.DiagnosticError) as error:
         return dict(argv=argv, absent=False, error=str(error))
     return dict(argv=argv, exit_code=p.returncode, stdout=p.stdout, stderr=p.stderr,
-                absent=p.returncode != 0 and p.stderr.strip().lower().endswith('no such process')
-                and time.monotonic_ns() < deadline.end_ns)
+                absent=native.group_absent(p, group) and time.monotonic_ns() < deadline.end_ns)
 
 
 def fixed_control(root, mode, nonce, uid, gid, deadline, runner_temp):
@@ -541,22 +539,30 @@ def fixed_control(root, mode, nonce, uid, gid, deadline, runner_temp):
         exitproof = strict_json(directory / 'ownership.json')
         if mode == 'deadline':
             containment = strict_json(directory / 'finalization/root-containment.json')
-            require(containment.get('actual_group_known') is True, 'untrusted ownership witness')
-            group = containment['actual_group']
+            group = containment.get('actual_group') if containment.get('actual_group_known') is True else None
         else:
             group = legacy.read_owned_group(directory / 'finalization/root-group.json')
-        require(group is not None, 'actual root group unknown')
-        probe = process_absent(group, final)
+        probe = (process_absent(group, final) if group is not None
+                 else dict(absent=False, error='actual root group unknown'))
         write_json(directory / 'postmortem-group-probe.json', probe)
-        proof.update(actual_group_known=True, child_absent=probe['absent'], contained=probe['absent'], native_exit=exitproof)
+        proof.update(actual_group_known=group is not None, child_absent=probe['absent'], contained=probe['absent'], native_exit=exitproof)
         if mode == 'deadline':
+            first = (exitproof['root_contained'] is True and exitproof['outer_cleanup_complete'] is True
+                     and containment.get('qualified_cleanup') is True)
+            qualified = first and probe['absent']
+            emergency = exitproof['emergency']
+            if not qualified and emergency is None:
+                emergency = native.ownership_emergency(None, exitproof['exit_code'], final)
+            write_json(directory / 'containment-result.json', dict(first_probe_qualified=first,
+                       postmortem=probe, qualified_cleanup=qualified, emergency=emergency))
+            require(group is not None, 'untrusted ownership witness')
             live = strict_json(directory / 'child-live.json')
             command = strict_json(directory / 'finalization/command.json')
             require(live['pgid'] == live['pid'] == group and live['live_ns'] < command['deadline_ns'], 'child not live before deadline')
             proof.update(timed_out=exitproof['timed_out'] is True and exitproof['error'] is not None,
-                         contained=exitproof['root_contained'] is True and exitproof['outer_cleanup_complete'] is True
-                         and containment.get('qualified_cleanup') is True and probe['absent'], live=live)
+                         contained=qualified, live=live)
         else:
+            require(group is not None, 'actual root group unknown')
             prefix = directory / 'unreadable-prefix'
             expected = identity(b'controlled finalization failure prefix\n')
             before = strict_json(directory / 'prefix-before.json')

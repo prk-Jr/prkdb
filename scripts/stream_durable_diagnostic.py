@@ -219,6 +219,12 @@ def ownership_witness(path, binding, launcher):
     return witness
 
 
+def group_absent(result,group):
+    # Exact Linux kill diagnostic. Mixed output cannot prove which operation failed.
+    return (result.returncode==1 and result.stdout==''
+            and result.stderr==f'kill: (-{group}): No such process\n')
+
+
 def contain_ownership(directory,launcher,binding):
     # Keep sudo alive until the privileged parent has collected its child.
     deadline=Deadline(binding['deadline_ns']+5*10**9)
@@ -231,7 +237,7 @@ def contain_ownership(directory,launcher,binding):
         result=subprocess.run(argv,capture_output=True,text=True,check=False,timeout=timeout,start_new_session=True)
         proof[name].update(exit_code=result.returncode,stdout=result.stdout,stderr=result.stderr)
         deadline.remaining()
-        return result.returncode!=0 and result.stderr.strip().lower().endswith('no such process')
+        return group_absent(result,group)
     try:
         witness=ownership_witness(directory/'root-group.json',binding,launcher.pid)
         group=witness['pgid']
@@ -254,8 +260,25 @@ def contain_ownership(directory,launcher,binding):
         proof['error']=str(failure)
     finally:
         dump(directory/'root-containment.json',proof)
-    require(proof['qualified_cleanup'],'ownership containment unqualified')
-    return proof['launcher_exit']
+    return proof
+
+
+def ownership_emergency(launcher,code,deadline):
+    # Once wait returned, the PID can be reused. Never signal by saved number.
+    result=dict(signalled=False,exit_code=code,deadline_ns=deadline.end_ns)
+    if launcher is not None and code is None:
+        try:
+            result['exit_code']=launcher.poll()
+            if result['exit_code'] is None:
+                deadline.remaining()
+                legacy.kill_group(launcher.pid)
+                result['signalled']=True
+                result['exit_code']=launcher.wait(timeout=min(5,deadline.remaining()))
+        except (OSError,DiagnosticError,subprocess.SubprocessError) as failure:
+            result['error']=str(failure)
+    result['owned_launcher_remaining']=result['exit_code'] is None
+    result['end_ns']=time.monotonic_ns()
+    return result
 
 
 def ownership_command(output,directory,deadline,invocation=None):
@@ -273,7 +296,7 @@ def ownership_cleanup(output,final_deadline):
     command=ownership_command(output,directory,command_deadline,binding['invocation'])
     dump(directory/'command.json',dict(argv=command,**binding))
     timed_out=False
-    p=None;code=None;error=None;cleanup=[];root_contained=None
+    p=None;code=None;error=None;cleanup=[];root_contained=None;emergency=None
     try:
         with (directory/'stdout.txt').open('w') as stdout,(directory/'stderr.txt').open('w') as stderr:
             p=subprocess.Popen(command,stdout=stdout,stderr=stderr,start_new_session=True)
@@ -284,16 +307,21 @@ def ownership_cleanup(output,final_deadline):
         if p is not None:
             root_contained=False
             try:
-                code=contain_ownership(directory,p,binding)
-                root_contained=True
+                containment=contain_ownership(directory,p,binding)
+                code=containment.get('launcher_exit')
+                root_contained=containment['qualified_cleanup']
+                if not root_contained:
+                    cleanup.append(containment['error'])
             except (OSError,DiagnosticError,subprocess.SubprocessError) as containment:
                 cleanup.append(str(containment))
     finally:
-        if p is not None and not root_contained:
-            try:
-                legacy.kill_group(p.pid);code=p.wait(timeout=min(5,final_deadline.remaining()))
-            except (OSError,DiagnosticError,subprocess.SubprocessError) as failure:cleanup.append(str(failure))
-        proof=dict(exit_code=code,error=error,timed_out=timed_out,cleanup_errors=cleanup,outer_cleanup_complete=not cleanup,
+        if p is not None and root_contained is False:
+            emergency=ownership_emergency(p,code,final_deadline)
+            code=emergency['exit_code']
+            if 'error' in emergency:
+                cleanup.append(emergency['error'])
+        proof=dict(exit_code=code,error=error,timed_out=timed_out,emergency=emergency,
+                   cleanup_errors=cleanup,outer_cleanup_complete=not cleanup,
                    root_contained=root_contained,remaining_aggregate_s=max(0,(final_deadline.end_ns-time.monotonic_ns())/1e9))
         dump(directory/'exit.json',proof);dump(Path(output)/'ownership.json',proof)
     require(code==0 and error is None and not cleanup,'ownership repair failed; contained cleanup prefix retained')

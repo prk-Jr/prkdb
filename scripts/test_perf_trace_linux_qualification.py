@@ -285,7 +285,7 @@ class QualificationTests(unittest.TestCase):
         q = self.driver()
         root, receipt = self.package(q)
         expected = {
-            'scripts/stream_durable_diagnostic.py': 'c7e1c2ff66d73b2d7698e43c71722b56913590f0bc2aef791d9f835cc6b7c2db',
+            'scripts/stream_durable_diagnostic.py': 'd5e83115919c8809aa80fa61e27ffa7131de76a20dd1abb4575d236e0bca3534',
             'scripts/test_stream_durable_diagnostic.py': '99d65df24fa6a67056bcfef18a9ee3c1024a7c9ed1342503929940ad7a52432e',
             'scripts/wal_stall_diagnostic.py': '4394d1703e811b108b0100cf2f4aea7de6150042b776d086cfb27f06df89735b',
             'scripts/test_wal_stall_diagnostic.py': '3b8aedc4f2580486ddeea094aa21afe2c4c6d92f61e4cd5b7d34558cd22aea05',
@@ -715,6 +715,7 @@ class QualificationTests(unittest.TestCase):
         import threading
         q = self.driver()
         for case in ('ok', 'survivor', 'permission', 'unknown', 'postmortem', 'launcher', 'expired',
+                     'mixed', 'wrong-group', 'bad-stdout', 'wrong-code', 'post-mixed', 'post-wrong-group', 'wait-timeout',
                      'missing', 'forged', 'late', 'status', 'mismatch', 'stale', 'unsafe', 'bad-owner'):
             with self.subTest(case=case):
                 root = self.base / case
@@ -738,11 +739,16 @@ class QualificationTests(unittest.TestCase):
                             self.group.update(pgid=os.getpgrp(), child_pid=os.getpgrp())
                         q.write_json(call / 'root-group.json', self.group)
                         q.write_json(directory / 'child-live.json', dict(pid=424242, pgid=424242, live_ns=now[0]))
+                    def poll(self):
+                        return getattr(self, 'returncode', None)
                     def wait(self, timeout):
                         self.calls += 1
                         if self.calls == 1:
                             now[0] = self.end
                             raise subprocess.TimeoutExpired('fixed root fixture', timeout)
+                        if self.calls == 2 and case == 'wait-timeout':
+                            now[0] += 5 * 10**9
+                            raise subprocess.TimeoutExpired('launcher', timeout)
                         if self.calls == 2 and release.is_set():
                             receipt = dict(self.group, status=-9, completed_ns=now[0])
                             if case == 'late':
@@ -758,7 +764,8 @@ class QualificationTests(unittest.TestCase):
                             if case == 'expired':
                                 now[0] += 5 * 10**9
                             events.extend(['receipt', 'launcher'])
-                        return 1 if case == 'launcher' else 247
+                        self.returncode = 1 if case == 'launcher' else 247
+                        return self.returncode
                 def signal_probe(argv, **kwargs):
                     self.assertEqual(argv[-1], '-424242')
                     self.assertLessEqual(kwargs['timeout'], 5)
@@ -766,15 +773,18 @@ class QualificationTests(unittest.TestCase):
                         events.append('signal')
                         release.set()
                         return SimpleNamespace(returncode=0, stdout='', stderr='')
-                    events.append('probe')
-                    error = {'permission':'Operation not permitted', 'unknown':'unknown'}.get(case, 'No such process')
-                    return SimpleNamespace(returncode=int(case != 'survivor'), stdout='', stderr=error)
-                def postmortem(*args):
-                    self.assertTrue((directory / 'inventory.json').exists())
-                    events.append('postmortem')
-                    return {'absent':case != 'postmortem'}
+                    post = (directory / 'inventory.json').exists()
+                    events.append('postmortem' if post else 'probe')
+                    failure = case.removeprefix('post-') if post and case.startswith('post-') else ('' if post else case)
+                    absent = 'kill: (-424242): No such process\n'
+                    error = {'permission':'Operation not permitted', 'unknown':'unknown',
+                             'mixed':'Operation not permitted\n'+absent,
+                             'wrong-group':absent.replace('424242','424243')}.get(failure, absent)
+                    code = 0 if (post and case == 'postmortem') or failure == 'survivor' else 1
+                    return subprocess.CompletedProcess(argv, 2 if failure == 'wrong-code' else code,
+                                                       'warning' if failure == 'bad-stdout' else '', error)
                 with patch.object(native.subprocess, 'Popen', Process), patch.object(native.subprocess, 'run', side_effect=signal_probe), \
-                     patch.object(native.legacy, 'kill_group') as emergency, patch.object(q, 'process_absent', side_effect=postmortem), \
+                     patch.object(native.legacy, 'kill_group') as emergency, \
                      patch.object(time, 'monotonic_ns', side_effect=lambda:now[0]), \
                      patch.object(native, 'WITNESS_UID', -1 if case == 'bad-owner' else os.getuid(), create=True):
                     def run():
@@ -787,13 +797,21 @@ class QualificationTests(unittest.TestCase):
                     else:
                         with self.assertRaises((q.Error, native.DiagnosticError)):
                             run()
-                        if case != 'postmortem':
+                        if case in ('unsafe', 'bad-owner', 'stale', 'wait-timeout'):
                             emergency.assert_called_once_with(Process.pid)
-                        if case in ('unsafe', 'bad-owner', 'stale'):
-                            self.assertEqual(events, [])
+                            self.assertEqual(events, ['signal', 'postmortem'] if case == 'wait-timeout' else [])
+                        else:
+                            emergency.assert_not_called()
+                        final = q.strict_json(directory / 'containment-result.json')
+                        self.assertFalse(final['qualified_cleanup'])
+                        self.assertFalse(final['emergency']['owned_launcher_remaining'])
+                        if case.startswith('post'):
+                            self.assertTrue(final['first_probe_qualified'])
+                            self.assertFalse(final['emergency']['signalled'])
+                            self.assertEqual(events, ['signal', 'receipt', 'launcher', 'probe', 'postmortem'])
                     saved = q.strict_json(directory / 'ownership.json')
                     self.assertTrue(saved['timed_out'])
-                    self.assertEqual(saved['root_contained'], case in ('ok', 'postmortem'))
+                    self.assertEqual(saved['root_contained'], case == 'ok' or case.startswith('post'))
                     self.assertEqual(q.strict_json(directory / 'result.json')['verdict'], 'inconclusive')
                     self.assertIn('finalization/root-containment.json',
                                   [row['path'] for row in q.strict_json(directory / 'inventory.json')['files']])
