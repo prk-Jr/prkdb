@@ -1,0 +1,88 @@
+diff --git a/crates/prkdb/benches/wal_write_path.rs b/crates/prkdb/benches/wal_write_path.rs
+--- a/crates/prkdb/benches/wal_write_path.rs
++++ b/crates/prkdb/benches/wal_write_path.rs
+@@ -42,7 +42,7 @@
+ //!
+ //! Run: `cargo bench -p prkdb --bench wal_write_path`
+ //! Env: `SPIKE_WARMUP_MS` (default 1000), `SPIKE_MEASURE_MS` (default 3000),
+-//!      `SPIKE_FILTER` (substring of the cell name, e.g. `fast/64w`),
++//!      `SPIKE_FILTER` (exact diagnostic cell name),
+ //!      `SPIKE_REPS` (default 1). (The names predate the rename; CI passes them.)
+
+ mod support {
+@@ -183,6 +183,7 @@
+     // Ops are counted when they *start* inside the window, so the window is the divisor.
+     let secs = window.measure.as_secs_f64();
+     all.sort_unstable();
++    println!("DIAGNOSTIC {} {}", name, all.len());
+     CellResult {
+         name,
+         writers,
+@@ -564,7 +565,15 @@
+         .and_then(|v| v.parse().ok())
+         .unwrap_or(1);
+
++    assert!(matches!(
++        filter.as_str(),
++        "stream_append/durable/1w/1k/b1" | "wal_durable/1w/1k"
++    ));
++    assert_eq!(warmup, Duration::from_millis(1000));
++    assert_eq!(measure, Duration::from_millis(3000));
++    assert_eq!(reps, 1);
+     let rt = tokio::runtime::Builder::new_multi_thread()
++        .worker_threads(4)
+         .enable_all()
+         .build()
+         .expect("runtime");
+@@ -574,7 +583,7 @@
+         "- warm-up {} ms, measure {} ms, reps {reps}, tokio worker threads = {}",
+         warmup.as_millis(),
+         measure.as_millis(),
+-        std::thread::available_parallelism().map_or(0, |n| n.get())
++        4
+     );
+     println!("- load average at start: {}", load_avg());
+
+@@ -597,7 +606,7 @@
+             for writers in [1usize, 8, 64] {
+                 for kind in kinds {
+                     let name = format!("{kind}/{writers}w/{}k", value_size / 1024);
+-                    if !filter.is_empty() && !name.contains(&filter) {
++                    if name != filter {
+                         continue;
+                     }
+                     cell_id += 1;
+@@ -684,7 +693,7 @@
+                             "stream_append/{mode_name}/{writers}w/{}k/b{batch}",
+                             value_size / 1024
+                         );
+-                        if !filter.is_empty() && !name.contains(&filter) {
++                        if name != filter {
+                             continue;
+                         }
+                         cell_id += 1;
+@@ -718,7 +727,7 @@
+         }
+
+         let name = "stream_append_retention/durable/64w/1k/b1".to_string();
+-        if filter.is_empty() || name.contains(&filter) {
++        if name == filter {
+             cell_id += 1;
+             let dir = base.path().join(format!("cell_{cell_id}"));
+             let (r, counts) = rt.block_on(async {
+@@ -774,7 +783,7 @@
+         for (value_size, cold) in [(1024usize, false), (64 * 1024, true)] {
+             let kind = if cold { "cold" } else { "tail" };
+             let name = format!("stream_read/{kind}/{}k", value_size / 1024);
+-            if !filter.is_empty() && !name.contains(&filter) {
++            if name != filter {
+                 continue;
+             }
+             cell_id += 1;
+@@ -791,4 +800,5 @@
+             let _ = std::fs::remove_dir_all(&dir);
+         }
+     }
+-}
++    assert_eq!(cell_id, 1);
++}

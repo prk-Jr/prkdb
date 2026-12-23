@@ -26,7 +26,11 @@ on:
         required: false
         default: none
         type: choice
-        options: [none, wal-bench, iai, stream-read-profile, stream-read-symbols]
+        options: [none, wal-bench, iai, stream-read-profile, stream-read-symbols, stream-durable-pair]
+      manifest:
+        description: "stream-durable-pair only, SHA-256 of reviewed source manifest"
+        required: false
+        default: ""
       base_ref:
         description: "wal-bench only: also bench this ref first, in the same job"
         required: false
@@ -36,8 +40,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: remediation-gate-${{ inputs.ref }}
-  cancel-in-progress: true
+  group: remediation-gate-${{ inputs.probe == 'stream-durable-pair' && 'paired-diagnostic' || inputs.ref }}
+  cancel-in-progress: ${{ inputs.probe != 'stream-durable-pair' }}
 
 jobs:
   # Resolves `inputs.ref` to a commit SHA once, so every other job checks out the exact
@@ -51,6 +55,19 @@ jobs:
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
     steps:
+      - name: Bind hosted diagnostic inputs
+        if: inputs.probe == 'stream-durable-pair'
+        env:
+          PHASE: ${{ inputs.phase }}
+          REF: ${{ inputs.ref }}
+          MANIFEST: ${{ inputs.manifest }}
+        shell: bash
+        run: |
+          test "$PHASE" = 2
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_REF" = refs/heads/wip-2.15b.6-hosted
+          test "$REF" = "$GITHUB_SHA"
+          [[ "$MANIFEST" =~ ^[a-f0-9]{64}$ ]]
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
@@ -65,6 +82,14 @@ jobs:
           sha="$(git rev-parse HEAD)"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "Gate phase $PHASE @ $sha (ref $REF)" >> "$GITHUB_STEP_SUMMARY"
+
+  probe-stream-durable-pair:
+    needs: resolve
+    if: inputs.probe == 'stream-durable-pair'
+    uses: ./.github/workflows/stream-durable.yml
+    with:
+      revision: ${{ needs.resolve.outputs.sha }}
+      manifest: ${{ inputs.manifest }}
 
   ledger-and-tests:
     name: Ledger and Tests
