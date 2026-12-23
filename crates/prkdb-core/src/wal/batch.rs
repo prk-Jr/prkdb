@@ -222,11 +222,15 @@ impl Batch {
         // Bounded to `raw_len`: a compressed `body` that decompresses to more than the
         // batch itself claims is a decompression bomb, and this must not be allowed to
         // allocate past that claim before noticing.
+        // Only compressed payloads need a temporary buffer. The op decoder
+        // copies each owned field directly from the validated slice.
+        let decompressed;
         let raw = if codec == CompressionType::None {
-            body.to_vec()
+            body
         } else {
-            decompress_bounded(body, codec, raw_len)
-                .map_err(|e| WalError::Serialization(format!("batch decompress: {e}")))?
+            decompressed = decompress_bounded(body, codec, raw_len)
+                .map_err(|e| WalError::Serialization(format!("batch decompress: {e}")))?;
+            decompressed.as_slice()
         };
 
         if raw.len() != raw_len {
@@ -236,7 +240,7 @@ impl Batch {
             )));
         }
 
-        decode_ops(&raw)
+        decode_ops(raw)
     }
 }
 
