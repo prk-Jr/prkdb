@@ -392,3 +392,14 @@ class HostedTests(unittest.TestCase):
         for key in env.keys() - {'PROBE'}:
             with self.subTest(key=key):
                 self.assertNotEqual(run({**env, key:'wrong'}), 0)
+
+    def test_staging_checks_every_workspace_manifest(self):
+        import tomllib
+        import shlex
+        members = tomllib.loads((self.repo / "Cargo.toml").read_text())["workspace"]["members"]
+        guard = next(line for line in self.called.splitlines() if "git diff --exit-code" in line)
+        paths = shlex.split(guard.split(" HEAD -- ")[1])
+        selected = subprocess.check_output(["git", "ls-files", "--", *paths],
+                                           cwd=self.repo, text=True).splitlines()
+        required = {"Cargo.toml", "Cargo.lock"} | {member + "/Cargo.toml" for member in members}
+        self.assertEqual(required.difference(selected), set())

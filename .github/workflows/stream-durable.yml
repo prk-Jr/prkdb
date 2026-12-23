@@ -111,7 +111,7 @@ jobs:
           cd source
           export CARGO_TARGET_DIR="$PWD/target"
           for revision in f2a798413b0575abd6416d23a16f417a45aab70b 947ef54eac3ccf2b93d3f2e083edf9c9f6f95e9b; do
-            git diff --exit-code "$revision" HEAD -- Cargo.lock Cargo.toml 'crates/**/Cargo.toml' .cargo
+            git diff --exit-code "$revision" HEAD -- Cargo.lock Cargo.toml xtask/Cargo.toml 'crates/**/Cargo.toml' .cargo
           done
           cargo fetch --locked --target x86_64-unknown-linux-gnu
           cargo metadata --locked --offline --filter-platform x86_64-unknown-linux-gnu --format-version 1 > /dev/null
