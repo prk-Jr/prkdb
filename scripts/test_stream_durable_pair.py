@@ -370,6 +370,25 @@ class HostedTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pair.verify_dispatch(env, *host)
 
+    def test_corrected_package_is_pinned_before_use(self):
+        expected = 'ecd63c0498d295e44be911f407dd6f4004391b05'
+        self.assertEqual(pair.DONOR, expected)
+        self.assertIn(f'ref: {expected}\n          path: tools', self.called)
+        guard = f'test "$(git -C tools rev-parse HEAD)" = {expected}'
+        self.assertLess(self.called.index(guard), self.called.index('stream_durable_pair.py check'))
+        self.assertLess(self.called.index('stream_durable_pair.py check'),
+                        self.called.index('perf_trace_linux_qualification.py package'))
+        self.assertIn("PYTHONDONTWRITEBYTECODE: '1'", self.called)
+
+    def test_rejects_stale_or_dirty_tools_before_import(self):
+        stale = '355fe9af70fda10a85b99caec37448175fac7317'
+        for rev, status in [(stale, ''), ('a'*40, ''), (pair.DONOR, ' M scripts/perf_trace_decode.py'),
+                            (pair.DONOR, '?? scripts/unreviewed.py')]:
+            with self.subTest(revision=rev, status=status), \
+                    patch.object(subprocess, 'check_output', side_effect=[rev, status]), \
+                    self.assertRaisesRegex(ValueError, 'qualification tools'):
+                pair.qualification(Path('tools'))
+
     def test_original_qualification_and_offline_build_order(self):
         steps = ['stream_durable_pair.py check', 'qualify-recorders', 'check-recorders',
                  'Finalize QUAL', 'qualification.py controls', 'Finalize CTRL',

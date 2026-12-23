@@ -20,7 +20,7 @@ CELLS = (STREAM, WAL)
 CONFIG = "- warm-up 1000 ms, measure 3000 ms, reps 1, tokio worker threads = 4"
 WRITE_HEADER = "| cell | writers | value | ops/s | MB/s | p50 µs | p99 µs | p99.9 µs | load1 |"
 STREAM_HEADER = WRITE_HEADER.replace("load1", "records/s | load1")
-DONOR = "355fe9af70fda10a85b99caec37448175fac7317"
+DONOR = "ecd63c0498d295e44be911f407dd6f4004391b05"
 METRICS = ("ops_s", "mb_s", "p50_us", "p99_us", "p999_us")
 
 
@@ -405,13 +405,17 @@ def verify_controls(donor, control):
         donor.validate_control(mode, proof)
 
 
+def verify_tools(tools):
+    def git(*args):
+        return subprocess.check_output(["git", "-C", tools, *args], text=True, timeout=10)
+
+    require(git("rev-parse", "HEAD").strip() == DONOR, "wrong qualification tools")
+    require(not git("status", "--porcelain", "--untracked-files=all"), "dirty qualification tools")
+
+
 def qualification(tools):
     """Require both fresh packages and their actual native proof on this host."""
-    def revision(path):
-        return subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"],
-                                       text=True, timeout=10).strip()
-
-    require(revision(tools) == DONOR, "wrong qualification tools")
+    verify_tools(tools)
     sys.path.insert(0, str(tools / "scripts"))
     import perf_trace_linux_qualification as donor
     import stream_durable_diagnostic as native
@@ -588,6 +592,7 @@ if __name__ == "__main__":
         require(hashlib.sha256(inventory.encode()).hexdigest() == os.environ["EXPECTED_MANIFEST"],
                 "unapproved diagnostic sources")
         if sys.argv[1:] == ["check"]:
+            verify_tools(source.parent / "tools")
             sys.exit(0)
         evidence = Path(os.environ["EVIDENCE"])
         (evidence / "manifest.json").write_text(inventory)

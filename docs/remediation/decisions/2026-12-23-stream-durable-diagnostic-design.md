@@ -129,8 +129,15 @@ Cargo network access only for the locked fetch. Verify offline metadata
 and retain tool versions and the lockfile hash. The four fresh builds use
 the isolated offline configuration without a restored target cache.
 
+Run 51343621922 stopped during scheduler decoding on the fifth invocation.
+The corrected decoder preserves spaces in switch names. Offline replay
+retained all 230,687 events, including the 28 affected switches. The
+incomplete run remains ineligible for timing or attribution. The runner
+requires a clean tools checkout at the reviewed revision before packaging
+and again before importing the tools for the paired run.
+
 The workflow verifies the pinned qualification package at
-`355fe9af70fda10a85b99caec37448175fac7317`, three native recorder proofs
+`ecd63c0498d295e44be911f407dd6f4004391b05`, three native recorder proofs
 and three real control proofs. Both evidence inventories must pass before
 building. The marked calls use the scheduler recorder. Write and sync
 intervals come from in-process markers on that same call. The separate
