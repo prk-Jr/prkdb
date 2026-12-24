@@ -21,6 +21,7 @@ import sys
 import threading
 import tarfile
 import time
+import zlib
 
 import wal_descriptor_diagnostic as legacy
 from wal_stall_diagnostic import DiagnosticError, LOSS, digest, dump, require, fixed_environment, host_snapshot as base_host_snapshot
@@ -363,15 +364,21 @@ def finalize_metadata(output,runs,result,deadline):
         deadline.remaining()
     except (OSError,DiagnosticError) as error:
         failure=error;result.update(complete=False,verdict='inconclusive',finalization_error=str(error))
+        # Never advertise an earlier result hash. A cap failure can still
+        # have a complete inventory. If hashing fails leave no stale copy.
+        path=Path(output)/'inventory.json'
+        path.unlink(missing_ok=True)
         dump(Path(output)/'result.json',result)
-        # Update the inventory to the final failure result if budget/time allows.
         try:
             result['post_write_cap_error']=budget_breach(output,output)
             dump(Path(output)/'result.json',result)
             inventory(output,deadline)
-            require(not budget_breach(output,output),'final failure prefix remains over evidence caps')
         except (OSError,DiagnosticError) as nested:
+            path.unlink(missing_ok=True)
             result['inventory_error']=str(nested);dump(Path(output)/'result.json',result)
+        else:
+            breach=budget_breach(output,output)
+            if breach:raise DiagnosticError(f'{error}; final failure prefix remains over evidence caps: {breach}') from error
     if failure:raise DiagnosticError(str(failure)) from failure
 
 
@@ -976,6 +983,80 @@ def validate_category_attributes(category,text):
     return next(iter(set(entries)&cpu_names)) if category=='cpu' else None
 
 
+def verify_gzip(payload,size,sha256,deadline):
+    """Require exactly one complete gzip member and bound every inflate call."""
+    import perf_trace_integration as trace
+    limit=min(trace.MAX_OUTPUT,RENDER_FILE)
+    require(0<size<=limit and 0<payload.stat().st_size<=limit,'decode proof exceeds cap')
+    reader=zlib.decompressobj(16+zlib.MAX_WBITS)
+    h=hashlib.sha256();remaining=size
+    try:
+        with payload.open('rb') as source:
+            for block in iter(lambda:source.read(65536),b''):
+                while block:
+                    deadline.remaining()
+                    chunk=reader.decompress(block,min(65536,remaining+1))
+                    remaining-=len(chunk)
+                    require(remaining>=0 and not reader.unused_data,'extra decode proof data')
+                    h.update(chunk)
+                    block=reader.unconsumed_tail
+    except zlib.error as error:
+        raise DiagnosticError('corrupt decode proof') from error
+    require(reader.eof and remaining==0 and h.hexdigest()==sha256,'decode proof differs')
+
+
+def save_trace(directory,output,source,decoded,canonical,summary,deadline):
+    """Keep helper stdout until the compressed proof and all artifacts pass."""
+    import perf_trace_integration as trace
+    limit=min(trace.MAX_OUTPUT,RENDER_FILE)
+    created=[]
+    def check():
+        deadline.remaining()
+        breach=budget_breach(directory,output)
+        require(not breach,f'trace artifact budget exceeded: {breach}')
+        deadline.remaining()
+    try:
+        check()
+        size=source.stat().st_size
+        require(0<size<=limit,'decode proof exceeds cap')
+        # The producer writes exactly json_chunks. Bind the retained bytes to
+        # the validated envelope even if stdout changed after read_envelope.
+        h=hashlib.sha256()
+        for part in trace.json_chunks(decoded):
+            h.update(part.encode())
+        require(checked_digest(source,deadline)==h.hexdigest(),'helper output differs from decoded envelope')
+        payload=directory/'decode-proof.json.gz'
+        with payload.open('xb') as target:
+            created.append(payload)
+            compressor=zlib.compressobj(6,zlib.DEFLATED,16+zlib.MAX_WBITS)
+            with source.open('rb') as stream:
+                remaining=size
+                while remaining:
+                    deadline.remaining()
+                    block=stream.read(min(65536,remaining))
+                    require(block,'short decode proof')
+                    remaining-=len(block)
+                    target.write(compressor.compress(block))
+                    require(target.tell()<=limit,'compressed proof exceeds cap')
+                require(not stream.read(1),'decode proof grew')
+            target.write(compressor.flush())
+        check()
+        verify_gzip(payload,size,h.hexdigest(),deadline)
+        receipt=dict(version=1,file=payload.name,bytes=size,sha256=h.hexdigest(),
+                     gzip_bytes=payload.stat().st_size,gzip_sha256=checked_digest(payload,deadline))
+        for name,chunks in [('canonical.txt',iter([canonical])),
+                            ('decode-proof.json',trace.json_chunks(receipt)),
+                            ('trace-quality.json',trace.json_chunks(summary))]:
+            target=directory/name
+            trace.write_output(target,chunks,limit=limit)
+            created.append(target)
+            check()
+        source.unlink()
+    except Exception:
+        for target in reversed(created):target.unlink()
+        raise
+
+
 def render_category(category,directory,output,ordinary_path,deadline,ordinary,observed=None):
     directory=Path(directory)
     def render_one(name,command,protocol=False):
@@ -993,7 +1074,8 @@ def render_category(category,directory,output,ordinary_path,deadline,ordinary,ob
         tooling=trace.tooling_hashes()
         helper=str(Path(SELF).with_name('perf_trace_integration.py'))
         command=['python3','-B',helper,str(directory/f'{category}.data'),'--category',category]
-        decoded=trace.read_envelope(render_one('decode',command,True),category,tooling)
+        source=render_one('decode',command,True)
+        decoded=trace.read_envelope(source,category,tooling)
         rendered={'attributes':render_one('attributes',render_commands(category,directory)['attributes'])}
         trace.read_receipt(render_one('verify-input',command+['--verify-input'],True),category,tooling,decoded['input'])
         require(trace.tooling_hashes()==tooling,'trace integration tooling source changed')
@@ -1033,22 +1115,7 @@ def render_category(category,directory,output,ordinary_path,deadline,ordinary,ob
                 quality=measured_cpu_quality(report,chains,count)
                 summary['measured_cpu'].append(dict(window_ns=rep['window_ns'],sample_count=count,**quality))
     if framed:
-        created=[]
-        try:
-            artifacts=[('canonical.txt',iter([rendered['script']])),
-                       ('decode-proof.json',trace.json_chunks(decoded)),
-                       ('trace-quality.json',trace.json_chunks(summary))]
-            for name,chunks in artifacts:
-                deadline.remaining()
-                target=directory/name
-                trace.write_output(target,chunks,limit=min(trace.MAX_OUTPUT,RENDER_FILE))
-                created.append(target)
-                breach=budget_breach(directory,output)
-                require(not breach,f'trace artifact budget exceeded: {breach}')
-                deadline.remaining()
-        except Exception:
-            for target in reversed(created):target.unlink()
-            raise
+        save_trace(directory,output,source,decoded,rendered['script'],summary,deadline)
     else:
         dump(directory/'trace-quality.json',summary)
     return summary

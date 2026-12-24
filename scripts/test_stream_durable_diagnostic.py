@@ -632,6 +632,109 @@ class DurableDiagnosticTests(unittest.TestCase):
         self.assertEqual(final.end_ns-operation.end_ns,60*10**9)
         self.assertEqual(operation.end_ns,1_000_000_000+1140*10**9)
 
+    def test_over_cap_inventory_hashes_final_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            with patch.object(d,'RENDER_TOTAL',1),self.assertRaisesRegex(s.DiagnosticError,'rendered aggregate cap'):
+                d.finalize_metadata(root,[],dict(complete=True),d.Deadline())
+            self.assertFalse(json.loads((root/'result.json').read_text())['complete'])
+            files=json.loads((root/'inventory.json').read_text())['files']
+            self.assertEqual({r['path'] for r in files},{'result.json','runs.json'})
+            for row in files:
+                self.assertEqual(row['sha256'],d.digest(root/row['path']))
+                self.assertEqual(row['bytes'],(root/row['path']).stat().st_size)
+
+    def test_no_stale_inventory_on_failure_to_finalize(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            def fail(output,deadline):
+                (root/'inventory.json').write_bytes(b'partial')
+                raise OSError('cannot inventory')
+            with patch.object(d,'inventory',side_effect=fail),self.assertRaises(s.DiagnosticError):
+                d.finalize_metadata(root,[],dict(complete=True),d.Deadline())
+            self.assertFalse((root/'inventory.json').exists())
+            self.assertFalse(json.loads((root/'result.json').read_text())['complete'])
+
+    def test_framed_replay_retains_only_one_envelope(self):
+        from test_perf_trace_integration import RunnerTests
+        import gzip
+        saved={}
+        original=d.render_category
+        def inspect(category,directory,*args):
+            summary=original(category,directory,*args)
+            saved.update({p.relative_to(directory).as_posix():p.read_bytes() for p in directory.rglob('*') if p.is_file()})
+            return summary
+        with patch.object(d,'render_category',side_effect=inspect):
+            _,decoded=RunnerTests().replay()
+        self.assertNotIn('render-decode/stdout.txt',list(saved))
+        self.assertEqual(json.loads(gzip.decompress(saved['decode-proof.json.gz'])),decoded)
+
+    def test_last_budget_traversal_exhausting_deadline_preserves_stdout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            source=root/'stdout.txt'
+            source.write_bytes(b'{}')
+            deadline=d.Deadline()
+            def traverse(directory,output):
+                if (root/'trace-quality.json').exists():deadline.end_ns=0
+            with patch.object(d,'budget_breach',side_effect=traverse),self.assertRaisesRegex(s.DiagnosticError,'deadline'):
+                d.save_trace(root,root,source,{},'canonical',{},deadline)
+            self.assertEqual(list(root.iterdir()),[source])
+
+    def test_exclusive_compressed_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            source=root/'stdout.txt'
+            source.write_bytes(b'{}')
+            payload=root/'decode-proof.json.gz'
+            payload.write_bytes(b'old evidence')
+            with self.assertRaises(FileExistsError):
+                d.save_trace(root,root,source,{},'canonical',{},d.Deadline())
+            self.assertEqual(payload.read_bytes(),b'old evidence')
+            self.assertEqual(source.read_bytes(),b'{}')
+
+    def test_single_exact_decode_proof(self):
+        import gzip
+        import perf_trace_integration as trace
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            source=root/'stdout.txt'
+            decoded={'records':['example']*40000}
+            data=''.join(trace.json_chunks(decoded)).encode()
+            source.write_bytes(data)
+            d.save_trace(root,root,source,decoded,'canonical',{},d.Deadline())
+            self.assertFalse(source.exists())
+            receipt=json.loads((root/'decode-proof.json').read_text())
+            payload=root/'decode-proof.json.gz'
+            self.assertEqual(gzip.decompress(payload.read_bytes()),data)
+            self.assertEqual(receipt['sha256'],d.hashlib.sha256(data).hexdigest())
+            self.assertEqual(receipt['bytes'],len(data))
+            self.assertEqual(receipt['gzip_sha256'],d.digest(payload))
+            self.assertEqual(receipt['gzip_bytes'],payload.stat().st_size)
+            self.assertLess(sum(p.stat().st_size for p in root.iterdir()),len(data))
+
+    def test_reject_bad_proof_or_expansion(self):
+        import gzip
+        with tempfile.TemporaryDirectory() as tmp:
+            payload=Path(tmp)/'proof'
+            data=b'a'*2048
+            good=gzip.compress(data)
+            for bad in (good[:-1],good+b'junk',good+good,gzip.compress(b'b'*2048),gzip.compress(data*128)):
+                payload.write_bytes(bad)
+                with self.assertRaises(s.DiagnosticError):
+                    d.verify_gzip(payload,len(data),d.hashlib.sha256(data).hexdigest(),d.Deadline())
+
+    def test_changed_or_over_budget_trace_keeps_original(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            source=root/'stdout.txt'
+            source.write_bytes(b'{}')
+            for decoded,limit in (({'changed':1},d.RENDER_TOTAL),({},3)):
+                with patch.object(d,'RENDER_TOTAL',limit),self.assertRaises(s.DiagnosticError):
+                    d.save_trace(root,root,source,decoded,'canonical',{},d.Deadline())
+                self.assertEqual(list(root.iterdir()),[source])
+                self.assertEqual(source.read_bytes(),b'{}')
+
     def test_final_inventory_size_is_checked_after_all_metadata_writes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);result=dict(complete=True,verdict='pending review');runs=[]
