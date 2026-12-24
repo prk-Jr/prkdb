@@ -150,7 +150,7 @@ absence checks and all original deadlines remain mandatory. Local tests
 cannot establish Linux containment. A new run needs separate approval.
 
 The workflow verifies the pinned qualification package at
-`51380ad4a17f1b8d211e433a17480a9c0fcc5e3f`, three native recorder proofs
+`298cdf12f5e86035f70dd0ba20aef1655c804330`, three native recorder proofs
 and three real control proofs. Both evidence inventories must pass before
 building. The marked calls use the scheduler recorder. Write and sync
 intervals come from in-process markers on that same call. The separate
@@ -164,3 +164,19 @@ the receiving thread, whose running time may include unrelated Tokio work.
 The workflow retains successful or incomplete evidence for 30 days.
 Review all blocks before assigning a cause. No automatic verdict can lift
 the performance hold.
+
+### Evidence storage after run 51520639255
+
+All three recorder checks and all three controls passed. The eighteenth
+invocation exceeded the 2 GiB rendered evidence limit. The final error
+write also invalidated the recorded hash of the result. The 17 complete
+rows cannot qualify either binary. Keep this run and its original inventory.
+
+The pinned successor stores one gzip payload per decoded trace and a
+receipt with the compressed and decoded identities. It checks the original
+size and digest with bounded decompression before removing redundant
+stdout. The limit also applies during staging. The final inventory must
+describe the last result, including failures. Missing evidence still
+disqualifies a run. The protocol, caps, deadlines, measured revisions,
+and approval requirements remain unchanged. A successful local replay
+cannot establish that a new hosted run fits.

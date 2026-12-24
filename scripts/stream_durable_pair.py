@@ -20,7 +20,7 @@ CELLS = (STREAM, WAL)
 CONFIG = "- warm-up 1000 ms, measure 3000 ms, reps 1, tokio worker threads = 4"
 WRITE_HEADER = "| cell | writers | value | ops/s | MB/s | p50 µs | p99 µs | p99.9 µs | load1 |"
 STREAM_HEADER = WRITE_HEADER.replace("load1", "records/s | load1")
-DONOR = "51380ad4a17f1b8d211e433a17480a9c0fcc5e3f"
+DONOR = "298cdf12f5e86035f70dd0ba20aef1655c804330"
 METRICS = ("ops_s", "mb_s", "p50_us", "p99_us", "p999_us")
 
 

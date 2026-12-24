@@ -48,7 +48,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/checkout@v4
         with:
-          ref: 51380ad4a17f1b8d211e433a17480a9c0fcc5e3f
+          ref: 298cdf12f5e86035f70dd0ba20aef1655c804330
           path: tools
           persist-credentials: false
       - name: Validate reviewed inputs and recorder tools
@@ -57,7 +57,7 @@ jobs:
           set -euo pipefail
           test "$(git -C source rev-parse HEAD)" = "$GITHUB_SHA"
           test -z "$(git -C source status --porcelain)"
-          test "$(git -C tools rev-parse HEAD)" = 51380ad4a17f1b8d211e433a17480a9c0fcc5e3f
+          test "$(git -C tools rev-parse HEAD)" = 298cdf12f5e86035f70dd0ba20aef1655c804330
           mkdir -m 700 "$EVIDENCE"
           python3 -B source/scripts/stream_durable_pair.py check
           python3 -B source/scripts/stream_durable_pair.py manifest > "$EVIDENCE/review.json"
