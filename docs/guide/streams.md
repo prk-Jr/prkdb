@@ -33,7 +33,9 @@ println!("first offset {}, last offset {}", ack.first(), ack.last());
 - An append holds 1 to 65,536 records. Each record has an optional key, a value and
   optional headers (name/value pairs).
 - A stream directory holds only a stream. Opening it as a key/value store, or a key/value
-  directory as a stream, is refused before anything is written.
+  directory as a stream, fails before PrkDB writes to the WAL or changes stored data.
+  PrkDB acquires the directory lock first, so it can update the process ID in `LOCK`
+  even when the format check fails.
 - One process at a time can open a stream directory. A second open fails with `Locked`.
 
 ### Errors an append can return
@@ -105,8 +107,9 @@ Streams use the same two modes as the rest of PrkDB. Set `cfg.wal.sync_mode` bef
 - **`Durable`** is the default. The writer acknowledges a batch after syncing it to disk.
   Group commit shares one `fdatasync` across the writes in that batch.
 - **`Fast`** acknowledges an append once it is written to the operating system. A sync
-  starts once `sync_interval` (default 10 ms) has passed since the first unsynced write.
-  `sync_interval` is a target. It cannot bound data loss because the sync starts
+  starts once `cfg.wal.sync_interval_ms` (default 10 ms) has elapsed since the oldest
+  unsynced write.
+  `cfg.wal.sync_interval_ms` is a target. It cannot bound data loss because the sync starts
   at the writer's next opportunity and takes as long as the disk does. Every record below
   `durable_end()` survives a power cut. Any acknowledged record at or above it may be lost.
   `log.sync().await` closes that window. When it succeeds, everything acknowledged before
