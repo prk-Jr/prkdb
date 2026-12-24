@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use prkdb_types::error::StorageError;
+use prkdb_types::event::EventSeq;
 use prkdb_types::storage::StorageAdapter;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +36,9 @@ pub struct SledAdapter {
     kv_ops_since_flush: AtomicU64,
     outbox_ops_since_flush: AtomicU64,
     flush_every: u64,
+    // Serialize id allocation through publication across clones. Otherwise a
+    // consumer could commit past a lower id still pending in another writer.
+    event_writer: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Collection-id allocation lock (`StorageAdapter::allocation_lock`), created at open.
     allocation: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
@@ -51,6 +55,7 @@ impl Clone for SledAdapter {
                 self.outbox_ops_since_flush.load(Ordering::Relaxed),
             ),
             flush_every: self.flush_every,
+            event_writer: self.event_writer.clone(),
             allocation: self.allocation.clone(),
         }
     }
@@ -74,8 +79,16 @@ impl SledAdapter {
             kv_ops_since_flush: AtomicU64::new(0),
             outbox_ops_since_flush: AtomicU64::new(0),
             flush_every: 100,
+            event_writer: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             allocation: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+
+    fn next_event(&self) -> Result<EventSeq, StorageError> {
+        self.db
+            .generate_id()
+            .map(EventSeq::from_raw)
+            .map_err(|e| StorageError::BackendError(e.to_string()))
     }
 
     /// Export database to a backup file
@@ -215,6 +228,41 @@ impl StorageAdapter for SledAdapter {
         Ok(())
     }
 
+    async fn event_append(&self, stream: &str, payload: &[u8]) -> Result<EventSeq, StorageError> {
+        let _writer = self.event_writer.lock().await;
+        let seq = self.next_event()?;
+        self.outbox_save(&format!("{stream}:{seq}"), payload)
+            .await?;
+        Ok(seq)
+    }
+
+    async fn put_with_event(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        let _writer = self.event_writer.lock().await;
+        let seq = self.next_event()?;
+        self.put_with_outbox(key, value, &format!("{stream}:{seq}"), payload)
+            .await?;
+        Ok(seq)
+    }
+
+    async fn delete_with_event(
+        &self,
+        key: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        let _writer = self.event_writer.lock().await;
+        let seq = self.next_event()?;
+        self.delete_with_outbox(key, &format!("{stream}:{seq}"), payload)
+            .await?;
+        Ok(seq)
+    }
+
     async fn outbox_save(&self, id: &str, payload: &[u8]) -> Result<(), StorageError> {
         self.outbox
             .insert(id.as_bytes(), payload)
@@ -263,7 +311,7 @@ impl StorageAdapter for SledAdapter {
         outbox_id: &str,
         outbox_payload: &[u8],
     ) -> Result<(), StorageError> {
-        // Use sled batch to apply atomically
+        // Each tree commits separately until EVT-04 (Phase 3).
         let mut kv_batch = sled::Batch::default();
         kv_batch.insert(key, value);
         let mut out_batch = sled::Batch::default();
@@ -339,6 +387,28 @@ mod tests {
     use super::SledAdapter;
     use prkdb_types::storage::StorageAdapter;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn sled_event_sequence_survives_reopen_after_drain() {
+        let dir = tempdir().unwrap();
+        let db = SledAdapter::open(dir.path()).unwrap();
+        let first = db.put_with_event(b"k", b"v", "s", b"put").await.unwrap();
+        db.outbox_remove(&format!("s:{first}")).await.unwrap();
+        db.db.flush().unwrap();
+        drop(db);
+        let db = SledAdapter::open(dir.path()).unwrap();
+        let second = db.delete_with_event(b"k", "s", b"del").await.unwrap();
+        let third = db.event_append("t", b"e").await.unwrap();
+        assert!(first < second && second < third);
+        assert_eq!(db.get(b"k").await.unwrap(), None);
+        assert_eq!(
+            db.outbox_list().await.unwrap(),
+            vec![
+                (format!("s:{second}"), b"del".to_vec()),
+                (format!("t:{third}"), b"e".to_vec())
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn sled_put_get_delete() {

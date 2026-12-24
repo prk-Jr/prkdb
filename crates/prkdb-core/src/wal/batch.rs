@@ -17,6 +17,8 @@
 //! Ops: `u32 count`, then per op a tag byte: `1 Put: u32 klen | key | u32 vlen | value`,
 //! `2 Delete: u32 klen | key`. Tags 3 and 4 carry an outbox put and remove
 //! respectively with the same layouts and a UTF-8 id in place of the key.
+//! Tag 5 stores an event index (u16), UTF-8 stream and payload. The explicit
+//! index survives removal of earlier operations by compaction.
 //! The two namespaces are independent even when their bytes match.
 
 use super::frame::MAX_PAYLOAD_LEN;
@@ -27,16 +29,32 @@ const TAG_PUT: u8 = 1;
 const TAG_DELETE: u8 = 2;
 const TAG_OUTBOX_PUT: u8 = 3;
 const TAG_OUTBOX_REMOVE: u8 = 4;
+const TAG_EVENT: u8 = 5;
 /// Smallest possible encoded op: a `Delete` with a zero-length key (tag byte + 4-byte
 /// length prefix). Used only to cap a preallocation, not to reject anything.
 const MIN_OP_LEN: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchOp {
-    Put { key: Vec<u8>, value: Vec<u8> },
-    Delete { key: Vec<u8> },
-    OutboxPut { id: String, payload: Vec<u8> },
-    OutboxRemove { id: String },
+    Put {
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    Delete {
+        key: Vec<u8>,
+    },
+    OutboxPut {
+        id: String,
+        payload: Vec<u8>,
+    },
+    OutboxRemove {
+        id: String,
+    },
+    Event {
+        idx: u16,
+        stream: String,
+        payload: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -68,6 +86,18 @@ fn encode_ops(ops: &[BatchOp]) -> Vec<u8> {
                 buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
                 buf.extend_from_slice(payload);
             }
+            BatchOp::Event {
+                idx,
+                stream,
+                payload,
+            } => {
+                buf.push(TAG_EVENT);
+                buf.extend_from_slice(&idx.to_le_bytes());
+                buf.extend_from_slice(&(stream.len() as u32).to_le_bytes());
+                buf.extend_from_slice(stream.as_bytes());
+                buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                buf.extend_from_slice(payload);
+            }
             BatchOp::OutboxRemove { id } => {
                 buf.push(TAG_OUTBOX_REMOVE);
                 buf.extend_from_slice(&(id.len() as u32).to_le_bytes());
@@ -91,6 +121,27 @@ fn take_bytes<'a>(raw: &'a [u8], pos: &mut usize) -> Result<&'a [u8], WalError> 
         .ok_or_else(|| WalError::Serialization("batch op: length runs past the end".to_string()))?;
     *pos += len;
     Ok(bytes)
+}
+
+// A duplicate index would alias an existing event. Uniqueness of the u16
+// indices also bounds the number of events in a frame to 65,536.
+fn check_event_indices(ops: &[BatchOp]) -> Result<(), WalError> {
+    let mut indices = ops.iter().filter_map(|op| match op {
+        BatchOp::Event { idx, .. } => Some(*idx),
+        _ => None,
+    });
+    let Some(first) = indices.next() else {
+        return Ok(());
+    };
+    let mut seen = std::collections::HashSet::new();
+    for idx in indices {
+        if idx == first || !seen.insert(idx) {
+            return Err(WalError::InvalidRecords(
+                "duplicate event index in batch".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn decode_ops(raw: &[u8]) -> Result<Batch, WalError> {
@@ -120,6 +171,22 @@ fn decode_ops(raw: &[u8]) -> Result<Batch, WalError> {
                 let key = take_bytes(raw, &mut pos)?.to_vec();
                 ops.push(BatchOp::Delete { key });
             }
+            TAG_EVENT => {
+                let bytes = raw
+                    .get(pos..pos + 2)
+                    .ok_or_else(|| WalError::Serialization("missing event index".into()))?;
+                pos += 2;
+                let idx = u16::from_le_bytes([bytes[0], bytes[1]]);
+                let stream = std::str::from_utf8(take_bytes(raw, &mut pos)?)
+                    .map_err(|_| WalError::Serialization("invalid UTF-8 event stream".into()))?
+                    .to_owned();
+                let payload = take_bytes(raw, &mut pos)?.to_vec();
+                ops.push(BatchOp::Event {
+                    idx,
+                    stream,
+                    payload,
+                });
+            }
             TAG_OUTBOX_PUT | TAG_OUTBOX_REMOVE => {
                 let id = std::str::from_utf8(take_bytes(raw, &mut pos)?)
                     .map_err(|_| WalError::Serialization("invalid UTF-8 outbox id".into()))?
@@ -147,11 +214,17 @@ fn decode_ops(raw: &[u8]) -> Result<Batch, WalError> {
         ));
     }
 
+    if ops.len() > 1 {
+        check_event_indices(&ops)?;
+    }
     Ok(Batch { ops })
 }
 
 impl Batch {
     pub fn encode(&self, compression: &CompressionConfig) -> Result<Vec<u8>, WalError> {
+        if self.ops.len() > 1 {
+            check_event_indices(&self.ops)?;
+        }
         let raw = encode_ops(&self.ops);
         // `decode` refuses `raw_len > MAX_PAYLOAD_LEN` before decompressing (the bomb
         // bound), so a batch over it must never be written, however small it compresses:

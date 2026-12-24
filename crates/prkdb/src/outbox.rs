@@ -3,10 +3,10 @@ use bincode::{config, serde::encode_to_vec};
 use prkdb_types::codec::decode_serde;
 use prkdb_types::collection::{ChangeEvent, Collection};
 use prkdb_types::error::StorageError;
+use prkdb_types::event::EventSeq;
 use prkdb_types::storage::StorageAdapter;
 use serde::{de::DeserializeOwned, Serialize};
 use std::any::TypeId;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{info, instrument, warn};
@@ -44,16 +44,16 @@ impl<C: Collection> From<ChangeEvent<C>> for OutboxRecord<C> {
 
 pub async fn save_outbox_event<C: Collection + Serialize + DeserializeOwned>(
     storage: &dyn StorageAdapter,
-    id: &str,
+    stream: &str,
     event: &OutboxRecord<C>,
-) -> Result<(), StorageError> {
+) -> Result<EventSeq, StorageError> {
     let env = OutboxEnvelope {
         ts_millis: chrono::Utc::now().timestamp_millis(),
         event: event.clone(),
     };
     let bytes = encode_to_vec(&env, config::standard())
         .map_err(|e| StorageError::Serialization(e.to_string()))?;
-    storage.outbox_save(id, &bytes).await
+    storage.event_append(stream, &bytes).await
 }
 
 /// Save a batch of outbox events as a single record (Phase 4 optimization)
@@ -61,10 +61,10 @@ pub async fn save_outbox_event<C: Collection + Serialize + DeserializeOwned>(
 pub async fn outbox_save_batch<C: Collection + Serialize + DeserializeOwned>(
     storage: &dyn StorageAdapter,
     events: Vec<OutboxRecord<C>>,
-    partition: Option<u32>,
-) -> Result<(), StorageError> {
+    stream: &str,
+) -> Result<EventSeq, StorageError> {
     if events.is_empty() {
-        return Ok(());
+        return Err(StorageError::Validation("Empty outbox batch".to_string()));
     }
 
     // Determine batch type from first event
@@ -109,18 +109,12 @@ pub async fn outbox_save_batch<C: Collection + Serialize + DeserializeOwned>(
         }
     };
 
-    let id = make_outbox_id_for_type::<C>(partition);
-    save_outbox_event(storage, &id, &batch_record).await
+    save_outbox_event(storage, stream, &batch_record).await
 }
 
-static OUTBOX_SEQ: AtomicU64 = AtomicU64::new(1);
-
-pub fn make_outbox_id_for_type<C: Collection>(partition: Option<u32>) -> String {
-    // type_prefix:partition:id where id is a monotonic counter for ordering
-    // Including partition enables efficient filtering by consumers
-    let seq = OUTBOX_SEQ.fetch_add(1, Ordering::SeqCst);
-    let partition_id = partition.unwrap_or(0);
-    format!("{}:{}:{:020}", C::persisted_name(), partition_id, seq)
+/// The stream prefix shared by all events in a collection partition.
+pub fn event_stream<C: Collection>(partition: Option<u32>) -> String {
+    format!("{}:{}", C::persisted_name(), partition.unwrap_or(0))
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -138,27 +132,22 @@ where
     pub last_error: Option<String>,
 }
 
-pub fn make_dlq_id_for_type<C: Collection>() -> String {
-    let seq = OUTBOX_SEQ.fetch_add(1, Ordering::SeqCst);
-    format!("dlq:{}:{:020}", C::persisted_name(), seq)
-}
-
 pub async fn save_dlq_event<C: Collection + Serialize + DeserializeOwned>(
     storage: &dyn StorageAdapter,
-    id: &str,
     record: &DlqRecord<C>,
-) -> Result<(), StorageError> {
+) -> Result<EventSeq, StorageError> {
     let bytes = encode_to_vec(record, config::standard())
         .map_err(|e| StorageError::Serialization(e.to_string()))?;
-    storage.outbox_save(id, &bytes).await
+    storage
+        .event_append(&format!("dlq:{}", C::persisted_name()), &bytes)
+        .await
 }
 
 pub async fn save_dlq_event_for<C: Collection + Serialize + DeserializeOwned>(
     db: &PrkDb,
-    id: &str,
     record: &DlqRecord<C>,
-) -> Result<(), StorageError> {
-    save_dlq_event::<C>(db.storage.as_ref(), id, record).await
+) -> Result<EventSeq, StorageError> {
+    save_dlq_event::<C>(db.storage.as_ref(), record).await
 }
 
 pub async fn dlq_is_empty_for<C: Collection>(db: &PrkDb) -> Result<bool, StorageError> {

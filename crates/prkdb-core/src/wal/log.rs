@@ -387,6 +387,7 @@ impl Drop for Reply {
 
 enum Request {
     Append {
+        event: bool,
         payload: Vec<u8>,
         hook: Option<CommitHook>,
         reply: Reply,
@@ -771,6 +772,27 @@ impl Wal {
         payload: Vec<u8>,
         hook: Option<CommitHook>,
     ) -> Result<PendingAppend, WalError> {
+        self.submit_reserved(r, payload, hook, false)
+    }
+
+    /// Event IDs expose the frame LSN. An event-bearing batch must reach
+    /// stable storage before publication even on an otherwise Fast WAL.
+    pub fn append_reserved_event(
+        &self,
+        r: Reservation,
+        payload: Vec<u8>,
+        hook: CommitHook,
+    ) -> Result<PendingAppend, WalError> {
+        self.submit_reserved(r, payload, Some(hook), true)
+    }
+
+    fn submit_reserved(
+        &self,
+        r: Reservation,
+        payload: Vec<u8>,
+        hook: Option<CommitHook>,
+        event: bool,
+    ) -> Result<PendingAppend, WalError> {
         if payload.len() != r.len {
             return Err(WalError::Serialization(format!(
                 "append_reserved: payload is {} bytes, reservation was for {}",
@@ -793,6 +815,7 @@ impl Wal {
             Ordering::Relaxed,
         );
         let request = Request::Append {
+            event,
             payload,
             hook,
             reply: Reply(Some(tx)),
@@ -1506,6 +1529,7 @@ impl Drop for Wal {
 // ---------------------------------------------------------------------------------------
 
 struct DrainedAppend {
+    event: bool,
     payload: Vec<u8>,
     hook: Option<CommitHook>,
     reply: Reply,
@@ -1820,12 +1844,15 @@ fn writer_body(
                 unsynced_since = None;
                 let _ = reply.send(Ok(Some(active.first_lsn)));
             }
-            Request::Append { .. } => {
+            Request::Append {
+                event: first_event, ..
+            } => {
                 let mut batch = vec![req];
                 let mut batch_bytes = request_payload_len(batch.last().expect("just pushed"));
                 loop {
                     match rx.try_recv() {
                         Ok(Request::Append {
+                            event,
                             payload,
                             hook,
                             reply,
@@ -1833,8 +1860,13 @@ fn writer_body(
                             _permit,
                         }) => {
                             let len = payload.len();
-                            if !batch.is_empty() && batch_bytes + len > opts.max_batch_bytes {
+                            // Keep Fast acknowledgements independent of an adjacent
+                            // event's mandatory sync, preserving submission order.
+                            if batch_bytes + len > opts.max_batch_bytes
+                                || (opts.sync_mode == SyncMode::Fast && first_event != event)
+                            {
                                 pending = Some(Request::Append {
+                                    event,
                                     payload,
                                     hook,
                                     reply,
@@ -1845,6 +1877,7 @@ fn writer_body(
                             }
                             batch_bytes += len;
                             batch.push(Request::Append {
+                                event,
                                 payload,
                                 hook,
                                 reply,
@@ -1943,6 +1976,7 @@ fn request_payload_len(req: &Request) -> usize {
 fn into_drained(req: Request) -> DrainedAppend {
     match req {
         Request::Append {
+            event,
             payload,
             hook,
             reply,
@@ -1951,6 +1985,7 @@ fn into_drained(req: Request) -> DrainedAppend {
         } => {
             let permit_len = payload.len();
             DrainedAppend {
+                event,
                 payload,
                 hook,
                 reply,
@@ -1998,6 +2033,30 @@ fn commit_batch(
             return;
         }
     }
+    // Check at allocation time on the writer, after any queued predecessors.
+    // Refusing a sequence must not consume an LSN or reject ordinary writes.
+    let event_limit = prkdb_types::event::WAL_LSN_LIMIT;
+    if event_limit.saturating_sub(start_lsn) < items.len() as u64 {
+        let mut next = start_lsn;
+        for item in items.extract_if(.., |item| {
+            if item.event && next >= event_limit {
+                true
+            } else {
+                next += 1;
+                false
+            }
+        }) {
+            shared
+                .queued_bytes
+                .fetch_sub(item.permit_len, Ordering::AcqRel);
+            item.reply.answer(Err(WalError::InvalidRecords(
+                "event sequence range exhausted".into(),
+            )));
+        }
+        if items.is_empty() {
+            return;
+        }
+    }
     let total_queued: usize = items.iter().map(|i| i.permit_len).sum();
 
     // Roll first if this batch would push a non-empty active segment past `segment_bytes`.
@@ -2005,7 +2064,9 @@ fn commit_batch(
     // that segment to itself (it is only "non-empty" here because we always roll before
     // writing into a segment that already holds data it would overflow).
     let mut frame_bytes = 0usize;
+    let mut sync_before_publish = opts.sync_mode == SyncMode::Durable;
     for item in &items {
+        sync_before_publish |= item.event;
         frame_bytes += crate::wal::frame::FRAME_HEADER_LEN + item.payload.len();
     }
     if active.write_pos > SEGMENT_HEADER_LEN
@@ -2048,37 +2109,34 @@ fn commit_batch(
     // since the first unsynced batch finished writing, whether idle or busy. The
     // target does not bound fsync completion or the amount lost on a power cut.
     let mut poison_reason: Option<String> = None;
-    match opts.sync_mode {
-        SyncMode::Durable => {
-            if let Err(e) = active.file.sync_data() {
-                fail_batch(shared, items, format!("sync_data failed: {e}"));
-                return;
-            }
-            shared
-                .durable_lsn
-                .store(*last_written_lsn, Ordering::Release);
-            *unsynced_since = None;
+    if sync_before_publish {
+        if let Err(e) = active.file.sync_data() {
+            fail_batch(shared, items, format!("sync_data failed: {e}"));
+            return;
         }
-        SyncMode::Fast => {
-            if unsynced_since.is_none() {
-                *unsynced_since = Some(Instant::now());
-            }
-            if unsynced_since.is_some_and(|since| since.elapsed() >= opts.sync_interval) {
-                match active.file.sync_data() {
-                    Ok(()) => {
-                        shared
-                            .durable_lsn
-                            .store(*last_written_lsn, Ordering::Release);
-                        *unsynced_since = None;
-                    }
-                    Err(e) => {
-                        // This batch's own writes are already answered under Fast
-                        // semantics (ack-after-write, never ack-after-sync); a failed
-                        // *catch-up* sync poisons the log for everything from here on,
-                        // per fsyncgate, without retroactively failing what was already
-                        // acked.
-                        poison_reason = Some(format!("periodic Fast sync failed: {e}"));
-                    }
+        shared
+            .durable_lsn
+            .store(*last_written_lsn, Ordering::Release);
+        *unsynced_since = None;
+    } else {
+        if unsynced_since.is_none() {
+            *unsynced_since = Some(Instant::now());
+        }
+        if unsynced_since.is_some_and(|since| since.elapsed() >= opts.sync_interval) {
+            match active.file.sync_data() {
+                Ok(()) => {
+                    shared
+                        .durable_lsn
+                        .store(*last_written_lsn, Ordering::Release);
+                    *unsynced_since = None;
+                }
+                Err(e) => {
+                    // This batch's own writes are already answered under Fast
+                    // semantics (ack-after-write, never ack-after-sync); a failed
+                    // *catch-up* sync poisons the log for everything from here on,
+                    // per fsyncgate, without retroactively failing what was already
+                    // acked.
+                    poison_reason = Some(format!("periodic Fast sync failed: {e}"));
                 }
             }
         }
@@ -2201,6 +2259,7 @@ mod tests {
     /// barrier; the second call is the first real batch write, which is exactly the point
     /// a test wants to catch the writer thread busy.
     struct BlockingFile {
+        fail_sync: bool,
         inner: Arc<dyn VfsFile>,
         barrier: Arc<Barrier>,
         calls: AtomicU64,
@@ -2222,10 +2281,14 @@ mod tests {
             self.inner.len()
         }
         fn sync_data(&self) -> std::io::Result<()> {
+            if self.fail_sync && self.calls.load(Ordering::SeqCst) > 1 {
+                return Err(std::io::Error::other("injected event sync failure"));
+            }
             self.inner.sync_data()
         }
     }
     struct BlockingVfs {
+        fail_sync: bool,
         barrier: Arc<Barrier>,
     }
     impl Vfs for BlockingVfs {
@@ -2234,6 +2297,7 @@ mod tests {
         }
         fn create(&self, p: &Path) -> std::io::Result<Arc<dyn VfsFile>> {
             Ok(Arc::new(BlockingFile {
+                fail_sync: self.fail_sync,
                 inner: StdVfs.create(p)?,
                 barrier: self.barrier.clone(),
                 calls: AtomicU64::new(0),
@@ -2262,11 +2326,60 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn fast_write_ahead_of_event_does_not_inherit_its_sync_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let vfs = Arc::new(BlockingVfs {
+            fail_sync: true,
+            barrier: barrier.clone(),
+        });
+        let mut o = opts(SyncMode::Fast);
+        o.sync_interval = Duration::from_secs(3600);
+        let (wal, _) = Wal::open(vfs, dir.path(), o, 1, &mut |_, _, _| Ok(())).unwrap();
+        // Hold the first write through admission of both subsequent requests.
+        let vfs_barrier = barrier.clone();
+        let (tx, rx) = mpsc::channel();
+        let first = wal
+            .append_reserved(
+                wal.reserve(1).await.unwrap(),
+                vec![1],
+                Some(Box::new(move |_| {
+                    tx.send(()).unwrap();
+                    barrier.wait();
+                })),
+            )
+            .unwrap();
+        // Release BlockingFile's first write, then wait for its publication hook.
+        vfs_barrier.wait();
+        rx.recv().unwrap();
+        let ordinary = wal
+            .append_reserved(wal.reserve(1).await.unwrap(), vec![2], None)
+            .unwrap();
+        let published = Arc::new(AtomicU64::new(0));
+        let observed = published.clone();
+        let event = wal
+            .append_reserved_event(
+                wal.reserve(1).await.unwrap(),
+                vec![3],
+                Box::new(move |loc| {
+                    observed.store(loc.lsn, Ordering::SeqCst);
+                }),
+            )
+            .unwrap();
+        vfs_barrier.wait();
+        first.await.unwrap();
+        ordinary.await.unwrap();
+        assert!(event.await.is_err());
+        assert_eq!(published.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn reserve_blocks_while_the_writer_is_busy_then_completes() {
         let dir = tempfile::tempdir().unwrap();
         let barrier = Arc::new(Barrier::new(2));
         let vfs = Arc::new(BlockingVfs {
+            fail_sync: false,
             barrier: barrier.clone(),
         });
         let mut o = opts(SyncMode::Fast);

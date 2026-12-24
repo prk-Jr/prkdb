@@ -9,7 +9,9 @@
 
 use dashmap::DashMap;
 use prkdb_types::error::StorageError;
+use prkdb_types::event::EventSeq;
 use prkdb_types::storage::StorageAdapter;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -20,16 +22,34 @@ use tokio::sync::RwLock;
 pub struct InMemoryAdapter {
     inner: Arc<RwLock<DashMap<Vec<u8>, Vec<u8>>>>,
     outbox: Arc<RwLock<DashMap<String, Vec<u8>>>>,
+    next_event: Arc<AtomicU64>,
     /// Collection-id allocation lock, shared by every catalog over this map (clones
     /// included: they share the map).
     allocation: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl InMemoryAdapter {
+    // Assign under the outbox lock so a consumer can never see a later id first.
+    fn append_locked(
+        &self,
+        outbox: &DashMap<String, Vec<u8>>,
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        let raw = self
+            .next_event
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| StorageError::Validation("event sequence exhausted".into()))?;
+        let seq = EventSeq::from_raw(raw);
+        outbox.insert(format!("{stream}:{seq}"), payload.to_vec());
+        Ok(seq)
+    }
+
     pub fn new() -> Self {
         Self {
             inner: Arc::new(RwLock::new(DashMap::new())),
             outbox: Arc::new(RwLock::new(DashMap::new())),
+            next_event: Arc::new(AtomicU64::new(1)),
             allocation: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -62,6 +82,38 @@ impl StorageAdapter for InMemoryAdapter {
         let m = self.inner.write().await;
         m.remove(key);
         Ok(())
+    }
+
+    async fn event_append(&self, stream: &str, payload: &[u8]) -> Result<EventSeq, StorageError> {
+        let outbox = self.outbox.write().await;
+        self.append_locked(&outbox, stream, payload)
+    }
+
+    async fn put_with_event(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        let kv = self.inner.write().await;
+        let outbox = self.outbox.write().await;
+        let seq = self.append_locked(&outbox, stream, payload)?;
+        kv.insert(key.to_vec(), value.to_vec());
+        Ok(seq)
+    }
+
+    async fn delete_with_event(
+        &self,
+        key: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        let kv = self.inner.write().await;
+        let outbox = self.outbox.write().await;
+        let seq = self.append_locked(&outbox, stream, payload)?;
+        kv.remove(key);
+        Ok(seq)
     }
 
     async fn outbox_save(&self, id: &str, payload: &[u8]) -> Result<(), StorageError> {
@@ -172,5 +224,35 @@ impl StorageAdapter for InMemoryAdapter {
             m.remove(&key);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cloned_writers_share_one_event_sequence() {
+        let db = InMemoryAdapter::new();
+        let mut writers = Vec::new();
+        for i in 0..32u8 {
+            let writer = db.clone();
+            writers.push(tokio::spawn(async move {
+                let seq = writer
+                    .put_with_event(&[i], &[i], "s:0", &[i])
+                    .await
+                    .unwrap();
+                (format!("s:0:{seq}"), vec![i])
+            }));
+        }
+        let mut expected = Vec::new();
+        for writer in writers {
+            expected.push(writer.await.unwrap());
+        }
+        let mut actual = db.outbox_list().await.unwrap();
+        expected.sort();
+        actual.sort();
+        assert_eq!(actual, expected);
+        assert_eq!(db.event_append("other", b"e").await.unwrap().raw(), 33);
     }
 }

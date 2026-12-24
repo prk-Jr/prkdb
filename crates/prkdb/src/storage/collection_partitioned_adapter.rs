@@ -5,6 +5,7 @@ use dashmap::DashMap;
 use prkdb_core::wal::WalConfig;
 use prkdb_metrics::storage::StorageMetrics;
 use prkdb_types::error::StorageError;
+use prkdb_types::event::EventSeq;
 use prkdb_types::replication::Change;
 use prkdb_types::snapshot::CompressionType;
 use prkdb_types::storage::ChangeCursor;
@@ -384,6 +385,35 @@ impl StorageAdapter for CollectionPartitionedAdapter {
 
     async fn flush(&self) -> Result<(), StorageError> {
         StorageAdapter::flush(self.inner.as_ref()).await
+    }
+
+    async fn event_append(&self, stream: &str, payload: &[u8]) -> Result<EventSeq, StorageError> {
+        self.inner.event_append(stream, payload).await
+    }
+
+    async fn put_with_event(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        self.metrics.total_writes.fetch_add(1, Ordering::Relaxed);
+        let seq = self
+            .inner
+            .put_with_event(key, value, stream, payload)
+            .await?;
+        self.track_trait_write(key, value.len() as u64).await;
+        Ok(seq)
+    }
+
+    async fn delete_with_event(
+        &self,
+        key: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        self.inner.delete_with_event(key, stream, payload).await
     }
 
     /// Persist the event through the same WAL as the partitioned data.

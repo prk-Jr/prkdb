@@ -384,18 +384,25 @@ fn plan_segment(
                             None => superseded_by_delete = true,
                         }
                     }
-                    BatchOp::OutboxPut { id, .. } => {
-                        if !seen_ids.insert(id.as_str()) {
+                    BatchOp::Event { .. } | BatchOp::OutboxPut { .. } => {
+                        let id = match op {
+                            BatchOp::Event { idx, stream, .. } => {
+                                super::wal_adapter::event_id(loc.lsn, *idx, stream)?
+                            }
+                            BatchOp::OutboxPut { id, .. } => id.clone(),
+                            _ => unreachable!(),
+                        };
+                        if !seen_ids.insert(id.clone()) {
                             continue;
                         }
-                        match outbox.get(id) {
+                        match outbox.get(&id) {
                             Some(at) if at.lsn == loc.lsn => keep[i] = true,
                             Some(at) => durable_needed = durable_needed.max(at.lsn),
                             None => superseded_by_delete = true,
                         }
                     }
                     BatchOp::OutboxRemove { id } => {
-                        seen_ids.insert(id.as_str());
+                        seen_ids.insert(id.clone());
                         // Outbox tombstones do not advance the key change-feed floor.
                         keep[i] = loc.lsn >= horizon;
                     }
@@ -441,6 +448,9 @@ fn plan_segment(
                 }
                 let target = match op {
                     BatchOp::Put { key, .. } => Target::Key(key.clone()),
+                    BatchOp::Event { stream, idx, .. } => {
+                        Target::Outbox(super::wal_adapter::event_id(loc.lsn, *idx, stream)?)
+                    }
                     BatchOp::OutboxPut { id, .. } => Target::Outbox(id.clone()),
                     _ => continue,
                 };

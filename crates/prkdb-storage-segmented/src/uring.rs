@@ -4,6 +4,7 @@
 use crate::SegmentedLogAdapter;
 use async_trait::async_trait;
 use prkdb_types::error::StorageError;
+use prkdb_types::event::EventSeq;
 use prkdb_types::storage::StorageAdapter;
 use std::sync::Arc;
 
@@ -48,6 +49,29 @@ impl StorageAdapter for UringSegmentedAdapter {
 
     async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
         self.inner.delete(key).await
+    }
+
+    async fn event_append(&self, stream: &str, payload: &[u8]) -> Result<EventSeq, StorageError> {
+        self.inner.event_append(stream, payload).await
+    }
+
+    async fn put_with_event(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        self.inner.put_with_event(key, value, stream, payload).await
+    }
+
+    async fn delete_with_event(
+        &self,
+        key: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        self.inner.delete_with_event(key, stream, payload).await
     }
 
     async fn outbox_save(&self, id: &str, payload: &[u8]) -> Result<(), StorageError> {

@@ -38,6 +38,9 @@ pub enum Error {
 /// Storage-specific errors
 #[derive(Error, Debug, PartialEq, Eq, Clone)]
 pub enum StorageError {
+    #[error("unsupported: {0}")]
+    UnsupportedCapability(String),
+
     #[error("Failed to access underlying store: {0}")]
     BackendError(String),
 

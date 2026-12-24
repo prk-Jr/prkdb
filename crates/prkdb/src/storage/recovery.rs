@@ -70,6 +70,10 @@ fn apply_frame(
             BatchOp::Delete { key } => {
                 pinned.remove(&key);
             }
+            BatchOp::Event { idx, stream, .. } => {
+                let id = super::wal_adapter::event_id(loc.lsn, idx, &stream)?;
+                outbox.pin().insert(id, loc);
+            }
             BatchOp::OutboxPut { id, .. } => {
                 outbox.pin().insert(id, loc);
             }

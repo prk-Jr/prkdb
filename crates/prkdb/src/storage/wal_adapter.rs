@@ -5,6 +5,7 @@ use super::config::{CompactionConfig, StorageConfig, SyncMode};
 use super::recovery::{open_and_recover, RecoveryManager, RecoveryStats};
 use super::snapshot::SnapshotWriter;
 use super::writer_liveness::{unix_millis, LivenessBounds};
+use prkdb_types::event::EventSeq;
 use prkdb_types::snapshot::{CompressionType, SnapshotHeader};
 
 use papaya::HashMap as LockFreeHashMap;
@@ -621,6 +622,13 @@ pub(crate) fn queued_wal_err(e: WalError) -> StorageError {
     }
 }
 
+/// Event identity is independent of the operation position after compaction.
+pub(super) fn event_id(lsn: Lsn, idx: u16, stream: &str) -> Result<String, WalError> {
+    let seq = EventSeq::try_from_wal(lsn, idx)
+        .ok_or_else(|| WalError::Corruption("event sequence out of range".into()))?;
+    Ok(format!("{stream}:{seq}"))
+}
+
 /// The value a batch holds for `key`: the last op for it wins; `None` if the last op is a
 /// delete or the batch never mentions the key (a stale location).
 fn value_in_batch(ops: Vec<BatchOp>, key: &[u8]) -> Option<Vec<u8>> {
@@ -680,7 +688,9 @@ impl WalStorageAdapter {
                     }
                     for op in Batch::decode(payload)?.ops {
                         changes.push(match op {
-                            BatchOp::OutboxPut { .. } | BatchOp::OutboxRemove { .. } => continue,
+                            BatchOp::OutboxPut { .. }
+                            | BatchOp::OutboxRemove { .. }
+                            | BatchOp::Event { .. } => continue,
                             BatchOp::Put { key, value } => Change::Put {
                                 key,
                                 value,
@@ -859,15 +869,21 @@ impl WalStorageAdapter {
         enum Update {
             Put(Vec<u8>),
             Delete(Vec<u8>),
+            Event(String, u16),
             Save(String),
             Remove(String),
         }
+        let mut has_event = false;
         let updates: Vec<_> = batch
             .ops
             .iter()
             .map(|op| match op {
                 BatchOp::Put { key, .. } => Update::Put(key.clone()),
                 BatchOp::Delete { key } => Update::Delete(key.clone()),
+                BatchOp::Event { stream, idx, .. } => {
+                    has_event = true;
+                    Update::Event(stream.clone(), *idx)
+                }
                 BatchOp::OutboxPut { id, .. } => Update::Save(id.clone()),
                 BatchOp::OutboxRemove { id } => Update::Remove(id.clone()),
             })
@@ -910,6 +926,11 @@ impl WalStorageAdapter {
                         Update::Delete(key) => {
                             pinned.remove(&key);
                         }
+                        Update::Event(stream, idx) => {
+                            // The writer checked the LSN before append and synced before this hook.
+                            let seq = EventSeq::from_wal(loc.lsn, idx);
+                            outbox_map.pin().insert(format!("{stream}:{seq}"), loc);
+                        }
                         Update::Save(id) => {
                             outbox_map.pin().insert(id, loc);
                         }
@@ -928,10 +949,12 @@ impl WalStorageAdapter {
 
         // From here the writer owns the request: a timeout means "not confirmed", not
         // "not written".
-        let pending = inner
-            .wal
-            .append_reserved(reservation, payload, Some(hook))
-            .map_err(wal_err)?;
+        let pending = if has_event {
+            inner.wal.append_reserved_event(reservation, payload, hook)
+        } else {
+            inner.wal.append_reserved(reservation, payload, Some(hook))
+        }
+        .map_err(wal_err)?;
         let loc = match tokio::time::timeout(bound, pending).await {
             Ok(r) => r.map_err(queued_wal_err)?,
             Err(_) => {
@@ -957,7 +980,9 @@ impl WalStorageAdapter {
             match op {
                 BatchOp::Put { key, value } => written.push((key, (loc.lsn, value))),
                 BatchOp::Delete { key } => deleted.push(key),
-                BatchOp::OutboxPut { .. } | BatchOp::OutboxRemove { .. } => {}
+                BatchOp::OutboxPut { .. }
+                | BatchOp::OutboxRemove { .. }
+                | BatchOp::Event { .. } => {}
             }
         }
         if !deleted.is_empty() {
@@ -968,6 +993,26 @@ impl WalStorageAdapter {
             self.inner.cache.put_batch(written).await;
         }
         Ok(loc)
+    }
+
+    async fn write_event(
+        &self,
+        change: Option<BatchOp>,
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        let _guard = self.inner.transaction_barrier.read().await;
+        let event = BatchOp::Event {
+            idx: 0,
+            stream: stream.into(),
+            payload: payload.to_vec(),
+        };
+        let ops = match change {
+            Some(op) => vec![op, event],
+            None => vec![event],
+        };
+        let loc = self.write(ops).await?;
+        Ok(EventSeq::from_wal(loc.lsn, 0))
     }
 
     async fn put_batch_impl(&self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), StorageError> {
@@ -1755,6 +1800,42 @@ impl StorageAdapter for WalStorageAdapter {
         self.delete_many_impl(keys).await
     }
 
+    async fn event_append(&self, stream: &str, payload: &[u8]) -> Result<EventSeq, StorageError> {
+        self.write_event(None, stream, payload).await
+    }
+
+    async fn put_with_event(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        self.inner
+            .metrics
+            .record_write((key.len() + value.len()) as u64);
+        self.write_event(
+            Some(BatchOp::Put {
+                key: key.to_vec(),
+                value: value.to_vec(),
+            }),
+            stream,
+            payload,
+        )
+        .await
+    }
+
+    async fn delete_with_event(
+        &self,
+        key: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        self.inner.metrics.record_write(key.len() as u64);
+        self.write_event(Some(BatchOp::Delete { key: key.to_vec() }), stream, payload)
+            .await
+    }
+
     async fn outbox_save(&self, id: &str, payload: &[u8]) -> Result<(), StorageError> {
         let _guard = self.inner.transaction_barrier.read().await;
         self.write(vec![BatchOp::OutboxPut {
@@ -1791,6 +1872,13 @@ impl StorageAdapter for WalStorageAdapter {
                     .into_iter()
                     .rev()
                     .find_map(|op| match op {
+                        BatchOp::Event {
+                            idx,
+                            stream,
+                            payload,
+                        } if event_id(loc.lsn, idx, &stream).is_ok_and(|key| key == id) => {
+                            Some(Some(payload))
+                        }
                         BatchOp::OutboxPut { id: key, payload } if key == id => Some(Some(payload)),
                         BatchOp::OutboxRemove { id: key } if key == id => Some(None),
                         _ => None,

@@ -3,7 +3,7 @@ use crate::compute::{ComputeHandler, Context};
 use crate::db::PrkDb;
 use crate::error::DbError;
 use crate::keys::{collection_prefix, encode_record_key, CollectionId};
-use crate::outbox::{make_outbox_id_for_type, save_outbox_event, OutboxRecord};
+use crate::outbox::{event_stream, save_outbox_event, OutboxRecord};
 use crate::partitioning::{DefaultPartitioner, PartitionId, Partitioner};
 use bincode::{config, serde::encode_to_vec};
 use futures::future;
@@ -283,20 +283,20 @@ where
         let item_bytes = encode_to_vec(&item, config::standard())
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
         // Persist item and outbox record. Prefer atomic path if adapter supports it.
-        let ob_id = make_outbox_id_for_type::<C>(partition);
+        let stream = event_stream::<C>(partition);
         let outbox_bytes = encode_to_vec(OutboxRecord::Put(item.clone()), config::standard())
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
         if self
             .db
             .storage
-            .put_with_outbox(&key, &item_bytes, &ob_id, &outbox_bytes)
+            .put_with_event(&key, &item_bytes, &stream, &outbox_bytes)
             .await
             .is_err()
         {
             self.db.storage.put(&key, &item_bytes).await?;
             save_outbox_event::<C>(
                 self.db.storage.as_ref(),
-                &ob_id,
+                &stream,
                 &OutboxRecord::Put(item.clone()),
             )
             .await?;
@@ -361,7 +361,6 @@ where
 
         let mut results = Vec::with_capacity(items.len());
         let mut storage_ops = Vec::with_capacity(items.len());
-        let mut outbox_ops = Vec::with_capacity(items.len());
         let mut serialized_items = Vec::with_capacity(items.len());
 
         let coll = self
@@ -389,7 +388,6 @@ where
                 }
             };
 
-            let ob_id = make_outbox_id_for_type::<C>(partition);
             let outbox_bytes =
                 match encode_to_vec(OutboxRecord::Put(item.clone()), config::standard()) {
                     Ok(b) => b,
@@ -400,7 +398,6 @@ where
                 };
 
             storage_ops.push((key.clone(), item_bytes.clone()));
-            outbox_ops.push((ob_id, outbox_bytes.clone()));
             serialized_items.push((
                 item.clone(),
                 partition,
@@ -423,8 +420,8 @@ where
         } else {
             None
         };
-        crate::outbox::outbox_save_batch(self.db.storage.as_ref(), outbox_records, partition)
-            .await?;
+        let stream = event_stream::<C>(partition);
+        crate::outbox::outbox_save_batch(self.db.storage.as_ref(), outbox_records, &stream).await?;
 
         // Phase 3: Update metrics (batched)
         self.db.metrics().add_puts(items.len() as u64);
@@ -525,7 +522,6 @@ where
 
         // Phase 1: Verify items exist and prepare delete operations
         for id in &ids {
-            let partition = self.get_partition(id);
             let key = encode_record_key(self.namespace(), coll, id)?;
 
             let maybe_item_bytes = self.db.storage.get(&key).await?;
@@ -534,38 +530,30 @@ where
                 continue;
             }
 
-            let ob_id = make_outbox_id_for_type::<C>(partition);
-            let outbox_bytes =
-                match encode_to_vec(OutboxRecord::<C>::Delete(id.clone()), config::standard()) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        results.push(Err(StorageError::Serialization(e.to_string()).into()));
-                        continue;
-                    }
-                };
+            if let Err(e) = encode_to_vec(OutboxRecord::<C>::Delete(id.clone()), config::standard())
+            {
+                results.push(Err(StorageError::Serialization(e.to_string()).into()));
+                continue;
+            }
 
-            delete_ops.push((key, id.clone(), ob_id, outbox_bytes));
+            delete_ops.push((key, id.clone()));
             results.push(Ok(()));
         }
 
         // Phase 2: Execute delete operations with bulk API
-        let keys_to_delete: Vec<Vec<u8>> =
-            delete_ops.iter().map(|(k, _, _, _)| k.clone()).collect();
+        let keys_to_delete: Vec<Vec<u8>> = delete_ops.iter().map(|(k, _)| k.clone()).collect();
         self.db.storage.delete_many(keys_to_delete).await?;
 
         // Save outbox events with BATCH API (Phase 4 optimization: N → 1 WAL append)
         let outbox_records: Vec<OutboxRecord<C>> = delete_ops
             .iter()
-            .map(|(_, id, _, _)| OutboxRecord::Delete(id.clone()))
+            .map(|(_, id)| OutboxRecord::Delete(id.clone()))
             .collect();
-        let partition = if !delete_ops.is_empty() {
-            let (_, id, _, _) = &delete_ops[0];
-            self.get_partition(id)
-        } else {
-            None
-        };
-        crate::outbox::outbox_save_batch(self.db.storage.as_ref(), outbox_records, partition)
-            .await?;
+        if let Some((_, id)) = delete_ops.first() {
+            let stream = event_stream::<C>(self.get_partition(id));
+            crate::outbox::outbox_save_batch(self.db.storage.as_ref(), outbox_records, &stream)
+                .await?;
+        }
 
         // Phase 3: Update metrics (batched)
         self.db.metrics().add_deletes(delete_ops.len() as u64);
@@ -573,7 +561,7 @@ where
 
         // Phase 4: Run compute handlers
         if let Some(handlers) = self.db.compute_handlers.get(&TypeId::of::<C>()) {
-            for (_key, id, _ob_id, _outbox_bytes) in &delete_ops {
+            for (_key, id) in &delete_ops {
                 let id_arc = Arc::new(id.clone());
                 let mut futures_vec = Vec::new();
                 for handler_any in handlers.iter() {
@@ -598,7 +586,7 @@ where
         if let Some(sender_any) = self.db.event_bus.get(&TypeId::of::<C>()) {
             if let Some(sender) = sender_any.downcast_ref::<broadcast::Sender<ChangeEvent<C>>>() {
                 // Send single batch event instead of N individual events
-                let ids: Vec<C::Id> = delete_ops.iter().map(|(_, id, _, _)| id.clone()).collect();
+                let ids: Vec<C::Id> = delete_ops.iter().map(|(_, id)| id.clone()).collect();
                 let _ = sender.send(ChangeEvent::DeleteBatch(ids));
             }
         }
@@ -621,7 +609,7 @@ where
 
         // We only need the id for CDC; use provided id
         let owned_id = id.clone();
-        let ob_id = make_outbox_id_for_type::<C>(partition);
+        let stream = event_stream::<C>(partition);
         let outbox_bytes = encode_to_vec(
             OutboxRecord::<C>::Delete(owned_id.clone()),
             config::standard(),
@@ -630,14 +618,14 @@ where
         if self
             .db
             .storage
-            .delete_with_outbox(&key, &ob_id, &outbox_bytes)
+            .delete_with_event(&key, &stream, &outbox_bytes)
             .await
             .is_err()
         {
             self.db.storage.delete(&key).await?;
             save_outbox_event::<C>(
                 self.db.storage.as_ref(),
-                &ob_id,
+                &stream,
                 &OutboxRecord::Delete(owned_id.clone()),
             )
             .await?;

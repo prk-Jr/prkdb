@@ -146,6 +146,39 @@ pub trait StorageAdapter: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Append an event using a storage-assigned sequence. The outbox key is
+    /// the stream followed by a colon and the zero-padded sequence.
+    async fn event_append(
+        &self,
+        _stream: &str,
+        _payload: &[u8],
+    ) -> Result<crate::event::EventSeq, StorageError> {
+        Err(StorageError::UnsupportedCapability("event_append".into()))
+    }
+
+    /// Store a value and append its event. The default refuses before writing.
+    async fn put_with_event(
+        &self,
+        _key: &[u8],
+        _value: &[u8],
+        _stream: &str,
+        _payload: &[u8],
+    ) -> Result<crate::event::EventSeq, StorageError> {
+        Err(StorageError::UnsupportedCapability("put_with_event".into()))
+    }
+
+    /// Delete a key and append its event. The default refuses before writing.
+    async fn delete_with_event(
+        &self,
+        _key: &[u8],
+        _stream: &str,
+        _payload: &[u8],
+    ) -> Result<crate::event::EventSeq, StorageError> {
+        Err(StorageError::UnsupportedCapability(
+            "delete_with_event".into(),
+        ))
+    }
+
     /// Optional: persist an outbox event (id, payload) for later draining.
     async fn outbox_save(&self, _id: &str, _payload: &[u8]) -> Result<(), StorageError> {
         Err(StorageError::BackendError("outbox not supported".into()))

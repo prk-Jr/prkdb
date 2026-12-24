@@ -325,20 +325,14 @@ where
         let entries = db.storage.outbox_list().await?;
         let prefix = format!("{}:", collection_name);
 
-        let mut max_offset = 0u64;
-        for (id, _) in entries {
-            if id.starts_with(&prefix) {
-                // Extract sequence number as the last ':'-separated segment
-                if let Some(seq_str) = id.rsplit(':').next() {
-                    if let Ok(seq) = seq_str.parse::<u64>() {
-                        max_offset = max_offset.max(seq);
-                    }
-                }
-            }
-        }
-
-        // The next offset should be after the max existing one
-        Ok(Offset::from_value(max_offset.saturating_add(1)))
+        // EventSeq values may be sparse and the first may be zero (sled).
+        let next = entries
+            .iter()
+            .filter(|(id, _)| id.starts_with(&prefix))
+            .filter_map(|(id, _)| id.rsplit(':').next()?.parse::<u64>().ok())
+            .max()
+            .map_or(0, |seq| seq.saturating_add(1));
+        Ok(Offset::from_value(next))
     }
 
     async fn should_auto_commit(&self) -> bool {
@@ -391,7 +385,7 @@ where
 
             let mut partition_records = Vec::new();
             let limit = self.config.max_poll_records.min(matching.len());
-            let mut last_processed_seq = current_offset.value();
+            let mut last_processed_seq = None;
 
             for (id, bytes, seq) in matching.into_iter().take(limit) {
                 // Outbox payloads may be stored either as raw OutboxRecord<C> or wrapped in OutboxEnvelope<C>.
@@ -460,12 +454,13 @@ where
                             // Skip delete batch events, or handle them differently
                         }
                     }
-                    last_processed_seq = seq;
+                    last_processed_seq = Some(seq);
                 }
             }
 
-            if !partition_records.is_empty() {
-                let new_offset = Offset::from_value(last_processed_seq + 1);
+            // Deletes also advance the cursor, even though they yield no item.
+            if let Some(seq) = last_processed_seq {
+                let new_offset = Offset::from_value(seq.saturating_add(1));
                 self.partition_offsets.insert(partition, new_offset);
                 all_records.extend(partition_records);
             }

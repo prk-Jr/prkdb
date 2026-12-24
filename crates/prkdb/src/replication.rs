@@ -19,7 +19,7 @@
 //! - Authentication support for secure replication
 
 use crate::db::PrkDb;
-use crate::outbox::{make_outbox_id_for_type, save_outbox_event, OutboxRecord};
+use crate::outbox::{event_stream, save_outbox_event, OutboxRecord};
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -662,15 +662,12 @@ impl ReplicationManager {
             }
         };
 
-        // Generate outbox ID using the same pattern as collection_handle
-        let outbox_id = make_outbox_id_for_type::<C>(None);
-
-        // Save to outbox for followers to pull
-        save_outbox_event::<C>(self.db.storage.as_ref(), &outbox_id, &outbox_record)
+        let stream = event_stream::<C>(None);
+        let seq = save_outbox_event::<C>(self.db.storage.as_ref(), &stream, &outbox_record)
             .await
             .map_err(|e| ReplicationError::ProtocolError(format!("Outbox save failed: {}", e)))?;
 
-        info!("Change {} saved to outbox for replication", outbox_id);
+        info!("Change {stream}:{seq} saved to outbox for replication");
 
         // Update metrics
         #[cfg(feature = "metrics")]

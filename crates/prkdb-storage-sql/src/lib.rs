@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use prkdb_types::error::StorageError;
+use prkdb_types::event::EventSeq;
 use prkdb_types::storage::StorageAdapter;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
@@ -21,8 +22,15 @@ fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
 #[derive(Clone)]
 pub struct SqliteAdapter {
     pool: SqlitePool,
+    event_pool: SqlitePool,
     /// Collection-id allocation lock (`StorageAdapter::allocation_lock`), created at open.
     allocation: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+enum EventWrite<'a> {
+    Append,
+    Put(&'a [u8], &'a [u8]),
+    Delete(&'a [u8]),
 }
 
 impl SqliteAdapter {
@@ -35,6 +43,11 @@ impl SqliteAdapter {
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(std::time::Duration::from_secs(5));
 
+        // SQLite's synchronous setting belongs to a connection. Keep ordinary
+        // writes at NORMAL and persist acknowledged sequence allocations at FULL.
+        let event_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(opts.clone().synchronous(SqliteSynchronous::Full));
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
             .connect_with(opts)
@@ -50,6 +63,14 @@ impl SqliteAdapter {
             .execute(&pool)
             .await
             .map_err(|e| StorageError::BackendError(e.to_string()))?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS outbox_seq (id INTEGER PRIMARY KEY CHECK (id = 1), next INTEGER NOT NULL)")
+            .execute(&pool)
+            .await
+            .map_err(|e| StorageError::BackendError(e.to_string()))?;
+        sqlx::query("INSERT OR IGNORE INTO outbox_seq VALUES (1, 1)")
+            .execute(&pool)
+            .await
+            .map_err(|e| StorageError::BackendError(e.to_string()))?;
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_kv_k ON kv(k)")
             .execute(&pool)
             .await
@@ -60,8 +81,52 @@ impl SqliteAdapter {
             .ok();
         Ok(Self {
             pool,
+            event_pool,
             allocation: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+
+    async fn write_event(
+        &self,
+        write: EventWrite<'_>,
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        let backend = |e: sqlx::Error| StorageError::BackendError(e.to_string());
+        let mut tx = self.event_pool.begin().await.map_err(backend)?;
+        // Guard against SQLite promoting an overflowing INTEGER to REAL.
+        let raw: i64 = sqlx::query_scalar("UPDATE outbox_seq SET next = next + 1 WHERE id = 1 AND next < 9223372036854775807 RETURNING next - 1")
+            .fetch_optional(&mut *tx).await.map_err(backend)?
+            .ok_or_else(|| StorageError::Validation("event sequence exhausted".into()))?;
+        let seq = EventSeq::from_raw(raw as u64);
+        match write {
+            EventWrite::Append => {}
+            EventWrite::Put(key, value) => {
+                sqlx::query(
+                    "INSERT INTO kv(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                )
+                .bind(key)
+                .bind(value)
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
+            }
+            EventWrite::Delete(key) => {
+                sqlx::query("DELETE FROM kv WHERE k = ?")
+                    .bind(key)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(backend)?;
+            }
+        }
+        sqlx::query("INSERT INTO outbox(id, payload) VALUES(?, ?)")
+            .bind(format!("{stream}:{seq}"))
+            .bind(payload)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        tx.commit().await.map_err(backend)?;
+        Ok(seq)
     }
 }
 
@@ -99,6 +164,31 @@ impl StorageAdapter for SqliteAdapter {
             .await
             .map_err(|e| StorageError::BackendError(e.to_string()))?;
         Ok(())
+    }
+
+    async fn event_append(&self, stream: &str, payload: &[u8]) -> Result<EventSeq, StorageError> {
+        self.write_event(EventWrite::Append, stream, payload).await
+    }
+
+    async fn put_with_event(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        self.write_event(EventWrite::Put(key, value), stream, payload)
+            .await
+    }
+
+    async fn delete_with_event(
+        &self,
+        key: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        self.write_event(EventWrite::Delete(key), stream, payload)
+            .await
     }
 
     async fn outbox_save(&self, id: &str, payload: &[u8]) -> Result<(), StorageError> {
@@ -269,6 +359,53 @@ mod tests {
     use super::SqliteAdapter;
     use prkdb_types::storage::StorageAdapter;
     use sqlx::Row;
+
+    #[tokio::test]
+    async fn sqlite_event_writer_shares_in_memory_state() {
+        let db = SqliteAdapter::connect("sqlite::memory:").await.unwrap();
+        db.put_with_event(b"k", b"v", "s", b"put").await.unwrap();
+        assert_eq!(db.get(b"k").await.unwrap(), Some(b"v".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn sqlite_event_sequence_survives_reopen_after_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("events.db").display());
+        let db = SqliteAdapter::connect(&url).await.unwrap();
+        let sync: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&db.event_pool)
+            .await
+            .unwrap();
+        assert_eq!(sync, 2, "event commits require SQLite FULL synchronization");
+        let first = db.put_with_event(b"k", b"v", "s", b"put").await.unwrap();
+        db.outbox_remove(&format!("s:{first}")).await.unwrap();
+        db.event_pool.close().await;
+        db.pool.close().await;
+        let db = SqliteAdapter::connect(&url).await.unwrap();
+        assert_eq!(db.get(b"k").await.unwrap(), Some(b"v".to_vec()));
+        let second = db.delete_with_event(b"k", "s", b"del").await.unwrap();
+        assert!(second > first);
+        assert_eq!(db.get(b"k").await.unwrap(), None);
+        assert_eq!(
+            db.outbox_list().await.unwrap(),
+            vec![(format!("s:{second}"), b"del".to_vec())]
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_outbox_failure_rolls_back_kv_and_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("events.db").display());
+        let db = SqliteAdapter::connect(&url).await.unwrap();
+        db.put(b"k", b"old").await.unwrap();
+        db.migrate_table("CREATE TRIGGER reject_event BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'reject'); END").await.unwrap();
+        assert!(db.put_with_event(b"k", b"new", "s", b"put").await.is_err());
+        assert!(db.delete_with_event(b"k", "s", b"del").await.is_err());
+        assert_eq!(db.get(b"k").await.unwrap(), Some(b"old".to_vec()));
+        assert!(db.outbox_list().await.unwrap().is_empty());
+        db.migrate_table("DROP TRIGGER reject_event").await.unwrap();
+        assert_eq!(db.event_append("s", b"e").await.unwrap().raw(), 1);
+    }
 
     #[tokio::test]
     async fn sqlite_put_get_outbox() {
