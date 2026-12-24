@@ -23,6 +23,7 @@ else
   cargo test --workspace
 fi
 if [ -d crates/prkdb-verify ]; then
+  step storage-compat; cargo nextest run -p prkdb-verify --test storage_compat
   step harness;      cargo xtask verify --profile blocking --seeds 200 --mode durable
   step harness-fast; cargo xtask verify --profile blocking --seeds 200 --mode fast
 fi
