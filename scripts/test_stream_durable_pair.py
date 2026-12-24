@@ -371,7 +371,7 @@ class HostedTests(unittest.TestCase):
                 pair.verify_dispatch(env, *host)
 
     def test_corrected_package_is_pinned_before_use(self):
-        expected = '2b234b0624202ff3bd9b7a6220cfd193b8beb011'
+        expected = '51380ad4a17f1b8d211e433a17480a9c0fcc5e3f'
         self.assertEqual(pair.DONOR, expected)
         self.assertIn(f'ref: {expected}\n          path: tools', self.called)
         guard = f'test "$(git -C tools rev-parse HEAD)" = {expected}'
@@ -383,7 +383,8 @@ class HostedTests(unittest.TestCase):
     def test_rejects_stale_or_dirty_tools_before_import(self):
         stale = '355fe9af70fda10a85b99caec37448175fac7317'
         previous = 'ecd63c0498d295e44be911f407dd6f4004391b05'
-        for rev, status in [(stale, ''), (previous, ''), ('a'*40, ''), (pair.DONOR, ' M scripts/perf_trace_decode.py'),
+        lifecycle = '2b234b0624202ff3bd9b7a6220cfd193b8beb011'
+        for rev, status in [(stale, ''), (previous, ''), (lifecycle, ''), ('a'*40, ''), (pair.DONOR, ' M scripts/perf_trace_decode.py'),
                             (pair.DONOR, '?? scripts/unreviewed.py')]:
             with self.subTest(revision=rev, status=status), \
                     patch.object(subprocess, 'check_output', side_effect=[rev, status]), \

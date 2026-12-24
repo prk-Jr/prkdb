@@ -142,8 +142,15 @@ names in exit, fork, rename, wakeup and switch records and rejects ambiguous
 fields. Offline analysis of both retained traces passed. Live qualification
 and a complete paired schedule are still required.
 
+Run 51384380628 qualified the three recorders but stopped before database
+work. The deadline control probed the process group before confirming the
+supervisor had reaped its child. The successor requires a verified wait
+receipt and launcher completion before checking group absence. Both
+absence checks and all original deadlines remain mandatory. Local tests
+cannot establish Linux containment. A new run needs separate approval.
+
 The workflow verifies the pinned qualification package at
-`2b234b0624202ff3bd9b7a6220cfd193b8beb011`, three native recorder proofs
+`51380ad4a17f1b8d211e433a17480a9c0fcc5e3f`, three native recorder proofs
 and three real control proofs. Both evidence inventories must pass before
 building. The marked calls use the scheduler recorder. Write and sync
 intervals come from in-process markers on that same call. The separate
