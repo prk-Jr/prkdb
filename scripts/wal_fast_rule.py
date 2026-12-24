@@ -5,6 +5,10 @@ bench output (Tasks 2.2, 2.9, 2.15).
 Input is the bench's raw stdout (`print_row` in `crates/prkdb/benches/wal_write_path.rs`),
 never a hand-edited table.
 
+Baseline capture (`--emit-toml wal_write_path`) reads stdin and emits separate tables
+for Durable, Fast and mode-independent cells. It takes medians across the repetitions
+of each metric independently.
+
 Fast rule (spec §7 2a, decision record §6 risk 1): the new write path in Fast mode may lose
 at most 15 % put throughput against the path it replaces, per (writers, value size) cell.
 
@@ -36,6 +40,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import math
 import re
 import statistics
 import sys
@@ -45,7 +50,7 @@ from pathlib import Path
 
 ROW = re.compile(
     r"^\| (?P<cell>[a-z_]+)/(?P<w>\d+)w/(?P<v>\d+)k \| \d+ \| \d+ KiB \| (?P<ops>[-\d.]+) \|"
-    r" [^|]* \| [^|]* \| (?P<p99>[-\d.]+) \|"
+    r" [^|]* \| (?P<p50>[^|]*) \| (?P<p99>[-\d.]+) \|"
 )
 REPS = re.compile(r"^- warm-up .*\breps (?P<reps>\d+)\b")
 LIMIT = 0.85
@@ -84,29 +89,33 @@ class Unjudgeable(Exception):
 class Run:
     path: str
     declared_reps: int | None
-    samples: dict[Key, list[tuple[float, float]]] = field(default_factory=dict)
+    samples: dict[Key, list[tuple[float, str, float]]] = field(default_factory=dict)
 
     def ops(self, key: Key) -> float:
-        return statistics.median(o for o, _ in self.samples[key])
+        return statistics.median(o for o, _, _ in self.samples[key])
 
     def p99(self, key: Key) -> float:
-        return statistics.median(p for _, p in self.samples[key])
+        return statistics.median(p for _, _, p in self.samples[key])
 
 
 def parse(path: str | Path) -> Run:
     run = Run(str(path), None)
     try:
-        f = open(path, encoding="utf-8")
+        f = contextlib.nullcontext(sys.stdin) if path == "-" else open(path, encoding="utf-8")
     except OSError as e:
         raise Unjudgeable(f"{path}: {e.strerror or e}") from e
-    with f:
-        for line in f:
+    with f as lines:
+        for line in lines:
             if run.declared_reps is None and (r := REPS.match(line)):
                 run.declared_reps = int(r["reps"])
             m = ROW.match(line)
             if m:
                 key = (m["cell"], int(m["w"]), int(m["v"]))
-                run.samples.setdefault(key, []).append((float(m["ops"]), float(m["p99"])))
+                try:
+                    sample = (float(m["ops"]), m["p50"], float(m["p99"]))
+                except ValueError as exc:
+                    raise Unjudgeable(f"{path}: malformed measurement for {key}") from exc
+                run.samples.setdefault(key, []).append(sample)
     if not run.samples:
         raise Unjudgeable(f"{path}: no bench rows found; the row format changed or the bench failed")
     return run
@@ -137,10 +146,40 @@ def require(run: Run, cell: str, reps: int | None, *, bench_run: bool = True) ->
     bad = [
         f"{cell}/{w}w/{v}k"
         for w, v in GRID
-        if any(o <= 0 or p <= 0 for o, p in run.samples[(cell, w, v)])
+        if any(not (0 < o < math.inf and 0 < p < math.inf) for o, _, p in run.samples[(cell, w, v)])
     ]
     if bad:
         raise Unjudgeable(f"{run.path}: non-positive ops/s or p99 in {', '.join(bad)}")
+
+
+BASELINE_CELLS = {
+    "durable": ("wal_durable", "adapter_put_durable"),
+    "fast": ("wal_fast", "adapter_put", "compaction_concurrent_put"),
+    "mode_independent": ("model_memcpy_only",),
+}
+
+
+def baseline_toml(run: Run, reps: int | None) -> str:
+    """Validate the full current grid before emitting any TOML. Legacy gates need no p50."""
+    lines = []
+    for mode, cells in BASELINE_CELLS.items():
+        lines.append(f"\n[{mode}.wal_write_path]")
+        for cell in cells:
+            require(run, cell, reps)
+            for w, v in GRID:
+                key = (cell, w, v)
+                name = f"{cell}/{w}w/{v}k"
+                try:
+                    p50s = [float(p) for _, p, _ in run.samples[key]]
+                except ValueError as exc:
+                    raise Unjudgeable(f"{run.path}: invalid p50 for {name}") from exc
+                if any(not math.isfinite(p) or p <= 0 for p in p50s):
+                    raise Unjudgeable(f"{run.path}: invalid p50 for {name}")
+                lines.append(
+                    f'"{name}" = {{ ops_s = {run.ops(key)}, p50_us = {statistics.median(p50s)}, '
+                    f'p99_us = {run.p99(key)} }}'
+                )
+    return "\n".join(lines)
 
 
 def adapter_name(run: Run) -> str:
@@ -245,6 +284,18 @@ def self_test() -> int:
         problems.append(f"{label}: got {got}, want a fail-closed refusal mentioning {needle!r}")
 
     with tempfile.TemporaryDirectory() as tmp:
+        # Supply the additional baseline cells without changing the historical fixture.
+        baseline = Path(tmp) / "baseline.md"
+        baseline.write_text(text + "".join(
+            line.replace("adapter_put/", cell + "/")
+            for cell in ("adapter_put_durable", "wal_durable", "model_memcpy_only")
+            for line in lines if line.startswith("| adapter_put/")
+        ), encoding="utf-8")
+        output = baseline_toml(parse(baseline), 2)
+        if ('[durable.wal_write_path]' not in output or
+                '"adapter_put_durable/1w/1k" = { ops_s = 27100.0, p50_us = 20.55, p99_us = 61.65 }' not in output):
+            problems.append("wrong baseline medians or table")
+        expect_unjudgeable("incomplete baseline", "wal_durable", lambda: baseline_toml(parse(FIXTURE), 2))
         old_only = variant(tmp, "old.md", keep=lambda l: l.startswith("| current_adapter_put/"))
         new_only = variant(tmp, "new.md", keep=lambda l: l.startswith("| adapter_put/"))
         with contextlib.redirect_stdout(io.StringIO()):
@@ -316,6 +367,7 @@ def self_test() -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--head")
+    ap.add_argument("--emit-toml", choices=["wal_write_path"], help="read baseline rows from stdin")
     ap.add_argument("--base")
     ap.add_argument(
         "--reference",
@@ -333,9 +385,14 @@ def main() -> int:
     args = ap.parse_args()
     if args.self_test:
         return self_test()
-    if not args.head:
-        ap.error("--head is required unless --self-test")
+    if args.emit_toml and (args.head or args.base or args.compaction_tail):
+        ap.error("--emit-toml takes benchmark output on stdin and cannot run a comparison")
+    if not args.head and not args.emit_toml:
+        ap.error("--head is required unless --self-test or --emit-toml")
     try:
+        if args.emit_toml:
+            print(baseline_toml(parse("-"), args.reps))
+            return 0
         if args.compaction_tail:
             return run_compaction(args.head, args.reps, args.k)[0]
         return run(args.head, args.base, args.reference, args.reps)[0]

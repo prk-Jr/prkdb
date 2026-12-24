@@ -7,7 +7,7 @@
 //!
 //! Cells:
 //! - `wal_durable`, `wal_fast`: `Wal::append` of a one-op `Batch`, encoded on the caller.
-//! - `adapter_put`: `WalStorageAdapter::put`, the public write path (Fast; see below).
+//! - `adapter_put` (Fast) and `adapter_put_durable`: the public `WalStorageAdapter::put` path.
 //! - `compaction_concurrent_put`: `adapter_put` on 1 MiB segments over a 1,000-key space
 //!   per writer (so the log is mostly dead records), while `WalStorageAdapter::compact`
 //!   runs back to back for the whole cell: put latency with compaction running (Task 2.15).
@@ -209,7 +209,7 @@ fn load_avg() -> String {
 }
 
 /// The row format `scripts/wal_fast_rule.py` parses: cell, writers, value, ops/s, MB/s, p50,
-/// p99 first (it reads ops/s and p99).
+/// p99 first (the baseline reads all three metrics, the gates use ops/s and p99).
 fn print_header() {
     println!("| cell | writers | value | ops/s | MB/s | p50 µs | p99 µs | p99.9 µs | load1 |");
     println!("|---|---|---|---|---|---|---|---|---|");
@@ -590,6 +590,7 @@ fn main() {
         "model_memcpy_only",
         "wal_durable",
         "wal_fast",
+        "adapter_put_durable",
     ];
     let mut cell_id = 0;
     for _ in 0..reps {
@@ -619,18 +620,20 @@ fn main() {
                                 };
                                 Target::Adapter(WalStorageAdapter::new(cfg).expect("adapter"))
                             }
-                            _ => {
-                                // `adapter_put`: Fast, because the Linux adapter rule
-                                // (Task 2.8d) compares against the pre-2.8a adapter, which
-                                // never synced whatever its config said, and
-                                // `test_config()` is Durable.
+                            "adapter_put" | "adapter_put_durable" => {
+                                // The historical adapter_put comparison must remain Fast.
                                 let cfg = WalConfig {
                                     log_dir: dir.clone(),
-                                    sync_mode: SyncMode::Fast,
+                                    sync_mode: if kind == "adapter_put_durable" {
+                                        SyncMode::Durable
+                                    } else {
+                                        SyncMode::Fast
+                                    },
                                     ..WalConfig::test_config()
                                 };
                                 Target::Adapter(WalStorageAdapter::new(cfg).expect("adapter"))
                             }
+                            _ => unreachable!("unknown benchmark cell {kind}"),
                         };
                         let target = Arc::new(target);
                         let compacting = kind == "compaction_concurrent_put";

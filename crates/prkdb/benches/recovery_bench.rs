@@ -19,7 +19,7 @@
 
 use criterion::{criterion_group, Criterion};
 use prkdb::storage::WalStorageAdapter;
-use prkdb_core::wal::WalConfig;
+use prkdb_core::wal::{SyncMode, WalConfig};
 use prkdb_types::storage::StorageAdapter;
 use tokio::runtime::Runtime;
 
@@ -35,6 +35,12 @@ fn total_bytes() -> u64 {
 }
 
 fn bench_recovery(c: &mut Criterion) {
+    for (label, mode) in [("durable", SyncMode::Durable), ("fast", SyncMode::Fast)] {
+        bench_recovery_mode(c, label, mode);
+    }
+}
+
+fn bench_recovery_mode(c: &mut Criterion, label: &str, mode: SyncMode) {
     let rt = Runtime::new().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let target_bytes = total_bytes();
@@ -44,6 +50,7 @@ fn bench_recovery(c: &mut Criterion) {
     // which times segment-rotation overhead rather than recovery.
     let config = WalConfig {
         log_dir: dir.path().to_path_buf(),
+        sync_mode: mode,
         ..WalConfig::benchmark_config()
     };
 
@@ -75,7 +82,7 @@ fn bench_recovery(c: &mut Criterion) {
         dir.path().display()
     );
 
-    let mut group = c.benchmark_group("recovery");
+    let mut group = c.benchmark_group(format!("recovery/{label}"));
     // Recovering a large WAL is expensive; a small sample size keeps the total run
     // within the harness's time budget while still giving Criterion a spread to report.
     group.sample_size(10);
