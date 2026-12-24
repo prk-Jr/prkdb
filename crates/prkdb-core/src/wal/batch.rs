@@ -278,6 +278,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn event_idx_is_stored_not_positional() {
+        let event = |idx| BatchOp::Event {
+            idx,
+            stream: "users:0".into(),
+            payload: vec![1],
+        };
+        let batch = Batch {
+            ops: vec![event(0), event(2)],
+        };
+        for config in [CompressionConfig::none(), lz4()] {
+            assert_eq!(
+                Batch::decode(&batch.encode(&config).unwrap()).unwrap(),
+                batch
+            );
+        }
+        let raw = encode_ops(&[event(2), event(2)]);
+        assert!(decode_ops(&raw).is_err());
+        let mut bytes = batch.encode(&CompressionConfig::none()).unwrap();
+        bytes[6..].copy_from_slice(&raw);
+        assert!(Batch::decode(&bytes).is_err());
+        assert!(Batch {
+            ops: vec![event(2), event(2)]
+        }
+        .encode(&CompressionConfig::none())
+        .is_err());
+    }
     fn lz4() -> CompressionConfig {
         CompressionConfig {
             compression_type: CompressionType::Lz4,

@@ -191,10 +191,17 @@ async fn changes_since_skips_outbox_ops() {
     db.outbox_save("users:0:2", b"e2").await.unwrap();
     db.outbox_remove("users:0:2").await.unwrap();
     db.put(b"k2", b"v2").await.unwrap();
+    let seq = db
+        .put_with_event(b"k3", b"v3", "users:0", b"event")
+        .await
+        .unwrap();
+    assert_eq!(seq.raw(), db.max_offset() << 16);
+    let later = db.event_append("users:0", b"standalone").await.unwrap();
+    assert!(later > seq);
     let changes = db.get_changes_since(0).await.unwrap();
     assert!(
-        matches!(changes.as_slice(), [Change::Put {key, value, ..}, Change::Put {key: k2, value: v2, ..}]
-        if key == b"k" && value == b"v" && k2 == b"k2" && v2 == b"v2")
+        matches!(changes.as_slice(), [Change::Put {key, value, ..}, Change::Put {key: k2, value: v2, ..}, Change::Put {key: k3, value: v3, ..}]
+        if key == b"k" && value == b"v" && k2 == b"k2" && v2 == b"v2" && k3 == b"k3" && v3 == b"v3")
     );
 }
 

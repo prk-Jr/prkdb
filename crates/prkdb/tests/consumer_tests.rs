@@ -764,3 +764,65 @@ async fn offset_group_backend_scan_errors_preserve_storage_classification() {
         }
     }
 }
+
+/// A new writer process must not overwrite pending events or reuse committed offsets.
+#[test]
+fn a_committed_consumer_sees_new_events_after_restart() {
+    const TEST: &str = "a_committed_consumer_sees_new_events_after_restart";
+    if let Some(dir) = std::env::var_os("PRKDB_EVT01_CONSUMER") {
+        let first = std::env::var("PRKDB_EVT01_ROUND").unwrap() == "first";
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let db = PrkDb::builder()
+                .with_data_dir(std::path::PathBuf::from(dir))
+                .register_collection::<Order>()
+                .build()
+                .unwrap();
+            let ids = if first { vec![0, 1, 2] } else { vec![3, 4] };
+            for &id in &ids {
+                db.collection::<Order>()
+                    .put(Order {
+                        id,
+                        customer: "customer".into(),
+                        amount: 1.0,
+                    })
+                    .await
+                    .unwrap();
+            }
+            let mut c = db
+                .consumer::<Order>(ConsumerConfig {
+                    group_id: "evt01".into(),
+                    auto_commit: false,
+                    auto_offset_reset: AutoOffsetReset::Earliest,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let got: Vec<_> = c
+                .poll()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.value.id)
+                .collect();
+            assert_eq!(got, ids);
+            c.commit().await.unwrap();
+            println!("EVT01_OK");
+        });
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for round in ["first", "second"] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([TEST, "--exact", "--nocapture"])
+            .env("PRKDB_EVT01_CONSUMER", dir.path())
+            .env("PRKDB_EVT01_ROUND", round)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("EVT01_OK"),
+            "{round}: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

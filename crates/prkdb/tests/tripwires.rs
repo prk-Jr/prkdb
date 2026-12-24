@@ -18,15 +18,27 @@ use std::sync::Arc;
 const CHILD_ENV: &str = "PRKDB_TRIPWIRE_CHILD";
 
 fn child_result(test_name: &str) -> String {
+    child_result_in(test_name, None)
+}
+fn child_result_in(test_name: &str, dir: Option<&std::path::Path>) -> String {
     // The env var carries the exact test name so the child can confirm it's the
     // process this call spawned; an incidentally-exported PRKDB_TRIPWIRE_CHILD in
     // the parent's own environment then can't make the parent branch vacuously
     // pass as if it were the child (see `is_child`).
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    if let Some(dir) = dir {
+        cmd.env("PRKDB_TRIPWIRE_DIR", dir);
+    }
+    let out = cmd
         .args([test_name, "--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD_ENV, test_name)
         .output()
         .expect("spawn child");
+    assert!(
+        out.status.success(),
+        "child failure: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     // libtest's `--nocapture` writes `test <name> ... ` without a trailing
     // newline before the test body's own output, so the marker can appear
@@ -180,31 +192,33 @@ fn key03_partition_is_stable_across_processes() {
     );
 }
 
-#[derive(Collection, Serialize, Deserialize, Clone, Debug)]
-struct TwEvent {
-    #[id]
-    id: u64,
-}
-
-/// EVT-01: the outbox sequence restarts at 1 in every process.
-///
-/// Blind spot: a fix that seeds `OUTBOX_SEQ` from persisted storage on startup
-/// would still restart at 1 here, because this child process never opens any
-/// storage — there is nothing to seed from. Such a fix would make this
-/// tripwire keep passing even though EVT-01 is fixed for real deployments, so
-/// the fixer must invert it by hand rather than rely on it turning red.
+/// EVT-01 regression (was the tripwire): event ids never repeat across processes that
+/// share a data directory, and later processes hand out larger ones.
 #[test]
-fn evt01_outbox_sequence_restarts_per_process_tripwire() {
-    if is_child("evt01_outbox_sequence_restarts_per_process_tripwire") {
-        println!(
-            "CHILD_RESULT={}",
-            prkdb::outbox::make_outbox_id_for_type::<TwEvent>(None)
-        );
+fn evt01_event_ids_do_not_repeat_across_processes() {
+    const NAME: &str = "evt01_event_ids_do_not_repeat_across_processes";
+    if is_child(NAME) {
+        let dir = std::env::var("PRKDB_TRIPWIRE_DIR").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let seq = rt.block_on(async {
+            let db = WalStorageAdapter::new(wal_config(std::path::Path::new(&dir))).unwrap();
+            db.event_append("tw_event:0", b"e").await.unwrap()
+        });
+        println!("CHILD_RESULT={}", seq.raw());
         return;
     }
-    let first = child_result("evt01_outbox_sequence_restarts_per_process_tripwire");
-    let second = child_result("evt01_outbox_sequence_restarts_per_process_tripwire");
-    assert_eq!(first, second, "EVT-01 appears fixed: invert this tripwire");
+    let dir = tempfile::tempdir().unwrap();
+    let run = || {
+        child_result_in(NAME, Some(dir.path()))
+            .parse::<u64>()
+            .unwrap()
+    };
+    let first = run();
+    let second = run();
+    assert!(second > first, "event ID reused {first} then {second}");
 }
 
 /// TXN-04: default isolation is ReadCommitted (D5 makes it Serializable).

@@ -680,3 +680,34 @@ async fn outbox_replacement_is_durable_before_compaction_swap() {
         assert_eq!(db.compaction_floor(), 0);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fast_event_sequence_is_durable_before_ack() {
+    let fs = fresh();
+    let db = open(&fs, SyncMode::Fast);
+    let seq = db
+        .put_with_event(b"k", b"v", "users:0", b"first")
+        .await
+        .unwrap();
+    db.put(b"temporary", b"lost").await.unwrap();
+    fs.power_loss(&mut ChaCha8Rng::seed_from_u64(42), Tear::None);
+    drop(db);
+    let db = open(&fs, SyncMode::Fast);
+    assert_eq!(db.get(b"k").await.unwrap(), Some(b"v".to_vec()));
+    assert_eq!(db.get(b"temporary").await.unwrap(), None);
+    assert_eq!(
+        db.outbox_list().await.unwrap(),
+        vec![(format!("users:0:{seq}"), b"first".to_vec())]
+    );
+    let next = db
+        .delete_with_event(b"k", "users:0", b"second")
+        .await
+        .unwrap();
+    assert!(next > seq);
+    fs.power_loss(&mut ChaCha8Rng::seed_from_u64(43), Tear::None);
+    drop(db);
+    let db = open(&fs, SyncMode::Fast);
+    assert_eq!(db.get(b"k").await.unwrap(), None);
+    assert_eq!(db.outbox_list().await.unwrap().len(), 2);
+    assert!(db.event_append("users:0", b"third").await.unwrap() > next);
+}

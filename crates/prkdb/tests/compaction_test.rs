@@ -1171,3 +1171,54 @@ async fn compaction_keeps_live_outbox_entries() {
         expected
     );
 }
+
+/// EVT-01 x compaction: event ids are stable. Removing (consuming) some events of a
+/// multi-event frame and compacting must not renumber the survivors, before or after reopen.
+#[tokio::test(flavor = "multi_thread")]
+async fn event_ids_survive_compaction_and_reopen() {
+    use prkdb_core::wal::{SyncMode, WalConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = || WalConfig {
+        log_dir: dir.path().to_path_buf(),
+        segment_bytes: 8 * 1024,
+        sync_mode: SyncMode::Fast,
+        ..WalConfig::test_config()
+    };
+    let db = WalStorageAdapter::new(cfg()).unwrap();
+    for i in 0..40u32 {
+        db.event_append("s:0", &i.to_le_bytes()).await.unwrap();
+        db.put(format!("k{}", i % 4).as_bytes(), &[0u8; 512])
+            .await
+            .unwrap(); // dead weight, seals segments
+    }
+    let mut before = db.outbox_list().await.unwrap();
+    before.sort();
+    assert_eq!(before.len(), 40);
+    for (id, _) in before.iter().step_by(2) {
+        db.outbox_remove(id).await.unwrap(); // consume every other event
+    }
+    let mut kept = db.outbox_list().await.unwrap();
+    kept.sort();
+    assert_eq!(kept.len(), 20);
+    for _ in 0..16 {
+        db.put(b"filler", &[1u8; 512]).await.unwrap(); // seal the segment holding the removes
+    }
+    db.flush().await.unwrap();
+    let report = db.compact().await.unwrap();
+    assert!(report.segments_rewritten > 0, "{report:?}");
+    let mut after = db.outbox_list().await.unwrap();
+    after.sort();
+    assert_eq!(after, kept, "ids or payloads changed by compaction");
+    drop(db);
+    let mut reopened = WalStorageAdapter::open_async(cfg())
+        .await
+        .unwrap()
+        .outbox_list()
+        .await
+        .unwrap();
+    reopened.sort();
+    assert_eq!(
+        reopened, kept,
+        "ids or payloads changed by compaction + reopen"
+    );
+}
