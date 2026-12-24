@@ -190,9 +190,9 @@ where
                             handler_any.downcast_ref::<Arc<dyn ComputeHandler<C, PrkDb>>>()
                         {
                             let ctx = Context { db: db.clone() };
-                            if let Err(e) = concrete_handler.on_put(&item, &ctx).await {
-                                warn!(error = %e, "handler put failed");
-                            }
+                            concrete_handler.on_put(&item, &ctx).await.map_err(|e| {
+                                StorageError::Internal(format!("outbox handler failed: {e}"))
+                            })?;
                         }
                     }
                 }
@@ -200,6 +200,10 @@ where
                     if let Some(sender) =
                         sender_any.downcast_ref::<broadcast::Sender<ChangeEvent<C>>>()
                     {
+                        #[allow(
+                            clippy::let_underscore_must_use,
+                            reason = "Broadcast is optional when there are no live subscribers"
+                        )]
                         let _ = sender.send(ChangeEvent::Put(item));
                     }
                 }
@@ -212,9 +216,12 @@ where
                             handler_any.downcast_ref::<Arc<dyn ComputeHandler<C, PrkDb>>>()
                         {
                             let ctx = Context { db: db.clone() };
-                            if let Err(e) = concrete_handler.on_delete(&id_val, &ctx).await {
-                                warn!(error = %e, "handler delete failed");
-                            }
+                            concrete_handler
+                                .on_delete(&id_val, &ctx)
+                                .await
+                                .map_err(|e| {
+                                    StorageError::Internal(format!("outbox handler failed: {e}"))
+                                })?;
                         }
                     }
                 }
@@ -222,6 +229,10 @@ where
                     if let Some(sender) =
                         sender_any.downcast_ref::<broadcast::Sender<ChangeEvent<C>>>()
                     {
+                        #[allow(
+                            clippy::let_underscore_must_use,
+                            reason = "Broadcast is optional when there are no live subscribers"
+                        )]
                         let _ = sender.send(ChangeEvent::Delete(id_val));
                     }
                 }
@@ -236,9 +247,9 @@ where
                                 handler_any.downcast_ref::<Arc<dyn ComputeHandler<C, PrkDb>>>()
                             {
                                 let ctx = Context { db: db.clone() };
-                                if let Err(e) = concrete_handler.on_put(item, &ctx).await {
-                                    warn!(error = %e, "handler put failed");
-                                }
+                                concrete_handler.on_put(item, &ctx).await.map_err(|e| {
+                                    StorageError::Internal(format!("outbox handler failed: {e}"))
+                                })?;
                             }
                         }
                     }
@@ -248,6 +259,10 @@ where
                     if let Some(sender) =
                         sender_any.downcast_ref::<broadcast::Sender<ChangeEvent<C>>>()
                     {
+                        #[allow(
+                            clippy::let_underscore_must_use,
+                            reason = "Broadcast is optional when there are no live subscribers"
+                        )]
                         let _ = sender.send(ChangeEvent::PutBatch(items));
                     }
                 }
@@ -262,9 +277,14 @@ where
                                 handler_any.downcast_ref::<Arc<dyn ComputeHandler<C, PrkDb>>>()
                             {
                                 let ctx = Context { db: db.clone() };
-                                if let Err(e) = concrete_handler.on_delete(id_val, &ctx).await {
-                                    warn!(error = %e, "handler delete failed");
-                                }
+                                concrete_handler
+                                    .on_delete(id_val, &ctx)
+                                    .await
+                                    .map_err(|e| {
+                                        StorageError::Internal(format!(
+                                            "outbox handler failed: {e}"
+                                        ))
+                                    })?;
                             }
                         }
                     }
@@ -274,6 +294,10 @@ where
                     if let Some(sender) =
                         sender_any.downcast_ref::<broadcast::Sender<ChangeEvent<C>>>()
                     {
+                        #[allow(
+                            clippy::let_underscore_must_use,
+                            reason = "Broadcast is optional when there are no live subscribers"
+                        )]
                         let _ = sender.send(ChangeEvent::DeleteBatch(ids));
                     }
                 }
@@ -359,21 +383,34 @@ where
 
         match record {
             OutboxRecord::Put(item) => {
-                let _ = handler.on_put(&item, &mut state, &ctx).await;
+                handler
+                    .on_put(&item, &mut state, &ctx)
+                    .await
+                    .map_err(|e| StorageError::Internal(format!("outbox handler failed: {e}")))?;
             }
             OutboxRecord::Delete(id) => {
-                let _ = handler.on_delete(&id, &mut state, &ctx).await;
+                handler
+                    .on_delete(&id, &mut state, &ctx)
+                    .await
+                    .map_err(|e| StorageError::Internal(format!("outbox handler failed: {e}")))?;
             }
             OutboxRecord::PutBatch(items) => {
                 // Process each item in batch
                 for item in items {
-                    let _ = handler.on_put(&item, &mut state, &ctx).await;
+                    handler.on_put(&item, &mut state, &ctx).await.map_err(|e| {
+                        StorageError::Internal(format!("outbox handler failed: {e}"))
+                    })?;
                 }
             }
             OutboxRecord::DeleteBatch(ids) => {
                 // Process each id in batch
                 for id in ids {
-                    let _ = handler.on_delete(&id, &mut state, &ctx).await;
+                    handler
+                        .on_delete(&id, &mut state, &ctx)
+                        .await
+                        .map_err(|e| {
+                            StorageError::Internal(format!("outbox handler failed: {e}"))
+                        })?;
                 }
             }
         }
@@ -449,7 +486,9 @@ where
                             handler_any.downcast_ref::<Arc<dyn ComputeHandler<C, PrkDb>>>()
                         {
                             let ctx = Context { db: db.clone() };
-                            let _ = concrete_handler.on_put(&item, &ctx).await;
+                            concrete_handler.on_put(&item, &ctx).await.map_err(|e| {
+                                StorageError::Internal(format!("outbox handler failed: {e}"))
+                            })?;
                         }
                     }
                 }
@@ -461,7 +500,12 @@ where
                             handler_any.downcast_ref::<Arc<dyn ComputeHandler<C, PrkDb>>>()
                         {
                             let ctx = Context { db: db.clone() };
-                            let _ = concrete_handler.on_delete(&id_val, &ctx).await;
+                            concrete_handler
+                                .on_delete(&id_val, &ctx)
+                                .await
+                                .map_err(|e| {
+                                    StorageError::Internal(format!("outbox handler failed: {e}"))
+                                })?;
                         }
                     }
                 }
@@ -474,7 +518,9 @@ where
                                 handler_any.downcast_ref::<Arc<dyn ComputeHandler<C, PrkDb>>>()
                             {
                                 let ctx = Context { db: db.clone() };
-                                let _ = concrete_handler.on_put(item, &ctx).await;
+                                concrete_handler.on_put(item, &ctx).await.map_err(|e| {
+                                    StorageError::Internal(format!("outbox handler failed: {e}"))
+                                })?;
                             }
                         }
                     }
@@ -488,7 +534,14 @@ where
                                 handler_any.downcast_ref::<Arc<dyn ComputeHandler<C, PrkDb>>>()
                             {
                                 let ctx = Context { db: db.clone() };
-                                let _ = concrete_handler.on_delete(id_val, &ctx).await;
+                                concrete_handler
+                                    .on_delete(id_val, &ctx)
+                                    .await
+                                    .map_err(|e| {
+                                        StorageError::Internal(format!(
+                                            "outbox handler failed: {e}"
+                                        ))
+                                    })?;
                             }
                         }
                     }
@@ -667,4 +720,50 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod discard_tests {
+    use super::*;
+    use crate::storage::InMemoryAdapter;
+    use prkdb_macros::Collection;
+    use prkdb_types::error::ComputeError;
+    #[derive(Collection, Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+    struct Message {
+        #[id]
+        id: u32,
+    }
+
+    struct Reject;
+    #[async_trait::async_trait]
+    impl ComputeHandler<Message, PrkDb> for Reject {
+        async fn on_put(&self, _: &Message, _: &Context<PrkDb>) -> Result<(), ComputeError> {
+            Err(ComputeError::Handler("injected handler failure".into()))
+        }
+        async fn on_delete(&self, _: &u32, _: &Context<PrkDb>) -> Result<(), ComputeError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_handler_cannot_remove_the_outbox_entry() {
+        let db = PrkDb::builder()
+            .with_storage(InMemoryAdapter::new())
+            .register_collection::<Message>()
+            .with_compute_handler::<Message, _>(Reject)
+            .build()
+            .unwrap();
+        save_outbox_event(
+            db.storage.as_ref(),
+            &event_stream::<Message>(Some(0)),
+            &OutboxRecord::Put(Message { id: 7 }),
+        )
+        .await
+        .unwrap();
+        let before = db.storage.outbox_list().await.unwrap();
+        assert_eq!(before.len(), 1);
+        let err = drain_outbox_since::<Message>(&db, 0).await.unwrap_err();
+        assert!(err.to_string().contains("injected handler failure"));
+        assert_eq!(db.storage.outbox_list().await.unwrap(), before);
+    }
 }

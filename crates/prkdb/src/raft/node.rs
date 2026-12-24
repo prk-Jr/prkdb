@@ -1,3 +1,8 @@
+#![allow(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_future,
+    reason = "not yet audited for spec §8: phase 4 Raft"
+)]
 #![allow(clippy::type_complexity)]
 use super::config::{ClusterConfig, NodeId};
 use dashmap::DashMap;

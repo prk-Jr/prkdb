@@ -1,3 +1,6 @@
+// Spec §8. Discarded results on durability and commit paths must be justified.
+#![deny(clippy::let_underscore_must_use, clippy::let_underscore_future)]
+
 // PERFORMANCE OPTIMIZATION: Use mimalloc for 10-15% faster allocations
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

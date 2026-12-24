@@ -324,7 +324,7 @@ where
                         db: self.db.clone(),
                     };
                     futures_vec.push(async move {
-                        let _ = handler_clone.on_put(&item_clone, &ctx).await;
+                        if let Err(error)=handler_clone.on_put(&item_clone, &ctx).await { tracing::warn!(%error,"Post-commit handler failed. The write has already committed"); }
                     });
                 }
             }
@@ -333,6 +333,10 @@ where
 
         if let Some(sender_any) = self.db.event_bus.get(&TypeId::of::<C>()) {
             if let Some(sender) = sender_any.downcast_ref::<broadcast::Sender<ChangeEvent<C>>>() {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "Broadcast is optional when there are no live subscribers"
+                )]
                 let _ = sender.send(ChangeEvent::Put(item_arc.as_ref().clone()));
             }
         }
@@ -450,7 +454,7 @@ where
                             db: self.db.clone(),
                         };
                         futures_vec.push(async move {
-                            let _ = handler_clone.on_put(&item_clone, &ctx).await;
+                            if let Err(error)=handler_clone.on_put(&item_clone, &ctx).await { tracing::warn!(%error,"Post-commit handler failed. The write has already committed"); }
                         });
                     }
                 }
@@ -462,6 +466,10 @@ where
         if let Some(sender_any) = self.db.event_bus.get(&TypeId::of::<C>()) {
             if let Some(sender) = sender_any.downcast_ref::<broadcast::Sender<ChangeEvent<C>>>() {
                 // Send single batch event instead of N individual events
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "Broadcast is optional when there are no live subscribers"
+                )]
                 let _ = sender.send(ChangeEvent::PutBatch(items));
             }
         }
@@ -574,7 +582,7 @@ where
                             db: self.db.clone(),
                         };
                         futures_vec.push(async move {
-                            let _ = handler_clone.on_delete(&id_clone, &ctx).await;
+                            if let Err(error)=handler_clone.on_delete(&id_clone, &ctx).await { tracing::warn!(%error,"Post-commit handler failed. The write has already committed"); }
                         });
                     }
                 }
@@ -587,6 +595,10 @@ where
             if let Some(sender) = sender_any.downcast_ref::<broadcast::Sender<ChangeEvent<C>>>() {
                 // Send single batch event instead of N individual events
                 let ids: Vec<C::Id> = delete_ops.iter().map(|(_, id)| id.clone()).collect();
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "Broadcast is optional when there are no live subscribers"
+                )]
                 let _ = sender.send(ChangeEvent::DeleteBatch(ids));
             }
         }
@@ -646,7 +658,7 @@ where
                         db: self.db.clone(),
                     };
                     futures_vec.push(async move {
-                        let _ = handler_clone.on_delete(&id_clone, &ctx).await;
+                        if let Err(error)=handler_clone.on_delete(&id_clone, &ctx).await { tracing::warn!(%error,"Post-commit handler failed. The write has already committed"); }
                     });
                 }
             }
@@ -655,6 +667,10 @@ where
 
         if let Some(sender_any) = self.db.event_bus.get(&TypeId::of::<C>()) {
             if let Some(sender) = sender_any.downcast_ref::<broadcast::Sender<ChangeEvent<C>>>() {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "Broadcast is optional when there are no live subscribers"
+                )]
                 let _ = sender.send(ChangeEvent::Delete(id_arc.as_ref().clone()));
             }
         }

@@ -36,6 +36,13 @@ pub trait VfsFile: Send + Sync {
 }
 
 pub trait Vfs: Send + Sync {
+    /// Directory identity for disjoint backup paths. The default models an
+    /// alias-free virtual namespace. Filesystems with aliases must resolve
+    /// existing ancestors, including a relative working directory.
+    fn directory_identity(&self, path: &Path) -> io::Result<PathBuf> {
+        Ok(path.components().collect())
+    }
+
     /// Opens an existing file. A `Read`-mode handle must reject writes.
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Arc<dyn VfsFile>>;
     /// Create or truncate, for read-write access. The new directory entry is not

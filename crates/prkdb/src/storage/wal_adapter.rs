@@ -330,6 +330,7 @@ pub(crate) mod fault_injection {
     }
 
     #[cfg(test)]
+    #[allow(clippy::let_underscore_must_use, reason = "test scaffolding")]
     mod tests {
         use super::super::{queued_wal_err, wal_err};
         use super::*;
@@ -2046,6 +2047,7 @@ impl StorageAdapter for WalStorageAdapter {
 }
 
 #[cfg(test)]
+#[allow(clippy::let_underscore_must_use, reason = "test scaffolding")]
 mod tests {
     use super::*;
     use std::env;
