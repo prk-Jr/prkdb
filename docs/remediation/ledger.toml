@@ -255,7 +255,8 @@ title = "Fast-mode power loss reissues acked LSNs; a change-feed consumer that c
 area = "events"
 severity = "medium"
 phase = 2
-status = "open"
+status = "fixed"
+changes = ["4d3c650", "fb2b415", "ce2cf2f", "8c3d0e4"]
 sources = ["task-2.15b-design-2026-10-02"]
 evidence = [
   "crates/prkdb/src/storage/wal_adapter.rs:1739-1741",
@@ -269,6 +270,8 @@ regression_tests = [
   "test:crates/prkdb-verify/tests/stream_resume.rs::durable_resume_after_power_loss_keeps_the_next_record",
   "test:crates/prkdb-verify/tests/stream_resume.rs::synced_fast_prefix_survives_two_lossy_restarts",
   "test:crates/prkdb/tests/stream_consumer.rs::resume_after_retention_removes_last_consumed_frame",
+  "test:crates/prkdb-verify/src/sut.rs::change_feed_catches_hidden_divergence",
+  "test:crates/prkdb-verify/tests/harness.rs::blocking_checks_both_feeds_across_fast_power_loss",
 ]
 
 # ---------------------------------------------------------------------------
