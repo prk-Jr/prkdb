@@ -190,6 +190,11 @@ async fn write_data(path: &Path) -> Result<Value> {
     drop(db);
     pin_creator(path)?;
     let db = Arc::new(WalStorageAdapter::open_async(wal(path)).await?);
+    let recovery = db.last_recovery();
+    ensure!(
+        recovery.checkpoint_lsn.is_some() && recovery.frames_replayed == 5,
+        "expected checkpoint and five replayed frames, got {recovery:?}"
+    );
     let result = data_snapshot(db).await?;
     ensure!(result["outbox"].as_array().unwrap().len() == 3);
     Ok(result)
@@ -249,7 +254,7 @@ async fn write_builder(path: &Path) -> Result<Value> {
             .get_from_collection("routes", b"key")
             .await?
             .as_deref()
-            == Some(b"routed")
+            == Some(b"routed".as_slice())
     );
     drop(routed);
     pin_creator(path)?;

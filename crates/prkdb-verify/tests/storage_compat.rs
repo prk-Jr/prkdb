@@ -55,7 +55,27 @@ async fn golden_v2_directory_reads_back() -> Result<()> {
         ..WalConfig::test_config()
     })
     .await?;
-    check_data_expectations(Arc::new(db), &expected("expected.json")?).await
+    let expected = expected("expected.json")?;
+    let recovery = db.last_recovery();
+    assert!(recovery.checkpoint_lsn.is_some(), "{recovery:?}");
+    assert_eq!(recovery.frames_replayed, 5);
+    check_data_expectations(Arc::new(db), &expected).await?;
+
+    // A checkpoint bypasses decoding older batches, including OutboxRemove.
+    // Replay a separate copy from the beginning against the same expectations.
+    let replay = copy_tree("data")?;
+    let log_dir = replay.path().join("data");
+    fs::remove_dir_all(prkdb::storage::checkpoint::checkpoint_dir(&log_dir))?;
+    let db = WalStorageAdapter::open_async(WalConfig {
+        log_dir,
+        ..WalConfig::test_config()
+    })
+    .await?;
+    let recovery = db.last_recovery();
+    assert_eq!(recovery.checkpoint_lsn, None);
+    assert_eq!(recovery.frames_replayed, recovery.frames_scanned);
+    assert!(recovery.frames_replayed > 5);
+    check_data_expectations(Arc::new(db), &expected).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
