@@ -99,19 +99,37 @@ cat "$5"
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stdout, "")
 
+    def test_partial_criterion_rows_do_not_replace_previous_capture(self):
+        for bench, row in [
+            ("storage_bench", "test storage_get/fast/get ... bench: 43 ns/iter (+/- 1)"),
+            ("query_bench", "test query/index ... bench: broken ns/iter (+/- 1)"),
+            ("batch_bench", "test batch/200 ... bench: 0 ns/iter (+/- 0)"),
+            ("consumer_bench", "test consumer/poll ... bench: 1234 ns/iter (+/- 1)"),
+        ]:
+            with self.subTest(bench=bench):
+                self.out.write_text("old baseline")
+                path = self.root / bench
+                original = path.read_text()
+                path.write_text(original + row + "\n")
+                result = self.capture()
+                path.write_text(original)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.out.read_text(), "old baseline")
+
     def test_missing_tables_and_short_wal_do_not_replace_previous_capture(self):
         for bench in ("storage_bench", "e2e_throughput_bench", "cluster_write_bench",
                       "batch_bench", "wal_write_path"):
             with self.subTest(bench=bench):
+                self.out.write_text("old baseline")
                 path = self.root / bench
                 original = path.read_text()
                 # The WAL fixture ends in a stream row outside the baseline grid.
                 remove = 2 if bench == "wal_write_path" else 1
                 path.write_text("".join(original.splitlines(keepends=True)[:-remove]))
                 result = self.capture()
+                path.write_text(original)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(self.out.read_text(), "old baseline")
-                path.write_text(original)
 
 
 if __name__ == "__main__":

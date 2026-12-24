@@ -3,7 +3,8 @@
 # maintainer machine; record machine details so later comparisons are like-for-like.
 #
 # Phase 2 captures Durable and Fast measurements from one invocation per bench.
-# Criterion reports ns/iter. wal_write_path reports ops/s and latency percentiles.
+# Criterion's bencher output gives its sample median estimate in ns/iter.
+# WAL cells use the median of each reported metric across three repetitions.
 #
 # Bench selection follows spec §6.1's rows, one representative bench per row rather than
 # every file that touches storage:
@@ -75,11 +76,16 @@ expected = {
 }.get(bench, ("mode_independent",))
 tables = {mode: {} for mode in expected}
 with open(path, encoding="utf-8") as log:
-    for line in log:
-        match = re.match(r"^test (.+) \.\.\. bench: +([0-9,]+) ns/iter", line)
-        if not match:
+    for number, line in enumerate(log, 1):
+        if not line.startswith("test "):
             continue
+        match = re.match(r"^test (.+) \.\.\. bench: +([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+) ns/iter\b", line)
+        if not match:
+            sys.exit(f"{path}:{number}: invalid Criterion result")
         name, ns = match.groups()
+        value = int(ns.replace(",", ""))
+        if value == 0:
+            sys.exit(f"{path}:{number}: zero ns/iter for {name}")
         mode = "durable" if bench == "cluster_write_bench" else "mode_independent"
         if "/durable/" in name:
             mode = "durable"
@@ -87,7 +93,7 @@ with open(path, encoding="utf-8") as log:
             mode = "fast"
         if mode not in tables or name in tables[mode]:
             sys.exit(f"{path}: unexpected or duplicate benchmark {name}")
-        tables[mode][name] = int(ns.replace(",", ""))
+        tables[mode][name] = value
 if "fast" in tables:
     durable = {name.replace("/durable/", "/fast/") for name in tables["durable"]}
     if durable != set(tables["fast"]):
