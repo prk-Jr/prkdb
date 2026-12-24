@@ -5,12 +5,13 @@ use prkdb_types::storage::StorageAdapter;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
-use tempfile::TempDir;
-use tokio::time::sleep;
+
+#[path = "common/server.rs"]
+pub mod server;
+use server::ServerProcess;
 
 #[derive(Clone, Copy, Default)]
 enum SeedMode {
@@ -28,10 +29,9 @@ struct TestServerConfig {
 }
 
 struct TestServer {
-    process: Child,
+    _process: ServerProcess,
     http_port: u16,
     grpc_port: u16,
-    _temp_dir: TempDir,
 }
 
 impl TestServer {
@@ -45,90 +45,69 @@ impl TestServer {
     }
 
     async fn start_with_config(config: TestServerConfig) -> Self {
-        let http_port = reserve_local_port();
-        let grpc_port = reserve_local_port();
         let temp_dir = tempfile::tempdir().unwrap();
         let db_path = temp_dir.path().join("db");
-        let binary_path = env!("CARGO_BIN_EXE_prkdb-cli");
 
         if matches!(config.seed_mode, SeedMode::TypedUserRecord) {
             seed_typed_user_record(&db_path).await;
         }
 
-        let mut command = Command::new(binary_path);
-        command
-            .arg("--database")
-            .arg(&db_path)
-            .arg("serve")
-            .arg("--host")
-            .arg(&config.host)
-            .arg("--port")
-            .arg(http_port.to_string())
-            .arg("--grpc-port")
-            .arg(grpc_port.to_string())
-            // These tests exercise the HTTP API itself, not authorization, which has its
-            // own suite in http_authz.rs. Since Task 1 the server refuses to start with
-            // no principals, so the opt-out has to be explicit here.
-            .arg("--allow-anonymous")
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let mut process = ServerProcess::spawn_command(config.command(&db_path), temp_dir);
+            let listening = process.listening().await.expect("server listening record");
+            // Wildcard listeners are reached via loopback, even when metadata
+            // advertises an entirely different endpoint.
+            let http_port = listening.http_address.port();
+            let grpc_port = listening.grpc_address.port();
+            let health = reqwest::get(format!("http://127.0.0.1:{http_port}/health"))
+                .await
+                .expect("HTTP health request");
+            assert!(health.status().is_success());
+            let mut grpc = PrkDbServiceClient::connect(format!("http://127.0.0.1:{grpc_port}"))
+                .await
+                .expect("gRPC endpoint");
+            grpc.metadata(MetadataRequest { topics: vec![] })
+                .await
+                .expect("gRPC metadata request");
+            Self {
+                _process: process,
+                http_port,
+                grpc_port,
+            }
+        })
+        .await
+        .expect("both protocols must serve within four seconds of launch")
+    }
+}
 
-        if config.prometheus {
+impl TestServerConfig {
+    fn command(&self, db_path: &Path) -> Command {
+        let mut command = ServerProcess::command(db_path, &self.host);
+        command.args(["--port", "0", "--grpc-port", "0"]);
+        if self.prometheus {
             command.arg("--prometheus");
         }
 
-        if let Some(advertised_grpc_addr) = config.advertised_grpc_addr {
+        if let Some(advertised_grpc_addr) = &self.advertised_grpc_addr {
             command.env("PRKDB_ADVERTISED_GRPC_ADDR", advertised_grpc_addr);
         }
 
-        let mut child = command.spawn().expect("failed to spawn prkdb-cli");
-        let client = reqwest::Client::new();
-        let health_url = format!("http://127.0.0.1:{http_port}/health");
-        let grpc_url = format!("http://127.0.0.1:{grpc_port}");
-
-        for _ in 0..40 {
-            let http_ready = match client.get(&health_url).send().await {
-                Ok(response) => response.status().is_success(),
-                Err(_) => false,
-            };
-            let grpc_ready = match PrkDbServiceClient::connect(grpc_url.clone()).await {
-                Ok(mut grpc_client) => grpc_client
-                    .metadata(tonic::Request::new(MetadataRequest { topics: vec![] }))
-                    .await
-                    .is_ok(),
-                Err(_) => false,
-            };
-
-            if http_ready && grpc_ready {
-                return Self {
-                    process: child,
-                    http_port,
-                    grpc_port,
-                    _temp_dir: temp_dir,
-                };
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
-
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("server failed to start");
+        command
     }
 }
 
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+#[test]
+fn http_fixture_leaves_both_ports_to_the_child() {
+    let config = TestServerConfig {
+        host: "127.0.0.1".to_string(),
+        ..Default::default()
+    };
+    let command = config.command(Path::new("db"));
+    let args: Vec<_> = command.get_args().collect();
+    for flag in ["--port", "--grpc-port"] {
+        let index = args.iter().position(|arg| *arg == flag).unwrap();
+        assert_eq!(args[index + 1], "0", "{flag} must be bound by the server");
     }
-}
-
-fn reserve_local_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -278,7 +257,7 @@ async fn test_http_supports_typed_collection_keys_and_filters_internal_metadata(
 
 #[tokio::test]
 async fn test_metadata_uses_explicit_advertised_grpc_address() {
-    let advertised_grpc_addr = format!("http://127.0.0.1:{}", reserve_local_port());
+    let advertised_grpc_addr = "http://advertised.example:50051".to_string();
 
     let server = TestServer::start_with_config(TestServerConfig {
         host: "0.0.0.0".to_string(),

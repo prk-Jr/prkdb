@@ -32,12 +32,18 @@ pub struct ServerProcess {
 impl ServerProcess {
     pub fn spawn(arguments: &[&str]) -> Self {
         let directory = tempfile::tempdir().expect("unique server directory");
-        let child = Command::new(env!("CARGO_BIN_EXE_prkdb-cli"))
+        let mut command = Self::command(&directory.path().join("db"), "127.0.0.1");
+        command.args(arguments);
+        Self::spawn_command(command, directory)
+    }
+
+    pub fn command(db_path: &std::path::Path, host: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_prkdb-cli"));
+        command
             .arg("--database")
-            .arg(directory.path().join("db"))
-            .args(["--format", "json", "serve", "--host", "127.0.0.1"])
+            .arg(db_path)
+            .args(["--format", "json", "serve", "--host", host])
             .arg("--allow-anonymous")
-            .args(arguments)
             .env_remove("PRKDB_BOOTSTRAP_TOKEN")
             .env_remove("PRKDB_ADMIN_TOKEN")
             .env_remove("PRKDB_WS_TOKEN")
@@ -46,7 +52,12 @@ impl ServerProcess {
             .env_remove("PRKDB_ADVERTISED_HTTP_ADDR")
             .env_remove("PRKDB_PEER_ADVERTISED_GRPC_ADDRS")
             .env_remove("PRKDB_PEER_HTTP_ADDRS")
-            .env_remove("RUST_LOG")
+            .env_remove("RUST_LOG");
+        command
+    }
+
+    pub fn spawn_command(mut command: Command, directory: tempfile::TempDir) -> Self {
+        let child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
