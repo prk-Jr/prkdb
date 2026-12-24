@@ -321,3 +321,223 @@ async fn a_default_length_seed_rolls_segments() {
         assert!(total >= 60, "{mode:?}: only {total} rolls in 20 seeds");
     }
 }
+
+mod streams {
+    use super::*;
+    use prkdb::stream_log::{AppendAck, EventSeq, ReadBatch, Record, StartAt};
+    use prkdb_core::wal::frame::{encode_frame, FrameKind};
+    use prkdb_core::wal::records::{RecordBatch, RECORDS_HEADER_LEN};
+    use prkdb_core::wal::{CompressionConfig, CompressionType};
+    use prkdb_types::error::StorageError;
+    use prkdb_verify::stream_sut::{exercise, Size, StreamIo, StreamOp, StreamSut};
+
+    #[tokio::test]
+    async fn stream_profile_emits_every_op() {
+        let cfg = RunConfig {
+            first_seed: 0,
+            seeds: 4,
+            ops: 80,
+            mode: Mode::Fast,
+            profile: Profile::Stream,
+            repro_attempts: 1,
+        };
+        let r = run(|| FaultSut::new(Mode::Fast), &cfg).await.unwrap();
+        assert!(r.failure.is_none(), "{:?}", r.failure);
+        for name in [
+            "StreamAppend",
+            "StreamRead",
+            "AdvanceClock",
+            "Retain",
+            "Roll",
+            "Crash",
+            "Reopen",
+            "PowerLoss",
+            "ChangeFeed",
+        ] {
+            assert!(
+                r.op_counts.get(name).copied().unwrap_or_default() > 0,
+                "missing {name}"
+            );
+        }
+        assert!(r.segment_rolls.unwrap() > 0 && r.checks > 0);
+    }
+
+    #[tokio::test]
+    async fn blocking_checks_both_feeds_across_fast_power_loss() {
+        let cfg = RunConfig {
+            first_seed: 0,
+            seeds: 8,
+            ops: 80,
+            mode: Mode::Fast,
+            profile: Profile::Blocking,
+            repro_attempts: 1,
+        };
+        let r = run(|| FaultSut::new(Mode::Fast), &cfg).await.unwrap();
+        assert!(r.failure.is_none(), "{:?}", r.failure);
+        for name in [
+            "PowerLoss",
+            "ChangeFeed",
+            "StreamPowerLoss",
+            "StreamRolled",
+            "StreamRetained",
+            "StreamRefill",
+        ] {
+            assert!(
+                r.op_counts.get(name).copied().unwrap_or_default() > 0,
+                "missing {name}"
+            );
+        }
+    }
+
+    enum Bug {
+        DropTenth,
+        Renumber,
+        IgnoreFloor,
+    }
+    struct Broken {
+        real: StreamSut,
+        bug: Bug,
+        count: usize,
+    }
+    #[async_trait::async_trait]
+    impl StreamIo for Broken {
+        fn inner(&self) -> &StreamSut {
+            &self.real
+        }
+        fn inner_mut(&mut self) -> &mut StreamSut {
+            &mut self.real
+        }
+        async fn append(&mut self, p: u32, rows: Vec<Record>) -> Result<AppendAck, StorageError> {
+            self.count += 1;
+            if matches!(self.bug, Bug::DropTenth) && self.count.is_multiple_of(10) {
+                return Ok(AppendAck {
+                    lsn: self.real.log(p).next_offset().raw() >> 16,
+                    count: rows.len() as u32,
+                });
+            }
+            self.real.append(p, rows).await
+        }
+        async fn read(&self, p: u32, from: StartAt) -> Result<ReadBatch, StorageError> {
+            let mut result = self.real.read(p, from).await;
+            if let Ok(batch) = &mut result {
+                if matches!(self.bug, Bug::Renumber) && self.real.restarts() > 0 {
+                    for r in &mut batch.records {
+                        r.offset = EventSeq::from_raw(r.offset.raw() + 1);
+                    }
+                }
+            }
+            if matches!(self.bug, Bug::IgnoreFloor)
+                && matches!(from,StartAt::Offset(x) if x<self.real.log(p).earliest())
+            {
+                return self.real.read(p, StartAt::Earliest).await;
+            }
+            result
+        }
+    }
+    async fn witness(bug: Bug, ops: Vec<StreamOp>, reason: &str) {
+        let mut wrapped = Broken {
+            real: StreamSut::new(Mode::Durable).await.unwrap(),
+            bug,
+            count: 0,
+        };
+        let out = exercise(&mut wrapped, &ops, Mode::Durable, &mut Default::default()).await;
+        assert!(
+            matches!(&out, Outcome::SutError{error,..} if error.contains(reason)),
+            "{out:?}"
+        );
+    }
+    fn append() -> StreamOp {
+        StreamOp::Append {
+            partition: 0,
+            n: 1,
+            size: Size::Small,
+            tag: 42,
+            keys: true,
+            headers: true,
+        }
+    }
+    #[tokio::test]
+    async fn stream_checker_catches_dropped_tenth_ack() {
+        witness(Bug::DropTenth, vec![append(); 10], "end").await;
+    }
+    #[tokio::test]
+    async fn stream_checker_catches_renumber_after_reopen() {
+        witness(Bug::Renumber, vec![append(), StreamOp::Reopen], "offset").await;
+    }
+    #[tokio::test]
+    async fn stream_checker_catches_missing_floor_check() {
+        witness(
+            Bug::IgnoreFloor,
+            vec![append(), StreamOp::AdvanceClock(1000), StreamOp::Retain],
+            "below floor",
+        )
+        .await;
+    }
+
+    async fn malformed(compress: bool) {
+        let batch = RecordBatch {
+            append_time_ms: 1,
+            records: vec![Record {
+                key: Some(vec![1]),
+                value: vec![7; 4096],
+                headers: vec![("a".into(), vec![])],
+            }],
+        };
+        let good = batch.encode(&CompressionConfig::none()).unwrap();
+        // Keep the outer header, compression and CRC valid. Only a reader
+        // walking the actual record fields can distinguish these mutations.
+        for fault in ["valid", "flags", "length", "utf8", "trailing"] {
+            let mut payload = good.clone();
+            match fault {
+                "flags" => payload[RECORDS_HEADER_LEN] |= 0x80,
+                "length" => payload[RECORDS_HEADER_LEN + 1..RECORDS_HEADER_LEN + 5].fill(0xff),
+                "utf8" => {
+                    let name = payload.len() - 5;
+                    assert_eq!(payload[name], b'a');
+                    payload[name] = 0xff;
+                }
+                "trailing" => {
+                    payload.push(0);
+                    let len = (payload.len() - RECORDS_HEADER_LEN) as u32;
+                    payload[2..6].copy_from_slice(&len.to_le_bytes());
+                }
+                _ => {}
+            }
+            if compress {
+                let packed = prkdb_core::wal::compression::compress(
+                    &payload[RECORDS_HEADER_LEN..],
+                    &CompressionConfig::default(),
+                )
+                .unwrap();
+                payload.truncate(RECORDS_HEADER_LEN);
+                payload[1] = CompressionType::Lz4 as u8;
+                payload.extend(packed);
+            }
+            let mut frame = vec![];
+            encode_frame(&mut frame, 1, FrameKind::Records, &payload);
+            prkdb_verify::fuzz_entry::fix_frame_crcs(&mut frame);
+            prkdb_verify::fuzz_entry::frame_decode(&frame);
+            let sut = StreamSut::from_frame(&frame)
+                .await
+                .expect("header-only open");
+            let check = sut.check_frame(batch.clone()).await;
+            if fault == "valid" {
+                assert_eq!(check.unwrap(), 2);
+            } else {
+                let err = check.unwrap_err();
+                assert!(
+                    err.downcast_ref::<StorageError>().is_some(),
+                    "expected decoder failure for {fault}, got {err}"
+                );
+            }
+        }
+    }
+    #[tokio::test]
+    async fn stream_verifier_rejects_crc_valid_malformed_records_body() {
+        malformed(false).await;
+    }
+    #[tokio::test]
+    async fn stream_verifier_rejects_crc_valid_malformed_compressed_records_body() {
+        malformed(true).await;
+    }
+}

@@ -1,15 +1,15 @@
 //! `verify` — model-based crash/restart harness driver (spec §7).
 //!
 //! Usage:
-//!   verify [--profile core|blocking|discovery] [--mode durable|fast] [--sut fault|std]
+//!   verify [--profile core|blocking|discovery|stream] [--mode durable|fast] [--sut fault|std]
 //!          [--seed N] [--seed-offset N] [--seeds K] [--ops M] [--help]
 //!
 //! Flags (when a flag is given more than once, the later occurrence wins):
-//!   --profile <core|blocking|discovery>  op-generation profile (default: blocking)
+//!   --profile <core|blocking|discovery|stream>  op-generation profile (default: blocking)
 //!   --mode <durable|fast>           the WAL's sync mode (default: durable); fast needs --sut fault
 //!   --sut <fault|std>               the WAL adapter on the simulated FaultFs (can lose power)
 //!                                   or on the real filesystem (cannot); default: fault for
-//!                                   blocking/discovery, std for core
+//!                                   blocking/discovery/stream, std for core
 //!   --seed N                        run exactly one seed N; equivalent to `--seed-offset N --seeds 1`
 //!   --seed-offset N                 first seed to run (default: 0)
 //!   --seeds K                       number of seeds to run (default: 200, must be >= 1)
@@ -27,17 +27,18 @@ use prkdb_verify::ops::Profile;
 use prkdb_verify::runner::{run, Failure, Outcome, Report, RunConfig};
 use prkdb_verify::sut::{FaultSut, WalSut};
 
-const USAGE: &str = "verify [--profile core|blocking|discovery] [--mode durable|fast] [--sut fault|std] [--seed N] [--seed-offset N] [--seeds K] [--ops M] [--help]
+const USAGE: &str = "verify [--profile core|blocking|discovery|stream] [--mode durable|fast] [--sut fault|std] [--seed N] [--seed-offset N] [--seeds K] [--ops M] [--help]
 
 Flags (later flags override earlier ones):
-  --profile <core|blocking|discovery>  op-generation profile (default: blocking)
+  --profile <core|blocking|discovery|stream>  op-generation profile (default: blocking)
                                   core: the frozen Phase 1 table; blocking: the gate
-                                  (core + PowerLoss); discovery: everything implemented
+                                  (keyed PowerLoss plus streams); stream: stream harness only
+                                  discovery: everything implemented
                                   (findings, not gates)
   --mode <durable|fast>           the WAL's sync mode (default: durable); fast needs --sut fault
   --sut <fault|std>               fault: the WAL adapter on the simulated FaultFs, which can
                                   lose power; std: on the real filesystem, which cannot
-                                  (default: fault for blocking/discovery, std for core)
+                                  (default: fault for blocking/discovery/stream, std for core)
   --seed N                        run exactly one seed N (equivalent to --seed-offset N --seeds 1)
   --seed-offset N                 first seed to run (default: 0)
   --seeds K                       number of seeds to run (default: 200, must be >= 1)
@@ -76,7 +77,7 @@ impl SutKind {
     fn default_for(profile: Profile) -> Self {
         match profile {
             Profile::Core => Self::Std,
-            Profile::Blocking | Profile::Discovery => Self::Fault,
+            Profile::Stream | Profile::Blocking | Profile::Discovery => Self::Fault,
         }
     }
 }
@@ -123,7 +124,7 @@ fn parse_args(args: &[String]) -> Result<Option<Args>> {
             "--profile" => {
                 let v = val()?;
                 config.profile = Profile::parse(&v).ok_or_else(|| {
-                    anyhow::anyhow!("bad profile {v:?} (expected core|blocking|discovery)")
+                    anyhow::anyhow!("bad profile {v:?} (expected core|blocking|discovery|stream)")
                 })?;
             }
             "--mode" => {
@@ -155,6 +156,9 @@ fn parse_args(args: &[String]) -> Result<Option<Args>> {
         bail!("--ops must be at least 1");
     }
     let sut = sut.unwrap_or_else(|| SutKind::default_for(config.profile));
+    if sut == SutKind::Std && config.profile == Profile::Stream {
+        bail!("--profile stream needs --sut fault");
+    }
     if sut == SutKind::Std && config.mode == Mode::Fast {
         // `WalSut` always runs the WAL in Durable mode and cannot lose power,
         // so a Fast run on it would check nothing Fast-specific.
@@ -248,6 +252,22 @@ fn main() -> Result<()> {
         report.checks,
         report.format_op_counts()
     );
+    if config.profile.includes_stream() && report.checks == report.stream_checks {
+        bail!("vacuous run: no keyed checks");
+    }
+    if config.profile.includes_stream() || config.profile == Profile::Stream {
+        if report.stream_checks == 0 {
+            bail!("vacuous run: no stream checks");
+        }
+        for kind in ["StreamRolled", "StreamRetained", "StreamRefill"] {
+            if kind == "StreamRefill" && config.mode != Mode::Fast {
+                continue;
+            }
+            if report.op_counts.get(kind).copied().unwrap_or_default() == 0 {
+                bail!("vacuous for {kind}");
+            }
+        }
+    }
     if report.checks == 0 {
         bail!("vacuous run: no checks compared");
     }

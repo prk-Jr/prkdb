@@ -7,7 +7,9 @@ use prkdb::storage::WalStorageAdapter;
 use prkdb_core::vfs::Vfs;
 use prkdb_core::wal::segment::parse_segment_file_name;
 use prkdb_core::wal::{SyncMode, WalConfig};
-use prkdb_types::storage::StorageAdapter;
+use prkdb_types::error::StorageError;
+use prkdb_types::replication::Change;
+use prkdb_types::storage::{ChangeCursor, StorageAdapter};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use std::path::{Path, PathBuf};
@@ -272,5 +274,101 @@ impl Sut for FaultSut {
                 .filter(|name| parse_segment_file_name(name).is_some())
                 .count(),
         )
+    }
+}
+
+/// Check a keyed change-feed consumer across a power cut in an isolated WAL.
+pub async fn check_change_feed(mode: Mode, fault_seed: u64) -> anyhow::Result<()> {
+    check_change_feed_with(mode, fault_seed, async |db, cursor| {
+        db.get_changes_checked(cursor)
+            .await
+            .map(|(changes, _)| changes)
+    })
+    .await
+}
+
+async fn check_change_feed_with(
+    mode: Mode,
+    fault_seed: u64,
+    resume: impl std::ops::AsyncFnOnce(
+        &WalStorageAdapter,
+        ChangeCursor,
+    ) -> Result<Vec<Change>, StorageError>,
+) -> anyhow::Result<()> {
+    let mut sut = FaultSut::new(mode).await?;
+    let key = b"k".to_vec();
+    let stable = b"stable".to_vec();
+    let value = fault_seed.to_le_bytes().to_vec();
+    sut.put(&key, &stable).await?;
+    sut.db().flush().await?;
+    let (_, prefix) = sut
+        .db()
+        .get_changes_checked(ChangeCursor::default())
+        .await?;
+
+    // Commit the consumer cursor independently of the producer's next sync.
+    sut.put(&key, &value).await?;
+    let (consumed, saved) = sut.db().get_changes_checked(prefix).await?;
+    anyhow::ensure!(
+        saved.lsn == prefix.lsn + 1
+            && consumed == [Change::put(key.as_slice(), value.as_slice(), saved.lsn)],
+        "change feed did not deliver the acknowledged put at {saved:?}"
+    );
+
+    sut.power_loss(Tear::None, fault_seed).await?;
+    match mode {
+        Mode::Durable => {
+            anyhow::ensure!(sut.get(&key).await? == Some(value), "durable put lost");
+            anyhow::ensure!(
+                resume(sut.db(), saved).await?.is_empty(),
+                "durable put replayed"
+            );
+        }
+        Mode::Fast => {
+            anyhow::ensure!(
+                sut.get(&key).await? == Some(stable),
+                "expected only the synced prefix"
+            );
+            // Reissue the same bytes at the consumed LSN. Only the session
+            // distinguishes the replacement from the lost change.
+            sut.put(&key, &value).await?;
+            let (refill, replacement) = sut.db().get_changes_checked(prefix).await?;
+            anyhow::ensure!(
+                refill == consumed
+                    && replacement.lsn == saved.lsn
+                    && replacement.session != saved.session,
+                "expected {saved:?} to be refilled in a new session, got {replacement:?}"
+            );
+            match resume(sut.db(), saved).await {
+                Err(StorageError::OffsetDiverged { committed, .. }) if committed == saved.lsn => {}
+                result => anyhow::bail!("expected OffsetDiverged for {saved:?}, got {result:?}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn change_feed_survives_or_reports_divergence() {
+        for mode in [Mode::Durable, Mode::Fast] {
+            check_change_feed(mode, 42).await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn change_feed_catches_hidden_divergence() {
+        let err = check_change_feed_with(Mode::Fast, 42, async |db, cursor| {
+            match db.get_changes_checked(cursor).await {
+                Err(StorageError::OffsetDiverged { .. }) => db.get_changes_since(cursor.lsn).await,
+                result => result.map(|(changes, _)| changes),
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("expected OffsetDiverged"), "{err}");
     }
 }

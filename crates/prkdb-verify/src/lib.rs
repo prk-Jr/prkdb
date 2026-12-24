@@ -6,4 +6,5 @@ pub mod golden;
 pub mod model;
 pub mod ops;
 pub mod runner;
+pub mod stream_sut;
 pub mod sut;

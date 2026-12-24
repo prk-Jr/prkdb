@@ -95,6 +95,18 @@ impl Outcome {
                         == (b.expected.is_some(), b.actual.is_some())
                     && acceptable_shape(&a.acceptable) == acceptable_shape(&b.acceptable)
             }
+            (
+                Outcome::SutError {
+                    op: Op::Stream(a),
+                    error: x,
+                    ..
+                },
+                Outcome::SutError {
+                    op: Op::Stream(b),
+                    error: y,
+                    ..
+                },
+            ) => a.name() == b.name() && x.split(':').next() == y.split(':').next(),
             (Outcome::SutError { op: a, .. }, Outcome::SutError { op: b, .. }) => {
                 std::mem::discriminant(a) == std::mem::discriminant(b)
             }
@@ -126,7 +138,9 @@ pub struct Failure {
 #[derive(Debug, Default)]
 pub struct Report {
     pub seeds: u64,
-    /// Total number of key comparisons performed across every check, summed
+    /// Stream checks tracked separately so they cannot mask a vacuous keyed run.
+    pub stream_checks: usize,
+    /// Total number of keyed and stream comparisons across every check, summed
     /// over every seed that passed. A `Report` with `checks == 0` after at
     /// least one seed ran is a vacuous run and should not be treated as a
     /// green result.
@@ -161,7 +175,16 @@ impl Report {
     pub fn format_op_counts(&self) -> String {
         OP_KIND_NAMES
             .iter()
-            .chain(std::iter::once(&FINAL_REOPEN))
+            .chain(
+                [
+                    "StreamRolled",
+                    "StreamRetained",
+                    "StreamRefill",
+                    "StreamReopen(final)",
+                    FINAL_REOPEN,
+                ]
+                .iter(),
+            )
             .filter_map(|kind| self.op_counts.get(kind).map(|n| format!("{kind}:{n}")))
             .collect::<Vec<_>>()
             .join(",")
@@ -240,6 +263,18 @@ pub async fn run_ops(sut: &mut dyn Sut, ops: &[Op], mode: Mode) -> anyhow::Resul
     run_ops_counted(sut, ops, mode, &mut OpCounts::new()).await
 }
 
+async fn run_stream(ops: &[Op], mode: Mode, counts: &mut OpCounts) -> anyhow::Result<Outcome> {
+    let sequence = ops
+        .iter()
+        .map(|op| match op {
+            Op::Stream(o) => Ok(*o),
+            _ => anyhow::bail!("mixed stream and keyed sequence"),
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut stream = crate::stream_sut::StreamSut::new(mode).await?;
+    Ok(crate::stream_sut::exercise(&mut stream, &sequence, mode, counts).await)
+}
+
 /// [`run_ops`], adding every executed op (including the implicit trailing
 /// reopen) to `counts`.
 async fn run_ops_counted(
@@ -248,6 +283,9 @@ async fn run_ops_counted(
     mode: Mode,
     counts: &mut OpCounts,
 ) -> anyhow::Result<Outcome> {
+    if matches!(ops.first(), Some(Op::Stream(_))) {
+        return run_stream(ops, mode, counts).await;
+    }
     let mut model = Model::default();
     let mut checks = 0;
 
@@ -256,6 +294,7 @@ async fn run_ops_counted(
         match op {
             // In Durable mode every ack is durable, so the full state stays
             // the only candidate: acked mutations simply join `pending`.
+            Op::Stream(_) => anyhow::bail!("mixed stream and keyed sequence"),
             Op::Put(k, v) => match sut.put(k, v).await {
                 Ok(()) => model.put(k.clone(), v.clone()),
                 Err(e) => return sut_failure(e, idx, op),
@@ -383,27 +422,56 @@ where
     let mut report = Report::default();
     let end = config.first_seed.saturating_add(config.seeds);
     for seed in config.first_seed..end {
-        let ops = generate(seed, config.ops, config.profile);
-        let mut sut = make().await?;
         report.seeds += 1;
-        let outcome = run_ops_counted(&mut sut, &ops, config.mode, &mut report.op_counts).await?;
-        if let Some(segments) = sut.segment_count() {
-            let rolls = segments.saturating_sub(1) as u64;
-            report.segment_rolls = Some(report.segment_rolls.unwrap_or(0) + rolls);
-        }
-        match outcome {
-            Outcome::Pass { checks } => report.checks += checks,
-            outcome => {
-                let original_len = ops.len();
-                let attempts = config.repro_attempts.max(1);
-                let (ops, outcome) = minimize(&make, ops, outcome, config.mode, attempts).await?;
-                report.failure = Some(Failure {
-                    seed,
-                    outcome,
-                    ops,
-                    original_len,
-                });
-                return Ok(report);
+        // Keep every keyed draw intact. Stream workloads have a separate RNG and device.
+        for profile in std::iter::once(config.profile)
+            .chain(config.profile.includes_stream().then_some(Profile::Stream))
+        {
+            let ops = generate(seed, config.ops, profile);
+            let mut counts = OpCounts::new();
+            let outcome = if profile == Profile::Stream {
+                let result = run_stream(&ops, config.mode, &mut counts).await?;
+                if config.profile == Profile::Stream {
+                    *report.segment_rolls.get_or_insert(0) +=
+                        counts.get("StreamRolled").copied().unwrap_or_default();
+                }
+                result
+            } else {
+                let mut sut = make().await?;
+                let result = run_ops_counted(&mut sut, &ops, config.mode, &mut counts).await?;
+                if let Some(segments) = sut.segment_count() {
+                    *report.segment_rolls.get_or_insert(0) += segments.saturating_sub(1) as u64;
+                }
+                result
+            };
+            for (key, n) in counts {
+                let key = if profile == Profile::Stream && config.profile.includes_stream() {
+                    crate::stream_sut::combined_name(key)
+                } else {
+                    key
+                };
+                *report.op_counts.entry(key).or_default() += n;
+            }
+            match outcome {
+                Outcome::Pass { checks } => {
+                    report.checks += checks;
+                    if profile == Profile::Stream {
+                        report.stream_checks += checks;
+                    }
+                }
+                outcome => {
+                    let original_len = ops.len();
+                    let attempts = config.repro_attempts.max(1);
+                    let (ops, outcome) =
+                        minimize(&make, ops, outcome, config.mode, attempts).await?;
+                    report.failure = Some(Failure {
+                        seed,
+                        outcome,
+                        ops,
+                        original_len,
+                    });
+                    return Ok(report);
+                }
             }
         }
     }
@@ -465,8 +533,19 @@ where
 {
     let mut last = None;
     for _ in 0..attempts {
-        let mut sut = make().await.ok()?;
-        match run_ops(&mut sut, ops, mode).await {
+        let result = if matches!(
+            original,
+            Outcome::SutError {
+                op: Op::Stream(_),
+                ..
+            }
+        ) {
+            run_stream(ops, mode, &mut OpCounts::new()).await
+        } else {
+            let mut sut = make().await.ok()?;
+            run_ops(&mut sut, ops, mode).await
+        };
+        match result {
             Ok(outcome) if outcome.same_kind(original) => last = Some(outcome),
             _ => return None,
         }

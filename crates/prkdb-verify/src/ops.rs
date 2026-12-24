@@ -26,6 +26,7 @@ pub fn key(i: u8) -> Key {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
+    Stream(crate::stream_sut::StreamOp),
     Put(Key, Value),
     Delete(Key),
     /// Clean close (flush) and reopen.
@@ -48,6 +49,7 @@ impl Op {
     /// The op's kind name, as counted in [`crate::runner::Report::op_counts`].
     pub fn kind_name(&self) -> &'static str {
         match self {
+            Op::Stream(op) => op.name(),
             Op::Put(..) => Kind::Put.name(),
             Op::Delete(_) => Kind::Delete.name(),
             Op::Reopen => Kind::Reopen.name(),
@@ -68,14 +70,24 @@ pub const OP_KIND_NAMES: &[&str] = &[
     "Checkpoint",
     "Compact",
     "PowerLoss",
+    "StreamAppend",
+    "StreamRead",
+    "AdvanceClock",
+    "Roll",
+    "Retain",
+    "StreamReopen",
+    "StreamCrash",
+    "StreamPowerLoss",
+    "ChangeFeed",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
+    Stream,
     /// The Phase 1 blocking table, frozen: the self-tests were tuned on its
     /// seeds and keep reproducing exactly, whatever `Blocking` later becomes.
     Core,
-    /// The gating profile: `Core` plus `PowerLoss` (Task 2.10b). Needs a SUT
+    /// The gating profile: keyed power loss plus a full independent stream sequence. Needs a SUT
     /// that can lose power (`FaultSut`).
     Blocking,
     /// Everything implemented so far; failures are findings, not gates.
@@ -83,8 +95,12 @@ pub enum Profile {
 }
 
 impl Profile {
+    pub fn includes_stream(self) -> bool {
+        matches!(self, Self::Discovery | Self::Blocking)
+    }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
+            "stream" => Some(Self::Stream),
             "core" => Some(Self::Core),
             "blocking" => Some(Self::Blocking),
             "discovery" => Some(Self::Discovery),
@@ -94,6 +110,7 @@ impl Profile {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Stream => "stream",
             Self::Core => "core",
             Self::Blocking => "blocking",
             Self::Discovery => "discovery",
@@ -103,11 +120,20 @@ impl Profile {
     /// Names of the op kinds this profile can generate, in canonical order.
     /// A run in which any of these never executed is vacuous for that kind.
     pub fn op_kinds(self) -> Vec<&'static str> {
+        if self == Self::Stream {
+            return crate::stream_sut::KINDS.to_vec();
+        }
         let table = weights(self);
         OP_KIND_NAMES
             .iter()
             .copied()
-            .filter(|name| table.iter().any(|(k, w)| *w > 0 && k.name() == *name))
+            .filter(|name| {
+                (self.includes_stream()
+                    && crate::stream_sut::KINDS
+                        .iter()
+                        .any(|kind| crate::stream_sut::combined_name(kind) == *name))
+                    || table.iter().any(|(k, w)| *w > 0 && k.name() == *name)
+            })
             .collect()
     }
 }
@@ -172,6 +198,7 @@ const FAULT_STREAM: u64 = 0xFA17_FA17_FA17_FA17;
 
 fn weights(profile: Profile) -> &'static [(Kind, u32)] {
     match profile {
+        Profile::Stream => &[],
         Profile::Core => CORE_WEIGHTS,
         Profile::Blocking => BLOCKING_WEIGHTS,
         Profile::Discovery => DISCOVERY_WEIGHTS,
@@ -179,6 +206,12 @@ fn weights(profile: Profile) -> &'static [(Kind, u32)] {
 }
 
 pub fn generate(seed: u64, len: usize, profile: Profile) -> Vec<Op> {
+    if profile == Profile::Stream {
+        return crate::stream_sut::generate(seed, len)
+            .into_iter()
+            .map(Op::Stream)
+            .collect();
+    }
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut fault_rng = ChaCha8Rng::seed_from_u64(seed ^ FAULT_STREAM);
     let table = weights(profile);
@@ -277,7 +310,12 @@ mod tests {
 
     #[test]
     fn profiles_round_trip_through_parse() {
-        for p in [Profile::Core, Profile::Blocking, Profile::Discovery] {
+        for p in [
+            Profile::Core,
+            Profile::Blocking,
+            Profile::Discovery,
+            Profile::Stream,
+        ] {
             assert_eq!(Profile::parse(p.as_str()), Some(p));
         }
         assert_eq!(Profile::parse("nope"), None);
@@ -287,7 +325,22 @@ mod tests {
     fn op_kinds_follow_the_weight_tables() {
         assert_eq!(
             Profile::Blocking.op_kinds(),
-            vec!["Put", "Delete", "Reopen", "Crash", "PowerLoss"]
+            vec![
+                "Put",
+                "Delete",
+                "Reopen",
+                "Crash",
+                "PowerLoss",
+                "StreamAppend",
+                "StreamRead",
+                "AdvanceClock",
+                "Roll",
+                "Retain",
+                "StreamReopen",
+                "StreamCrash",
+                "StreamPowerLoss",
+                "ChangeFeed"
+            ]
         );
         assert_eq!(
             Profile::Core.op_kinds(),
