@@ -15,6 +15,8 @@
 //! the append may still land. Retrying that append can duplicate records. Admission
 //! refusal is definite and reported separately as `WriteBackpressure`.
 
+mod consumer;
+pub use consumer::{OnOutOfRange, ReadBound, StreamConsumer, StreamConsumerConfig};
 mod index;
 mod log;
 pub mod manifest;

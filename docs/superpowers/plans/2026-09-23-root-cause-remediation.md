@@ -5937,9 +5937,10 @@ Note §7.1–7.3.
 limit and 60-minute job cap). Stable checks invoke the actual public StorageOffsetStore
 parser and roundtrip accepted Positions; legacy, v1, Some(0), max offset and malformed
 cases are required. Nightly fuzz uses scratch corpus, not mutation of committed seeds.
-This independent Step 1 does not resolve the existing §7.3 one-header CRC-reader STOP
-or complete consumer resume/EVT-07. Core changes wait for a maintainer-approved
-resolution of that separate design discrepancy.
+**2026-12-24 decision:** use the existing restart boundaries for streams.
+The [session extension](../../remediation/decisions/2026-12-24-stream-session.md)
+adds check kind 2 and leaves 947ef54 held. Maintain compatibility tests for older
+positions. Keep FaultFs regressions in `crates/prkdb-verify/tests/stream_resume.rs`.
 
 - [x] **Step 1 (*before Task 2.24*): versioned offset record.**
   - `StorageOffsetStore` writes `version u8 (=1) | offset u64 | check_kind u8 | check u32`.
@@ -5958,10 +5959,9 @@ resolution of that separate design discrepancy.
     the consumed frames, then append enough to refill their LSNs, then resume →
     `OffsetDiverged`. In `Durable` the same sequence resumes cleanly.
   - `resume_after_retention_removes_last_consumed_frame`: commit the next position at
-    S2.first, retain away S1, then resume successfully. When the last consumed LSN is
-    below the durable retention floor, skip its divergence check: that frame was durable
-    before removal, so a Fast power cut cannot have reissued it. Preserve the committed
-    next-position range checks.
+    S2.first, retain away S1, then resume successfully. Validate the stored session without
+    reading the removed frame. A surviving durable predecessor must pass the session
+    check. Preserve the committed next-position range checks.
   - Two group members get disjoint partitions through `ConsumerGroupCoordinator`.
   - `default_offset_store()` creates `<root>/__offsets/` as a kv data directory.
   - A caller-provided `OffsetStore` is used when given.
@@ -5969,16 +5969,16 @@ resolution of that separate design discrepancy.
 - [ ] **Step 4: Run** `cargo nextest run -p prkdb --test stream_consumer --test consumer_tests`
   → pass.
 - [ ] **Step 5: Ledger + commit.** Add the EVT-07 stream test to EVT-07's
-  `regression_tests` (EVT-07 becomes `fixed` only after 2.15b.10). Commit
+  `regression_tests` (EVT-07 requires 2.15b.10 and 2.15b.7). Commit
   `feat: stream consumers on the existing offset store`.
 
 **Step 1 completion (2026-10-13):** `Position`/default methods and fixed14-byte codec
 verified; legacy values remain readable and Some(0) survives. EVT-08 tracks the
 reviewed/fixed group decoder error-class regression. Production parser fuzz entry,
 eight valid seeds and stable/nightly registry checks expand TST-07; limits unchanged.
-Steps 2/3 remain unimplemented. Maintainer approved the separately reviewed bounded
-header-seek proposal on 2026-10-13; accessor implementation still requires the
-quiet matched Criterion, counted-I/O tests and source reviews before consumer work.
+Steps 2/3 now use the approved session extension. Include the checked resume
+and byte-identical refill regressions in EVT-07. Record the blocking harness
+witness in 2.15b.7 before marking the finding fixed.
 
 ### Task 2.15b.7: Harness for streams
 

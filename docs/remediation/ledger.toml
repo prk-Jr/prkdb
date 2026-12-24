@@ -263,6 +263,13 @@ evidence = [
   "crates/prkdb-core/src/wal/log.rs:790-792",
   "docs/superpowers/specs/2026-10-02-streaming-log-design.md",
 ]
+regression_tests = [
+  "test:crates/prkdb-verify/tests/power_loss.rs::fast_power_loss_under_a_committed_cursor_is_detected",
+  "test:crates/prkdb-verify/tests/stream_resume.rs::fast_refill_diverges_even_when_bytes_are_identical",
+  "test:crates/prkdb-verify/tests/stream_resume.rs::durable_resume_after_power_loss_keeps_the_next_record",
+  "test:crates/prkdb-verify/tests/stream_resume.rs::synced_fast_prefix_survives_two_lossy_restarts",
+  "test:crates/prkdb/tests/stream_consumer.rs::resume_after_retention_removes_last_consumed_frame",
+]
 
 # ---------------------------------------------------------------------------
 # 3.4 Transactions and TTL (TXN, TTL)

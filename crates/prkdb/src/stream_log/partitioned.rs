@@ -3,11 +3,14 @@
 use super::manifest::{StreamManifest, StreamManifestError, MAX_STREAM_PARTITIONS};
 use super::{AppendAck, Record, StreamConfig, StreamLog};
 use crate::catalog::Catalog;
+use crate::consumer::StorageOffsetStore;
 use crate::storage::format::{read_format_with, unsupported_format, Kind, FORMAT_VERSION};
 use crate::storage::lock::lock_data_dir;
 use crate::storage::wal_adapter::wal_err;
+use crate::storage::{config::StorageConfig, WalStorageAdapter};
 use prkdb_core::vfs::{create_dir_all_durable, LockGuard, OpenMode, StdVfs, Vfs};
 use prkdb_core::wal::segment::{parse_segment_file_name, scan_segment_flow};
+use prkdb_types::consumer::OffsetStore;
 use prkdb_types::error::StorageError;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -30,6 +33,9 @@ pub enum Route<'a> {
 pub struct PartitionedStream {
     // Drop streams before releasing the container lock.
     streams: Vec<StreamLog>,
+    root: PathBuf,
+    vfs: Arc<dyn Vfs>,
+    offsets: Arc<parking_lot::Mutex<Option<Arc<dyn OffsetStore>>>>,
     round_robin: AtomicU32,
     _lock: Box<dyn LockGuard>,
 }
@@ -252,7 +258,9 @@ impl PartitionedStream {
             partition_cfg.wal.log_dir = path;
             streams.push(StreamLog::open_with_vfs(vfs.clone(), partition_cfg).await?);
         }
-        if creating {
+        let (streams, lock) = if creating {
+            let root = root.clone();
+            let vfs = vfs.clone();
             // A standalone StreamLog may have appended between the preflight lock
             // and open. Recheck under the locks owned by the opened stream handles.
             let (streams, lock, _existing_locks) = tokio::task::spawn_blocking(move || {
@@ -284,17 +292,46 @@ impl PartitionedStream {
             .map_err(|e| {
                 StorageError::Internal(format!("partitioned stream manifest task: {e}"))
             })??;
-            return Ok(Self {
-                streams,
-                round_robin: AtomicU32::new(0),
-                _lock: lock,
-            });
-        }
+            (streams, lock)
+        } else {
+            (streams, lock)
+        };
         Ok(Self {
             streams,
+            root,
+            vfs,
+            offsets: Arc::default(),
             round_robin: AtomicU32::new(0),
             _lock: lock,
         })
+    }
+
+    pub(super) fn topic(&self) -> &str {
+        self.root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("validated stream name")
+    }
+
+    /// Share one lazily opened Durable KV store across consumers of this stream.
+    pub async fn default_offset_store(&self) -> Result<Arc<dyn OffsetStore>, StorageError> {
+        let offsets = self.offsets.clone();
+        let cfg = StorageConfig::new(self.root.join("__offsets"));
+        let vfs = self.vfs.clone();
+        // Serialize initialization in the blocking task itself. Cancelling a
+        // waiter must not start a second open while the first owns LOCK.
+        tokio::task::spawn_blocking(move || {
+            let mut slot = offsets.lock();
+            if let Some(store) = slot.as_ref() {
+                return Ok(store.clone());
+            }
+            let storage = WalStorageAdapter::open_with_vfs(cfg, vfs)?;
+            let store: Arc<dyn OffsetStore> = Arc::new(StorageOffsetStore::new(Arc::new(storage)));
+            *slot = Some(store.clone());
+            Ok(store)
+        })
+        .await
+        .map_err(|e| StorageError::Internal(format!("offset store task: {e}")))?
     }
 
     pub async fn append(

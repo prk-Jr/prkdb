@@ -1,7 +1,7 @@
 # Streaming log on the single `Wal` (Task 2.15b, D13)
 
-**Status:** accepted 2026-10-02. The decisions are in §13. One of them is flagged for
-confirmation: the keyed change feed's divergence check (§7.4).
+**Status:** accepted 2026-10-02. The decisions are in §13. The 2026-12-24
+[session decision](../../remediation/decisions/2026-12-24-stream-session.md) updates §7 and §13 Q8.
 **Plan:** `docs/superpowers/plans/2026-09-23-root-cause-remediation.md`, "Task 2.15b".
 **Spec:** `2026-09-23-root-cause-remediation-design.md`, D3, D4, D11, D13, §6, §7.1.
 **Base:** `remediation/phase-2` @ b2a5359 (compaction, Task 2.15, merged).
@@ -467,35 +467,19 @@ offsets themselves.
   consumer that read the lost records with the acked bound and committed past them now
   holds a position that **looks valid** once the log has refilled. It would silently skip
   the new records. Kafka handles the same hazard (truncation after leader change) by
-  validating positions against leader epochs. Decided (§13 Q8): for streams, a frame-CRC
-  check, which is cheap:
-  - A commit stores `(next: EventSeq, last_frame_crc: u32)`: the CRC of the frame holding
-    the last consumed record.
-  - If the last consumed LSN is below the durable retention floor, its removed frame
-    was durable and cannot have been reissued by a Fast power cut. Skip the divergence
-    check while retaining the committed next-position range checks. Committing S2.first
-    and removing S1 must still resume successfully.
-  - Otherwise on resume, `StreamConsumer` reads that one frame header. A missing frame (past the end)
-    or a different CRC is `StorageError::OffsetDiverged { committed, reason }`, handled like
-    out-of-range (`Error` by default).
-  - In `Durable` mode the check always passes (acked = durable). It costs one header read
-    per partition per consumer start.
-  - The offset store writes a 14-byte versioned record instead of a bare `Offset`. `StorageOffsetStore` stores
-    a small versioned record under the same key: `version u8 (=1) | offset u64 |
-    check_kind u8 | check u32`, where `check_kind` 0 means no check (a caller-managed
-    offset). The old bare bincode `Offset` encoding is still read, as "no check". This
-    encoding lands before Task 2.24 (§14, 2.15b.6 step 1).
-  - A CRC misses byte-identical refilled frames, a realistic case with a fixed clock
-    or deterministic producer, as well as different frames whose CRC collides. It is
-    probabilistic protection, not exact incarnation detection. Task 2.15b.10 writes
-    session/open boundaries at the WAL level for every directory kind, including
-    streams, before the freeze; later exact stream checks can use those records
-    without another format change. Stream frames are never rewritten (§4.4), so a
-    mismatch means divergence.
-  - Reading with `read_bound: Durable` avoids the hazard entirely, at the cost of up to
-    `sync_interval_ms` extra latency.
+  validating positions against leader epochs. Both feeds now use the WAL
+  restart history (§7.4). A checked stream commit records the delivered session and
+  the next EventSeq. On resume use `(next.raw() - 1) >> 16` after checking the
+  predecessor exists. Report `OffsetDiverged` if the frame was lost or the session
+  is unknown. Identical replacements still diverge. Enforce the ordinary next-position
+  bounds even after retention. A missing retained-away header requires no I/O.
+- The 14-byte offset record remains version 1. Kind 2 carries a checked u32 session.
+  Bare offsets and kind 0 remain unchecked. Kind 1 is readable as a legacy CRC only.
+  Readers unable to verify the stored kind refuse resume. Older binaries reject kind 2.
+  A session too large for the record fails commit without truncation.
+- Reading with `read_bound: Durable` avoids exposing acknowledged but unsynced records.
 
-### 7.4 The same hazard in the keyed change feed (decided; mechanism needs confirmation)
+### 7.4 The same hazard in the keyed change feed (decided)
 
 The maintainer decided (§13 Q8) to detect the same reuse in the keyed change feed:
 `get_changes_since` and `changes_in_collection` cursors in `Fast` mode. Its cursor is a bare
@@ -529,10 +513,8 @@ reused as is.
   `StorageAdapter` change-feed methods take and return a `ChangeCursor`. `u64` stays
   accepted as "no check", for callers that do their own.
 
-The same mechanism would also work for streams, and would replace the CRC with one
-mechanism for both feeds. The note keeps the decided CRC for streams, which is simpler and
-has no `LOG_STATE` dependency, and asks the maintainer to confirm boundaries for the keyed
-feed (§13 Q8).
+The same restart history covers Records frames. The offset record extension is
+separate from the WAL data directory format.
 
 ---
 
@@ -717,6 +699,7 @@ pub mod stream_log {
                          offsets: Arc<dyn OffsetStore>, cfg: StreamConsumerConfig) -> Result<Self, StorageError>;
         pub async fn poll(&mut self, timeout: Duration) -> Result<Vec<(u32, StoredRecord)>, StorageError>;
         pub async fn commit(&mut self) -> Result<(), StorageError>;
+        pub async fn commit_offsets(&mut self, positions: &[(u32, EventSeq)]) -> Result<(), StorageError>;
         pub fn seek(&mut self, partition: u32, to: StartAt) -> Result<(), StorageError>;
         pub fn position(&self, partition: u32) -> Option<EventSeq>;
         pub async fn committed(&self, partition: u32) -> Result<Option<EventSeq>, StorageError>;
@@ -881,16 +864,10 @@ correctness problem was found. One was found and is recorded under Q8.
 6. **Headers:** in record format v1 (§4.2).
 7. **Timestamps:** one append time per append. Seek-by-time in v1 is coarse, per segment
    (§4.2).
-8. **`Fast` offset reuse (maintainer):** yes. Resume checks the CRC of the last consumed
-   frame and returns `OffsetDiverged` on a mismatch (§7.3). The same detection applies to
-   the keyed change feed's cursors (`get_changes_since`, `changes_in_collection`) in `Fast`
-   mode (ledger EVT-07).
-   **Correctness problem, needs confirmation:** in the keyed feed a frame CRC gives false
-   `OffsetDiverged` after compaction rewrites or elides the cursor's frame. §7.4 proposes
-   *open boundaries* (recovered `next_lsn` per lossy restart, in `LOG_STATE` v2; cursor =
-   `(lsn, session)`). That check is exact and immune to compaction. It keeps the decided CRC
-   for streams, whose frames are never rewritten. The maintainer chooses between boundaries
-   for the keyed feed (recommended) and boundaries for both feeds.
+8. **`Fast` offset reuse (maintainer):** use session boundaries for both feeds
+   (§7.3–7.4). Stream consumers commit kind 2. The earlier header-seek candidate
+   remains on hold and is not adopted.
+
 9. **Offset store (maintainer):** the built-in `<root>/__offsets/` store (reusing
    `StorageOffsetStore`) by default. Callers may manage their own `OffsetStore`.
 10. **Retention vs consumers:** retention ignores consumers by default. An opt-in
@@ -921,8 +898,8 @@ kind checked before the CRC) is fixed in 2.15b.1. EVT-07 (`Fast` cursor reuse) i
 | **2.15b.3** `StreamLog` core *(before 2.24)* | `FORMAT` `kind` (+ refusals both ways), `LOCK`, open/append/read_from/read_durable_from (async, `spawn_blocking`)/wait_for/sync/close, sparse index, offsets, `StartAt`, `OffsetOutOfRange`; the `STREAM` manifest codec + `stream_manifest_parse` fuzz target (used by .5). | .1, .2, 2.11, 2.11b |
 | **2.15b.4** Retention | `RetentionPolicy` (default none), `Clock`, eligibility, quiet-segment roll, background task with stop-on-drop (as compaction's), crash-point tests, `RetentionReport`. | .3 |
 | **2.15b.5** Partitions | `PartitionedStream`, manifest write/read rules, raw-byte SeaHash routing (KV 2.13 partitioner unchanged), creation crash rules. | .3, 2.13 |
-| **2.15b.6** Consumers + EVT-07 (streams) | Step 1 *(before 2.24)*: the versioned offset record in `StorageOffsetStore` (reads the old encoding). Then `StreamConsumer` on `OffsetStore`/`ConsumerGroupCoordinator`, `__offsets` default store, out-of-range policy, frame-CRC check → `OffsetDiverged`. | .5 |
+| **2.15b.6** Consumers + EVT-07 (streams) | Step 1 *(before 2.24)*: the versioned offset record in `StorageOffsetStore` (reads the old encoding). Then `StreamConsumer` on `OffsetStore`/`ConsumerGroupCoordinator`, `__offsets` default store, out-of-range policy, session boundary check → `OffsetDiverged`. | .5 |
 | **2.15b.7** Harness | Stream SUT/model/ops/checker, discovery then blocking profile, 1,000 seeds per mode; kv harness gains a change-feed consumer for EVT-07. | .4, .5, .6, .10 |
 | **2.15b.8** Performance + docs | `wal_write_path` cells (§11.1), `pread` ceiling row, iai benches + floor, Linux probe run, results and T1–T5 verdicts in a decision record, user docs with measured numbers only. | .4, .5 |
 | **2.15b.9** Golden fixture | `out/stream/` + `expected-stream.json` in Task 2.24's generator (folded into 2.24 if 2.24 has not run yet). | .3, .4, .5 |
-| **2.15b.10** Keyed change-feed divergence, EVT-07 (keyed) *(before 2.24)* | `LOG_STATE` v2 boundary list + clean-close marker; `ChangeCursor { lsn, session }` on `get_changes_since`/`changes_in_collection` (`u64` still accepted as unchecked); `OffsetDiverged`. Mechanism per §7.4, pending the maintainer's confirmation (§13 Q8). | .1 |
+| **2.15b.10** Keyed change-feed divergence, EVT-07 (keyed) *(before 2.24)* | `LOG_STATE` v2 boundary list + clean-close marker; `ChangeCursor { lsn, session }` on `get_changes_since`/`changes_in_collection` (`u64` still accepted as unchecked); `OffsetDiverged`. Mechanism per §7.4 (§13 Q8). | .1 |

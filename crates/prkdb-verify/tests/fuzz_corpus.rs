@@ -190,7 +190,11 @@ async fn consumer_position_corpus_contains_session_extremes() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/corpus/consumer_position");
     let mut sessions = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
-        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        let entry = entry.unwrap();
+        if !entry.file_name().to_string_lossy().starts_with("seed-") {
+            continue;
+        }
+        let bytes = std::fs::read(entry.path()).unwrap();
         if let DecodedPosition::Session(position) = decode_consumer_position(&bytes).await.unwrap()
         {
             sessions.push(position.session.unwrap());
