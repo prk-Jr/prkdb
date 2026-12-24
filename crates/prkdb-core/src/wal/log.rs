@@ -306,7 +306,7 @@ impl Shared {
         });
     }
 
-    fn health_snapshot(&self) -> WalHealth {
+    fn health_snapshot(&self, now_ms: impl FnOnce() -> u64) -> WalHealth {
         match &*self.health.read().expect("health lock poisoned") {
             InternalHealth::Poisoned(reason) => return WalHealth::Poisoned(reason.clone()),
             InternalHealth::Closed => return WalHealth::Closed,
@@ -1134,7 +1134,7 @@ impl Wal {
     }
 
     pub fn health(&self) -> WalHealth {
-        self.shared.health_snapshot()
+        self.shared.health_snapshot(now_ms)
     }
 
     /// What may release segments from the front of this log (fixed at open).
@@ -1506,7 +1506,7 @@ impl Wal {
     }
 
     fn fail_fast_if_unhealthy(&self) -> Result<(), WalError> {
-        match self.shared.health_snapshot() {
+        match self.shared.health_snapshot(now_ms) {
             WalHealth::Poisoned(reason) => Err(WalError::Poisoned(reason)),
             WalHealth::Closed => Err(WalError::Closed),
             WalHealth::Healthy | WalHealth::Stalled { .. } => Ok(()),
@@ -2250,6 +2250,42 @@ mod tests {
             front_release: crate::wal::config::FrontRelease::ElidedOnly,
             append_kind: FrameKind::Batch,
             lsn_limit: None,
+        }
+    }
+
+    #[test]
+    fn health_snapshot_exact_stall_boundary_remains_healthy() {
+        // No writer traffic. Model a pending request with either an older
+        // progress timestamp or a batch completed since the enqueue.
+        for mode in [SyncMode::Durable, SyncMode::Fast] {
+            for (interval_ms, bound_ms) in [(5, 1000), (20, 2000)] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut options = opts(mode);
+                options.sync_interval = Duration::from_millis(interval_ms);
+                let (wal, _) =
+                    Wal::open(Arc::new(StdVfs), dir.path(), options, 1, &mut |_, _, _| {
+                        Ok(())
+                    })
+                    .unwrap();
+                let shared = &wal.shared;
+                shared.queued_bytes.store(17, Ordering::Release);
+                for (progress, oldest) in [(100, 300), (300, 100)] {
+                    shared.last_progress_ms.store(progress, Ordering::Release);
+                    shared.oldest_enqueued_ms.store(oldest, Ordering::Release);
+                    let boundary = 300 + bound_ms;
+                    assert_eq!(shared.health_snapshot(|| boundary - 1), WalHealth::Healthy);
+                    assert_eq!(shared.health_snapshot(|| boundary), WalHealth::Healthy);
+                    assert_eq!(
+                        shared.health_snapshot(|| boundary + 1),
+                        WalHealth::Stalled {
+                            queued_bytes: 17,
+                            oldest_ms: boundary + 1 - oldest,
+                        }
+                    );
+                }
+                shared.queued_bytes.store(0, Ordering::Release);
+                wal.close().unwrap();
+            }
         }
     }
 
