@@ -439,7 +439,7 @@ fn format_seeds() -> Result<Vec<Vec<u8>>> {
 async fn consumer_position_seeds() -> Result<Vec<Vec<u8>>> {
     use prkdb::consumer::StorageOffsetStore;
     use prkdb::storage::InMemoryAdapter;
-    use prkdb_types::consumer::{Offset, OffsetStore, Position};
+    use prkdb_types::consumer::{Offset, OffsetStore, Position, StreamPosition};
     let mut seeds = Vec::new();
     for offset in [0, 1, 250, 251, u64::MAX] {
         seeds.push(bincode::serde::encode_to_vec(
@@ -466,6 +466,25 @@ async fn consumer_position_seeds() -> Result<Vec<Vec<u8>>> {
                 .get(b"__consumer_offset:fuzz:topic:0")
                 .await?
                 .expect("written position"),
+        );
+    }
+    for (offset, session) in [(65537, 0), (u64::MAX, u32::MAX)] {
+        store
+            .save_stream_position(
+                "fuzz",
+                "topic",
+                0,
+                StreamPosition {
+                    offset: Offset(offset),
+                    session: Some(session),
+                },
+            )
+            .await?;
+        seeds.push(
+            storage
+                .get(b"__consumer_offset:fuzz:topic:0")
+                .await?
+                .expect("written stream position"),
         );
     }
     for bytes in &seeds {

@@ -3,7 +3,7 @@
 //! This module provides Kafka-style consumer abstractions for streaming data from PrkDB.
 
 use crate::collection::Collection;
-use crate::error::Error;
+use crate::error::{Error, StorageError};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -86,6 +86,31 @@ impl From<u64> for Offset {
 pub struct Position {
     pub offset: Offset,
     pub check: Option<u32>,
+}
+
+/// Next stream offset and the WAL session of the last delivered record.
+/// A caller-managed offset has no session. Session zero is a real session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamPosition {
+    pub offset: Offset,
+    pub session: Option<u32>,
+}
+
+impl TryFrom<Position> for StreamPosition {
+    type Error = Error;
+
+    fn try_from(position: Position) -> Result<Self, Error> {
+        if position.check.is_some() {
+            return Err(StorageError::UnsupportedCapability(
+                "cannot resume a stream from a frame check without verification".into(),
+            )
+            .into());
+        }
+        Ok(Self {
+            offset: position.offset,
+            session: None,
+        })
+    }
 }
 
 /// A record received by a consumer
@@ -326,6 +351,46 @@ pub trait OffsetStore: Send + Sync {
     ) -> Result<(), Error> {
         self.save_offset(group_id, topic, partition, position.offset)
             .await
+    }
+
+    /// Read a stream position. A legacy frame check cannot establish a WAL session.
+    async fn get_stream_position(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: u32,
+    ) -> Result<Option<StreamPosition>, Error> {
+        self.get_position(group_id, topic, partition)
+            .await?
+            .map(StreamPosition::try_from)
+            .transpose()
+    }
+
+    /// Stores supporting delivery commits must override both stream methods.
+    /// The default refuses to lose a session and accepts caller-managed offsets.
+    async fn save_stream_position(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: u32,
+        position: StreamPosition,
+    ) -> Result<(), Error> {
+        if position.session.is_some() {
+            return Err(StorageError::UnsupportedCapability(
+                "offset store cannot persist a stream session".into(),
+            )
+            .into());
+        }
+        self.save_position(
+            group_id,
+            topic,
+            partition,
+            Position {
+                offset: position.offset,
+                check: None,
+            },
+        )
+        .await
     }
 
     /// List all consumer groups

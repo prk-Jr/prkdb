@@ -126,18 +126,32 @@ fn nightly_fuzz_loop_covers_every_registered_target() {
 
 #[tokio::test]
 async fn consumer_position_fuzz_decoder_exercises_actual_legacy_and_versioned_storage() {
-    use prkdb_types::consumer::{Offset, Position};
+    use prkdb_types::consumer::{Offset, Position, StreamPosition};
     use prkdb_verify::fuzz_entry::decode_consumer_position;
+    use prkdb_verify::fuzz_entry::DecodedPosition;
     for value in [0, 1, 250, 251, u64::MAX] {
         let legacy =
             bincode::serde::encode_to_vec(Offset(value), bincode::config::standard()).unwrap();
         assert_eq!(
             decode_consumer_position(&legacy).await.unwrap(),
-            Position {
+            DecodedPosition::Legacy(Position {
                 offset: Offset(value),
                 check: None
-            }
+            })
         );
+        for session in [0u32, 1, u32::MAX] {
+            let mut bytes = vec![1];
+            bytes.extend(value.to_le_bytes());
+            bytes.push(2);
+            bytes.extend(session.to_le_bytes());
+            assert_eq!(
+                decode_consumer_position(&bytes).await.unwrap(),
+                DecodedPosition::Session(StreamPosition {
+                    offset: Offset(value),
+                    session: Some(session)
+                })
+            );
+        }
         for check in [None, Some(0), Some(u32::MAX)] {
             let mut bytes = vec![1];
             bytes.extend(value.to_le_bytes());
@@ -145,10 +159,10 @@ async fn consumer_position_fuzz_decoder_exercises_actual_legacy_and_versioned_st
             bytes.extend(check.unwrap_or(0).to_le_bytes());
             assert_eq!(
                 decode_consumer_position(&bytes).await.unwrap(),
-                Position {
+                DecodedPosition::Legacy(Position {
                     offset: Offset(value),
                     check
-                }
+                })
             );
         }
     }
@@ -161,11 +175,27 @@ async fn consumer_position_fuzz_decoder_refuses_malformed_positions() {
     version[0] = 2;
     let mut kind = vec![0; 14];
     kind[0] = 1;
-    kind[9] = 2;
+    kind[9] = 3;
     for bytes in [vec![], vec![1, 0], version, kind, vec![1; 13], vec![1; 15]] {
         assert!(
             decode_consumer_position(&bytes).await.is_err(),
             "malformed position accepted: {bytes:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn consumer_position_corpus_contains_session_extremes() {
+    use prkdb_verify::fuzz_entry::{decode_consumer_position, DecodedPosition};
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/corpus/consumer_position");
+    let mut sessions = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        if let DecodedPosition::Session(position) = decode_consumer_position(&bytes).await.unwrap()
+        {
+            sessions.push(position.session.unwrap());
+        }
+    }
+    assert!(sessions.contains(&0));
+    assert!(sessions.contains(&u32::MAX));
 }

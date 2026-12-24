@@ -534,7 +534,7 @@ async fn offset_store_refuses_malformed_versioned_positions() {
     let mut unknown_version = valid.clone();
     unknown_version[0] = 2;
     let mut unknown_check = valid.clone();
-    unknown_check[9] = 2;
+    unknown_check[9] = 3;
     let mut trailing = valid.clone();
     trailing.push(0);
     for bytes in [
@@ -680,6 +680,43 @@ async fn offset_store_position_defaults_keep_legacy_implementors_compatible() {
             check: None
         })
     );
+    use prkdb_types::consumer::StreamPosition;
+    use prkdb_types::error::StorageError;
+    let checked = StreamPosition {
+        offset: Offset(43),
+        session: Some(0),
+    };
+    assert!(matches!(
+        store
+            .save_stream_position("group", "events", 0, checked)
+            .await,
+        Err(Error::Storage(StorageError::UnsupportedCapability(_)))
+    ));
+    assert_eq!(
+        store
+            .get_stream_position("group", "events", 0)
+            .await
+            .unwrap(),
+        Some(StreamPosition {
+            offset: Offset(42),
+            session: None
+        })
+    );
+    let manual = StreamPosition {
+        session: None,
+        ..checked
+    };
+    store
+        .save_stream_position("group", "events", 0, manual)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_stream_position("group", "events", 0)
+            .await
+            .unwrap(),
+        Some(manual)
+    );
 }
 
 #[tokio::test]
@@ -695,7 +732,7 @@ async fn offset_group_decode_errors_preserve_deserialization_classification() {
     unknown_version[0] = 2;
     let mut unknown_kind = vec![0; 14];
     unknown_kind[0] = 1;
-    unknown_kind[9] = 2;
+    unknown_kind[9] = 3;
     for bytes in [vec![1, 0], unknown_version, unknown_kind] {
         storage
             .put(b"__consumer_offset:group:events:0", &bytes)
@@ -823,6 +860,87 @@ fn a_committed_consumer_sees_new_events_after_restart() {
             "{round}: {} {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+async fn offset_store_session_record_is_visible_to_raw_reads_only_among_legacy_apis() {
+    use prkdb::consumer::StorageOffsetStore;
+    use prkdb_types::{consumer::OffsetStore, storage::StorageAdapter};
+    use std::sync::Arc;
+
+    let storage = Arc::new(InMemoryAdapter::new());
+    let store = StorageOffsetStore::new(storage.clone());
+    let key = "__consumer_offset:group:events:0";
+    storage
+        .put(key.as_bytes(), &[1, 8, 7, 6, 5, 4, 3, 2, 1, 2, 4, 3, 2, 1])
+        .await
+        .unwrap();
+    let offset = Offset(0x0102030405060708);
+    assert_eq!(
+        store.get_offset("group", "events", 0).await.unwrap(),
+        Some(offset)
+    );
+    assert_eq!(
+        *store
+            .get_group_offsets("group")
+            .await
+            .unwrap()
+            .get(key)
+            .unwrap(),
+        offset
+    );
+    assert!(store.get_position("group", "events", 0).await.is_err());
+}
+
+#[tokio::test]
+async fn stream_position_golden_bytes_preserve_session_and_refuse_crc() {
+    use prkdb::consumer::StorageOffsetStore;
+    use prkdb_types::{
+        consumer::{OffsetStore, Position, StreamPosition},
+        storage::StorageAdapter,
+    };
+    use std::sync::Arc;
+    let storage = Arc::new(InMemoryAdapter::new());
+    let store = StorageOffsetStore::new(storage.clone());
+    let key = b"__consumer_offset:group:events:0";
+    let offset = Offset(0x0102030405060708);
+    let position = StreamPosition {
+        offset,
+        session: Some(0x01020304),
+    };
+    store
+        .save_stream_position("group", "events", 0, position)
+        .await
+        .unwrap();
+    assert_eq!(
+        storage.get(key).await.unwrap().unwrap(),
+        [1, 8, 7, 6, 5, 4, 3, 2, 1, 2, 4, 3, 2, 1]
+    );
+    assert_eq!(
+        StorageOffsetStore::new(storage.clone())
+            .get_stream_position("group", "events", 0)
+            .await
+            .unwrap(),
+        Some(position)
+    );
+    for check in [0, 0x01020304, u32::MAX] {
+        let crc = Position {
+            offset,
+            check: Some(check),
+        };
+        store
+            .save_position("group", "events", 0, crc)
+            .await
+            .unwrap();
+        assert!(store
+            .get_stream_position("group", "events", 0)
+            .await
+            .is_err());
+        assert_eq!(
+            store.get_position("group", "events", 0).await.unwrap(),
+            Some(crc)
         );
     }
 }

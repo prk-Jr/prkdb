@@ -273,11 +273,18 @@ pub fn stream_manifest_parse(data: &[u8]) {
     });
 }
 
+/// The public API that can represent the accepted position without losing its check.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DecodedPosition {
+    Legacy(prkdb_types::consumer::Position),
+    Session(prkdb_types::consumer::StreamPosition),
+}
+
 /// Exercise the actual stored offset parser, then normalize any accepted position
 /// through its writer and require lossless semantic roundtrip. No second decoder.
 pub async fn decode_consumer_position(
     data: &[u8],
-) -> Result<prkdb_types::consumer::Position, prkdb_types::error::Error> {
+) -> Result<DecodedPosition, prkdb_types::error::Error> {
     use prkdb::consumer::StorageOffsetStore;
     use prkdb::storage::InMemoryAdapter;
     use prkdb_types::consumer::OffsetStore;
@@ -288,9 +295,12 @@ pub async fn decode_consumer_position(
     let key = b"__consumer_offset:fuzz:topic:0";
     storage.put(key, data).await?;
     let store = StorageOffsetStore::new(storage.clone());
-    let position = match store.get_position("fuzz", "topic", 0).await {
-        Ok(position) => position.expect("the input value was inserted"),
+    let legacy = store.get_position("fuzz", "topic", 0).await;
+    let stream = store.get_stream_position("fuzz", "topic", 0).await;
+    let offset = match store.get_offset("fuzz", "topic", 0).await {
+        Ok(offset) => offset.expect("the input value was inserted"),
         Err(error) => {
+            assert!(legacy.is_err() && stream.is_err());
             assert!(
                 matches!(
                     store.get_group_offsets("fuzz").await,
@@ -301,22 +311,58 @@ pub async fn decode_consumer_position(
             return Err(error);
         }
     };
-    let group = store.get_group_offsets("fuzz").await?;
+    let group = store.get_group_offsets("fuzz").await.unwrap();
     assert_eq!(
         *group
             .get("__consumer_offset:fuzz:topic:0")
             .expect("stored group offset"),
-        position.offset
+        offset
     );
-    assert_eq!(
-        store.get_offset("fuzz", "topic", 0).await?,
-        Some(position.offset)
-    );
-    store.save_position("fuzz", "topic", 0, position).await?;
-    assert_eq!(
-        store.get_position("fuzz", "topic", 0).await?,
-        Some(position)
-    );
+    let position = match legacy {
+        Ok(Some(position)) => {
+            assert_eq!(position.offset, offset);
+            if position.check.is_some() {
+                assert!(stream.is_err());
+            } else {
+                let manual = stream.unwrap().unwrap();
+                assert_eq!(manual.offset, offset);
+                assert_eq!(manual.session, None);
+                store
+                    .save_stream_position("fuzz", "topic", 0, manual)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    store.get_position("fuzz", "topic", 0).await.unwrap(),
+                    Some(position)
+                );
+            }
+            store
+                .save_position("fuzz", "topic", 0, position)
+                .await
+                .unwrap();
+            assert_eq!(
+                store.get_position("fuzz", "topic", 0).await.unwrap(),
+                Some(position)
+            );
+            DecodedPosition::Legacy(position)
+        }
+        Err(_) => {
+            let position = stream.unwrap().unwrap();
+            assert_eq!(position.offset, offset);
+            assert!(position.session.is_some());
+            store
+                .save_stream_position("fuzz", "topic", 0, position)
+                .await
+                .unwrap();
+            assert_eq!(
+                store.get_stream_position("fuzz", "topic", 0).await.unwrap(),
+                Some(position)
+            );
+            assert!(store.get_position("fuzz", "topic", 0).await.is_err());
+            DecodedPosition::Session(position)
+        }
+        Ok(None) => panic!("the input value was inserted"),
+    };
     assert_eq!(
         storage
             .get(key)

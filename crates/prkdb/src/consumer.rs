@@ -12,7 +12,7 @@ use prkdb_types::codec::decode_serde;
 use prkdb_types::collection::Collection;
 use prkdb_types::consumer::{
     AutoOffsetReset, CommitResult, Consumer, ConsumerConfig, ConsumerGroupId, ConsumerRecord,
-    Offset, OffsetStore, Position,
+    Offset, OffsetStore, Position, StreamPosition,
 };
 use prkdb_types::error::{Error, StorageError};
 use prkdb_types::storage::StorageAdapter;
@@ -22,6 +22,20 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, info, warn};
+
+enum StoredPosition {
+    Legacy(Position),
+    Session { offset: Offset, session: u32 },
+}
+
+impl StoredPosition {
+    fn offset(&self) -> Offset {
+        match self {
+            Self::Legacy(position) => position.offset,
+            Self::Session { offset, .. } => *offset,
+        }
+    }
+}
 
 /// Offset store implementation using the storage adapter
 pub struct StorageOffsetStore {
@@ -47,7 +61,7 @@ impl StorageOffsetStore {
 
     // The old bincode u64 encoding is at most nine bytes. The fixed fourteen-byte
     // versioned record is therefore distinguishable even from a legacy offset of 1.
-    fn decode_position(bytes: &[u8]) -> Result<Position, StorageError> {
+    fn decode_position(bytes: &[u8]) -> Result<StoredPosition, StorageError> {
         if bytes.len() == 14 {
             if bytes[0] != 1 {
                 return Err(StorageError::Deserialization(format!(
@@ -58,18 +72,24 @@ impl StorageOffsetStore {
             let offset = Offset(u64::from_le_bytes(
                 bytes[1..9].try_into().expect("eight-byte offset"),
             ));
-            let check = match bytes[9] {
-                0 => None,
-                1 => Some(u32::from_le_bytes(
-                    bytes[10..14].try_into().expect("four-byte frame check"),
-                )),
-                kind => {
-                    return Err(StorageError::Deserialization(format!(
-                        "unsupported consumer position check kind {kind}"
-                    )))
-                }
+            let value = u32::from_le_bytes(bytes[10..14].try_into().expect("four-byte check"));
+            return match bytes[9] {
+                0 => Ok(StoredPosition::Legacy(Position {
+                    offset,
+                    check: None,
+                })),
+                1 => Ok(StoredPosition::Legacy(Position {
+                    offset,
+                    check: Some(value),
+                })),
+                2 => Ok(StoredPosition::Session {
+                    offset,
+                    session: value,
+                }),
+                kind => Err(StorageError::Deserialization(format!(
+                    "unsupported consumer position check kind {kind}"
+                ))),
             };
-            return Ok(Position { offset, check });
         }
         let (offset, consumed): (Offset, _) =
             decode_serde(bytes).map_err(|e| StorageError::Deserialization(e.to_string()))?;
@@ -78,10 +98,49 @@ impl StorageOffsetStore {
                 "trailing bytes in a legacy consumer offset".into(),
             ));
         }
-        Ok(Position {
+        Ok(StoredPosition::Legacy(Position {
             offset,
             check: None,
-        })
+        }))
+    }
+
+    async fn read_position(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: u32,
+    ) -> Result<Option<StoredPosition>, Error> {
+        let key = Self::offset_key(group_id, topic, partition);
+        self.storage
+            .get(&key)
+            .await?
+            .map(|bytes| Self::decode_position(&bytes))
+            .transpose()
+            .map_err(Error::from)
+    }
+
+    async fn write_position(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: u32,
+        position: StoredPosition,
+    ) -> Result<(), Error> {
+        let key = Self::offset_key(group_id, topic, partition);
+        let offset = position.offset();
+        let (kind, value) = match position {
+            StoredPosition::Legacy(position) => (
+                u8::from(position.check.is_some()),
+                position.check.unwrap_or_default(),
+            ),
+            StoredPosition::Session { session, .. } => (2, session),
+        };
+        let mut bytes = [0u8; 14];
+        bytes[0] = 1;
+        bytes[1..9].copy_from_slice(&offset.value().to_le_bytes());
+        bytes[9] = kind;
+        bytes[10..14].copy_from_slice(&value.to_le_bytes());
+        self.storage.put(&key, &bytes).await.map_err(Error::from)
     }
 }
 
@@ -94,9 +153,9 @@ impl OffsetStore for StorageOffsetStore {
         partition: u32,
     ) -> Result<Option<Offset>, Error> {
         Ok(self
-            .get_position(group_id, collection_name, partition)
+            .read_position(group_id, collection_name, partition)
             .await?
-            .map(|position| position.offset))
+            .map(|position| position.offset()))
     }
 
     async fn save_offset(
@@ -124,13 +183,17 @@ impl OffsetStore for StorageOffsetStore {
         collection_name: &str,
         partition: u32,
     ) -> Result<Option<Position>, Error> {
-        let key = Self::offset_key(group_id, collection_name, partition);
-        self.storage
-            .get(&key)
+        match self
+            .read_position(group_id, collection_name, partition)
             .await?
-            .map(|bytes| Self::decode_position(&bytes))
-            .transpose()
-            .map_err(Error::from)
+        {
+            None => Ok(None),
+            Some(StoredPosition::Legacy(position)) => Ok(Some(position)),
+            Some(StoredPosition::Session { .. }) => Err(StorageError::UnsupportedCapability(
+                "stream session requires get_stream_position".into(),
+            )
+            .into()),
+        }
     }
 
     async fn save_position(
@@ -140,13 +203,48 @@ impl OffsetStore for StorageOffsetStore {
         partition: u32,
         position: Position,
     ) -> Result<(), Error> {
-        let key = Self::offset_key(group_id, collection_name, partition);
-        let mut bytes = [0u8; 14];
-        bytes[0] = 1;
-        bytes[1..9].copy_from_slice(&position.offset.value().to_le_bytes());
-        bytes[9] = u8::from(position.check.is_some());
-        bytes[10..14].copy_from_slice(&position.check.unwrap_or(0).to_le_bytes());
-        self.storage.put(&key, &bytes).await.map_err(Error::from)
+        self.write_position(
+            group_id,
+            collection_name,
+            partition,
+            StoredPosition::Legacy(position),
+        )
+        .await
+    }
+
+    async fn get_stream_position(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: u32,
+    ) -> Result<Option<StreamPosition>, Error> {
+        match self.read_position(group_id, topic, partition).await? {
+            None => Ok(None),
+            Some(StoredPosition::Legacy(position)) => StreamPosition::try_from(position).map(Some),
+            Some(StoredPosition::Session { offset, session }) => Ok(Some(StreamPosition {
+                offset,
+                session: Some(session),
+            })),
+        }
+    }
+
+    async fn save_stream_position(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: u32,
+        position: StreamPosition,
+    ) -> Result<(), Error> {
+        let offset = position.offset;
+        let stored = match position.session {
+            Some(session) => StoredPosition::Session { offset, session },
+            None => StoredPosition::Legacy(Position {
+                offset,
+                check: None,
+            }),
+        };
+        self.write_position(group_id, topic, partition, stored)
+            .await
     }
 
     async fn list_groups(&self) -> Result<Vec<ConsumerGroupId>, Error> {
@@ -178,7 +276,7 @@ impl OffsetStore for StorageOffsetStore {
         for (key, value) in entries {
             if let Ok(key_str) = String::from_utf8(key) {
                 let position = Self::decode_position(&value).map_err(StorageError::into_error)?;
-                offsets.insert(key_str, position.offset);
+                offsets.insert(key_str, position.offset());
             }
         }
 
