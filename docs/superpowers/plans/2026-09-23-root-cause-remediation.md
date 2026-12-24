@@ -2785,7 +2785,7 @@ Expanded to code level on 2026-09-24, after Task 2.1 decided **PROCEED** (`docs/
 | 2.15 Real compaction | old 2.11 | — (STO-01 follow-through) |
 | 2.16 `BatchAccumulator` flush barrier | old 2.13 | STO-07 |
 | 2.17 Index maintenance and unique enforcement | old 2.14 | KEY-02 (+ KEY-04, filed in step 1) |
-| 2.18 Harness: checkpoint, compaction, typed collections | new (§7.1 row "after 2d") | — |
+| 2.18 Harness: checkpoint, compaction, typed collections (split 2.18a / 2.18b, decision 2026-12-24) | new (§7.1 row "after 2d") | — |
 | 2.19 Outbox in the WAL | old 2.15 | EVT-02 |
 | 2.20 Event identity from the WAL | old 2.9 | EVT-01 |
 | 2.21 Harness: events | new (§7.1 row "after 2e") | — |
@@ -6346,6 +6346,11 @@ Invert the KEY-04 tripwire into `key04_secondary_indexes_survive_reopen` (same s
 
 ### Task 2.18: Harness — checkpoint, compaction, typed collections (§7.1 "after 2d")
 
+**Split (decision `docs/remediation/decisions/2026-12-24-typed-event-harness.md`).** Only the index queries depend on Task 2.17, so the task lands in two parts:
+
+- **2.18a** (`wip-2.18a-events`, before 2.17): everything below except index queries. `TypedSut` restarts close deterministically: drop every handle, fail if anything still holds the database (batched puts are flushed before acknowledgement, so the accumulator releases its executor at once, `0d3bfbe`), and open once. A `Locked` reopen is a finding. The historical lock-retry loop and close-polling loop of `wip-2.18` (70bb10c) are not ported. Tests: `blocking_profile_checkpoints_and_compacts`, `typed_harness_catches_colliding_collections`, `typed_collections_with_equal_ids_stay_apart`, `typed_sut_restarts_release_the_lock_deterministically`, and `blocking_profile_is_green_on_current_code` / `_in_fast_mode` on `TypedSut` with `Checkpoint` and `Compact` executed. Ledger (Step 4) for STO-01, STO-03, STO-07 and KEY-01; KEY-02 waits for 2.18b.
+- **2.18b** (after 2.17 merges): `Sut::index_query`, the index comparison after every restart and power loss, `TypedSut` index checks on by default, `blocking_profile_checks_secondary_indexes` (not ignored), and KEY-02's regression reference. Mandatory: Task 2.18 and the Phase 2 gate are not complete until it passes.
+
 The blocking profile gains `Checkpoint`, `Compact` and multi-collection keys (with index queries and a batched handle), in Durable and Fast, proving STO-01, STO-03, STO-07, KEY-01 and KEY-02 under crash and power loss.
 
 **Design:** a third SUT, `TypedSut`, drives the typed API over `WalStorageAdapter::open_with_vfs(FaultFs)`:
@@ -6605,14 +6610,46 @@ and a unit test in `batch.rs`, `event_idx_is_stored_not_positional`: a batch who
 
 ### Task 2.21: Harness — events (§7.1 "after 2e")
 
-**Design:** `Op::Emit(Key, Value)`: `TypedSut` writes collection `a`'s record and its event atomically (`put_with_event` through `CollectionHandle::put_sync`, stream `harness_a:0`); `Sut::events(&mut self) -> anyhow::Result<Option<Vec<(u64, Vec<u8>)>>>` (default `Ok(None)`) lists that stream's events. The model's pending list gains `Mutation::Emit(key, value)` (applies the put **and** appends the payload to the event list), so a prefix carries both state and events. After every restart the checker requires: event payloads equal the chosen prefix's event list (Durable: all; Fast: the same prefix chosen for the key state — data and event are one frame, so they can never diverge); sequences strictly increasing; each surviving event keeps the sequence it had before the restart; in Durable mode no sequence is ever reused. (In Fast mode an event lost to power loss may have its sequence reused by a later event, because the LSN is reused after truncation. Document this next to Fast mode's loss window in `docs/guide` in Phase 5: a consumer that read a lost event is ahead of the log.)
+**Corrected 2026-12-24** (decision `docs/remediation/decisions/2026-12-24-typed-event-harness.md`; builds on 2.18a). The original design allowed a Fast power loss to lose an event and reuse its sequence and wrote events on collection `harness_a`. Both are obsolete. EVT-01's fix (`f875b1c`) makes an event durable before its sequence is returned in both modes. Task 2.17's KEY-06 fix refuses `CollectionHandle` writes to an `IndexedStorage` collection.
 
-**Files:** `crates/prkdb-verify/src/{model.rs,ops.rs,sut.rs,checker.rs}`, `crates/prkdb-verify/tests/harness.rs`
+**Design:** `Op::Emit(Key, Value)` writes a record of a dedicated collection `HarnessEvents` (persisted name `harness_events`, stream `harness_events:0`) with `CollectionHandle::put_sync`, under its own keys `[b'e', b'k', id]` drawn from the same key draw (the A/B generator is unchanged). Raw SUTs (`FaultSut`, `WalSut`) emit with `put_with_event` and return the `EventSeq`.
+- **Model:** an acknowledged emit is a put, and it marks every pending mutation durable in both modes: a synced event frame commits the WAL prefix before it, including ordinary Fast writes. In `TypedSut` runs, batched `b` puts and deletes of a present `b` record publish on `harness_b:0` through the same synced path and get the same rule. Later ordinary Fast writes can still be lost.
+- **History outside the SUT:** `EventHistory` holds every published sequence with the bytes first observed, explicit drains, and a high-water mark that never falls. Observations filter the exact stream identity (everything before the id's last `:` equals `harness_events:0`; a 20-digit suffix). A repeated id is rejected before any map is built.
+- **Around every emit:**
+  - the stream before the emit equals the history;
+  - exactly one new row appears and earlier rows are unchanged;
+  - the new row's bytes equal `bincode(OutboxRecord::Put(record))` (raw: the SUT's payload);
+  - a returned sequence equals the new row's;
+  - the new sequence is above the high-water mark;
+  - the record reads back;
+  - the change feed shows the record's put in the event's WAL frame.
+- **After every restart, power loss, checkpoint and compaction:** the stream equals published minus drained, with the first bytes, in both modes.
 
-- [ ] **Step 1: Failing tests** — `blocking_profile_emits_events` (generator), `event_harness_catches_a_sut_that_reuses_sequences` (wrapper that, after each restart, deletes the newest event and re-emits its payload, so the payload list matches but its sequence changes — must be caught in Durable mode), and `blocking_profile_is_green_*` gain `op_counts["Emit"] > 0`. Blocking weights: `Put 45, Delete 16, Emit 10, Reopen 7, Crash 7, PowerLoss 7, Checkpoint 4, Compact 4`. Run → fail.
+**Files:** `crates/prkdb-verify/src/{model.rs,ops.rs,sut.rs,checker.rs,runner.rs,bin/verify.rs}`, `crates/prkdb-verify/tests/{harness.rs,self_test.rs,power_loss.rs}`
+
+- [ ] **Step 1: Failing tests.** Blocking weights: `Put 45, Delete 16, Emit 10, Reopen 7, Crash 7, PowerLoss 7, Checkpoint 4, Compact 4`. Discovery gains `Emit 8` (Put 43).
+  - Generator and coverage: `blocking_profile_emits_events`; `blocking_profile_is_green_*` gain `op_counts["Emit"] > 0`; `emit_weights_leave_stream_sequences_unchanged` (pinned digest of the stream generator).
+  - Witnesses, each with a positive control, in both modes unless noted:
+    - `event_harness_catches_a_sut_that_reuses_sequences`: after each restart, delete the newest event and emit its payload again.
+    - `event_harness_catches_a_process_local_sequence`: ids from a counter that restarts at each open.
+    - `event_harness_catches_an_acked_event_lost_in_fast_mode`: Fast only.
+    - `event_harness_catches_data_without_its_event`.
+    - `event_harness_catches_an_event_without_its_data`.
+    - `event_harness_catches_out_of_order_sequences`.
+    - `event_harness_catches_a_changed_payload`.
+    - `event_harness_catches_same_payload_with_changed_id`.
+    - `event_harness_catches_extra_and_missing_rows`.
+    - `event_harness_catches_the_non_atomic_fallback`.
+    - `event_harness_ignores_unrelated_streams`: a negative control for `harness_b:0` and `harness_events:01` rows.
+    - `event_barrier_catches_a_lost_earlier_fast_write`.
+  - Focused tests in `power_loss.rs`, both modes:
+    - `event_ids_never_repeat_after_drain_compact_and_power_loss`;
+    - `event_id_after_checkpoint_and_power_loss_exceeds_published`;
+    - `fast_event_ack_makes_earlier_writes_durable`.
+  - Run → fail.
 - [ ] **Step 2: Implement** per the design.
 - [ ] **Step 3: Run** — `cargo nextest run -p prkdb-verify`; `cargo xtask verify --profile blocking --seeds 1000` in both modes → green.
-- [ ] **Step 4: Ledger** — append `test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code` to EVT-01's and EVT-02's `regression_tests`.
+- [ ] **Step 4: Ledger** — append `test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code` to EVT-01's and EVT-02's `regression_tests`, and `test:crates/prkdb-verify/tests/power_loss.rs::event_ids_never_repeat_after_drain_compact_and_power_loss` to EVT-01's.
 - [ ] **Step 5: Commit** — `feat: check events across restarts in the blocking harness profile`.
 
 ---
@@ -7155,7 +7192,7 @@ and paired codec/end-to-end CPU, ratio and tail-latency measurements; fixing com
   - [x] `CollectionPartitionedAdapter::collection_names` is async and returns a `Result` (it reads the catalog); `PrkDb` per-partition figures (`get_partitions`, `get_partition_metrics`, `get_partition_details`, `get_collection_latest_offset`) come from the outbox event ids `{name}:{partition}:{seq}`, i.e. events not yet drained, until Task 2.20 (Task 2.12).
   - [x] `IndexedStorage::all`/`filter`/`paginate`/`find_*`/aggregates read a collection with `StorageAdapter::scan_prefix`, and `count` with the new `count_prefix` (default: `scan_prefix().len()`): a third-party adapter that does not implement `scan_prefix` cannot list an `IndexedStorage` collection (Task 2.12, review M2).
   - [x] New gRPC `PutRecord` (collection, string id, value; `Write` permission) for name-addressed writes, used by `prkdb collection put` (Task 2.12, review H2).
-  - [ ] Fast mode: `sync_interval` is a target; a power cut can lose acknowledged writes above `durable_lsn`, and the sequence of an event lost that way may be reused by a later event; a consumer that read the lost event is ahead of the log (Task 2.21).
+  - [ ] Fast mode: `sync_interval` is a target; a power cut can lose acknowledged writes above `durable_lsn`. Events are the exception: an event, and every write acknowledged before it, is durable before its sequence is returned, so an event is never lost or renumbered in either mode (EVT-01, Task 2.21). A change-feed consumer of ordinary writes can still be ahead of the log after a Fast power cut, and gets `OffsetDiverged` (EVT-07).
   - [ ] A server whose schema registry cannot be loaded refuses to start instead of starting empty (Task 2.22).
 
 # Phase 6 — AI
