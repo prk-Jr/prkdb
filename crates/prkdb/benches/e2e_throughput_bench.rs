@@ -1,5 +1,6 @@
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use prkdb::prelude::*;
+use prkdb_core::wal::SyncMode;
 use prkdb_types::consumer::{AutoOffsetReset, Consumer, ConsumerConfig};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
@@ -116,7 +117,13 @@ fn bench_e2e_throughput_batch(c: &mut Criterion) {
 
 /// Benchmark with WAL storage adapter (more realistic)
 fn bench_e2e_throughput_wal(c: &mut Criterion) {
-    let mut group = c.benchmark_group("e2e_wal");
+    for (label, mode) in [("durable", SyncMode::Durable), ("fast", SyncMode::Fast)] {
+        bench_e2e_throughput_wal_mode(c, label, mode);
+    }
+}
+
+fn bench_e2e_throughput_wal_mode(c: &mut Criterion, label: &str, mode: SyncMode) {
+    let mut group = c.benchmark_group(format!("e2e/{label}"));
     group.throughput(Throughput::Elements(100));
 
     let rt = Runtime::new().unwrap();
@@ -129,6 +136,7 @@ fn bench_e2e_throughput_wal(c: &mut Criterion) {
                 // Setup: Create DB with WAL storage
                 let db = PrkDb::builder()
                     .with_data_dir(dir.path())
+                    .with_sync_mode(mode)
                     .register_collection::<BenchEvent>()
                     .build()
                     .unwrap();
