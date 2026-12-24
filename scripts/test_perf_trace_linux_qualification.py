@@ -281,12 +281,24 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaises(q.Error):
             q.sources(root)
 
+    def test_evidence_pins_require_exact_ownership_predecessors(self):
+        q = self.driver()
+        root = self.source(q)
+        self.assertEqual(set(q.EVIDENCE_FILES), {'scripts/stream_durable_diagnostic.py',
+                                                 'scripts/test_stream_durable_diagnostic.py'})
+        q.sources(root)
+        for name in q.EVIDENCE_FILES:
+            for key in ('base_blob', 'blob', 'bytes', 'sha256'):
+                with self.subTest(name=name, key=key), patch.dict(q.OWNERSHIP_FILES[name], {key: 0}):
+                    with self.assertRaisesRegex(q.Error, 'evidence source binding changed'):
+                        q.sources(root)
+
     def test_lifecycle_decoder_package_rejects_source_and_archive_drift(self):
         q = self.driver()
         root, receipt = self.package(q)
         expected = {
-            'scripts/stream_durable_diagnostic.py': 'd5e83115919c8809aa80fa61e27ffa7131de76a20dd1abb4575d236e0bca3534',
-            'scripts/test_stream_durable_diagnostic.py': '99d65df24fa6a67056bcfef18a9ee3c1024a7c9ed1342503929940ad7a52432e',
+            'scripts/stream_durable_diagnostic.py': '5a6dd0dd0fe77437fb2beb360eea8a53a4649f04c8a70e011a25cee6a0f475e0',
+            'scripts/test_stream_durable_diagnostic.py': 'e2bd4d13823d68baf4c92912d744c16c951ab6f686bf880b2b45252851b318b7',
             'scripts/wal_stall_diagnostic.py': '4394d1703e811b108b0100cf2f4aea7de6150042b776d086cfb27f06df89735b',
             'scripts/test_wal_stall_diagnostic.py': '3b8aedc4f2580486ddeea094aa21afe2c4c6d92f61e4cd5b7d34558cd22aea05',
             'scripts/perf_trace_decode.py': '718a0e228ee7a1a6f0fbd18f130b31da937345752a6e4b6e2bd537490ed45143',

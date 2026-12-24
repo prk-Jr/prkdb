@@ -70,6 +70,19 @@ OWNERSHIP_FILES = {
         blob='52e95297955535539c69ad775d178dac616159d9', bytes=25568,
         sha256='3b8aedc4f2580486ddeea094aa21afe2c4c6d92f61e4cd5b7d34558cd22aea05'),
 }
+# Lossless proof retention on top of the ownership package 51380ad.
+EVIDENCE_FILES = {
+    'scripts/stream_durable_diagnostic.py': dict(
+        base_blob='8f234dd71176777cdee74955f4b19d876c63cd07', base_bytes=84724,
+        base_sha256='d5e83115919c8809aa80fa61e27ffa7131de76a20dd1abb4575d236e0bca3534',
+        blob='2a99d3026788a50baf2b97b4eefb12126ef9282e', bytes=87862,
+        sha256='5a6dd0dd0fe77437fb2beb360eea8a53a4649f04c8a70e011a25cee6a0f475e0'),
+    'scripts/test_stream_durable_diagnostic.py': dict(
+        base_blob='82b99857d74e5c447798291865c5189c10067f07', base_bytes=96268,
+        base_sha256='99d65df24fa6a67056bcfef18a9ee3c1024a7c9ed1342503929940ad7a52432e',
+        blob='f09875231a7cee7dd5f566eb3b1625e85ddba5dc', bytes=101770,
+        sha256='e2bd4d13823d68baf4c92912d744c16c951ab6f686bf880b2b45252851b318b7'),
+}
 LAUNCH_MANIFEST = 'scripts/testdata/perf_trace/linux-qualification-launches.json'
 LAUNCH_BASE = 'e4542a1d1e3aac00bc949d99a0442c258a08e348'
 LAUNCH_PATHS = tuple('scripts/' + name + '.py' for name in (
@@ -199,7 +212,13 @@ def sources(repo):
                 require(launch['base_blob'] == base_blob and launch['base_sha256'] == row['sha256'],
                         'launch base binding changed: ' + name)
                 base_blob = launch['blob']
-            if name in OWNERSHIP_FILES:
+            if name in EVIDENCE_FILES:
+                ownership = OWNERSHIP_FILES[name]
+                require(ownership['base_blob'] == base_blob and
+                        EVIDENCE_FILES[name] == dict(files[name], blob=blob, base_blob=ownership['blob'],
+                                                     base_bytes=ownership['bytes'], base_sha256=ownership['sha256']),
+                        'evidence source binding changed: ' + name)
+            elif name in OWNERSHIP_FILES:
                 require(OWNERSHIP_FILES[name] == dict(files[name], blob=blob, base_blob=base_blob),
                         'ownership source binding changed: ' + name)
             elif name in LIFECYCLE_FILES:
