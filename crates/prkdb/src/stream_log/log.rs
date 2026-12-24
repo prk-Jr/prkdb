@@ -290,6 +290,7 @@ impl StreamLog {
             let mut bytes = 0usize;
             let mut next = requested;
             let from_lsn = requested.raw() >> 16;
+            #[allow(clippy::let_underscore_must_use, reason = "Scan errors propagate below. Break and Continue both finish this bounded read.")]
             let _ = inner
                 .wal
                 .scan_from_loc_capped(from_lsn, cap, hint, &mut |loc, kind, payload| {

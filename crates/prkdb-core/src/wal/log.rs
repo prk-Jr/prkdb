@@ -372,6 +372,10 @@ struct Reply(Option<oneshot::Sender<Result<RecordLoc, WalError>>>);
 impl Reply {
     fn answer(mut self, result: Result<RecordLoc, WalError>) {
         if let Some(tx) = self.0.take() {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "The caller may have cancelled its reply receiver"
+            )]
             let _ = tx.send(result);
         }
     }
@@ -380,6 +384,10 @@ impl Reply {
 impl Drop for Reply {
     fn drop(&mut self) {
         if let Some(tx) = self.0.take() {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "The caller may have cancelled its reply receiver"
+            )]
             let _ = tx.send(Err(WalError::Closed));
         }
     }
@@ -808,6 +816,10 @@ impl Wal {
         // load-then-store): otherwise a health check that runs in the gap between the two
         // could see `queued_bytes > 0` with a stale-or-missing timestamp, and a second
         // appender racing this one could clobber the first appender's own stamp.
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "A racing producer already installed the oldest queued timestamp"
+        )]
         let _ = self.shared.oldest_enqueued_ms.compare_exchange(
             0,
             now,
@@ -1612,12 +1624,24 @@ fn answer_poisoned(shared: &Arc<Shared>, req: Request) {
             reply.answer(Err(WalError::Poisoned(reason)));
         }
         Request::Sync { reply } => {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "The caller may have cancelled its reply receiver"
+            )]
             let _ = reply.send(Err(WalError::Poisoned(reason)));
         }
         Request::Roll { reply } => {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "The caller may have cancelled its reply receiver"
+            )]
             let _ = reply.send(Err(WalError::Poisoned(reason)));
         }
         Request::Close { reply } => {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "The caller may have cancelled its reply receiver"
+            )]
             let _ = reply.send(Err(WalError::Poisoned(reason)));
         }
     }
@@ -1684,12 +1708,24 @@ fn writer_body(
                         // shutdown has started; answer it the same way a dropped sender
                         // would (see `Reply`'s drop guard for the Append case).
                         Request::Sync { reply } => {
+                            #[allow(
+                                clippy::let_underscore_must_use,
+                                reason = "The caller may have cancelled its reply receiver"
+                            )]
                             let _ = reply.send(Err(WalError::Closed));
                         }
                         Request::Roll { reply } => {
+                            #[allow(
+                                clippy::let_underscore_must_use,
+                                reason = "The caller may have cancelled its reply receiver"
+                            )]
                             let _ = reply.send(Err(WalError::Closed));
                         }
                         Request::Close { reply } => {
+                            #[allow(
+                                clippy::let_underscore_must_use,
+                                reason = "The caller may have cancelled its reply receiver"
+                            )]
                             let _ = reply.send(Err(WalError::Closed));
                         }
                     }
@@ -1758,6 +1794,10 @@ fn writer_body(
                         InternalHealth::Poisoned(r) => r.clone(),
                         _ => unreachable!(),
                     };
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "The caller may have cancelled its reply receiver"
+                    )]
                     let _ = reply.send(Err(WalError::Poisoned(reason)));
                     *shared.health.write().expect("health lock poisoned") = InternalHealth::Closed;
                     drain_after_poison(shared, rx);
@@ -1788,6 +1828,10 @@ fn writer_body(
                         .store(last_written_lsn, Ordering::Release);
                 }
                 *shared.health.write().expect("health lock poisoned") = InternalHealth::Closed;
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "The caller may have cancelled its reply receiver"
+                )]
                 let _ = reply.send(final_result);
                 // Answer anything that raced in after Close but before the sender was
                 // dropped, so nothing is silently lost.
@@ -1795,12 +1839,24 @@ fn writer_body(
                     match more {
                         Request::Append { reply, .. } => reply.answer(Err(WalError::Closed)),
                         Request::Sync { reply } => {
+                            #[allow(
+                                clippy::let_underscore_must_use,
+                                reason = "The caller may have cancelled its reply receiver"
+                            )]
                             let _ = reply.send(Err(WalError::Closed));
                         }
                         Request::Roll { reply } => {
+                            #[allow(
+                                clippy::let_underscore_must_use,
+                                reason = "The caller may have cancelled its reply receiver"
+                            )]
                             let _ = reply.send(Err(WalError::Closed));
                         }
                         Request::Close { reply } => {
+                            #[allow(
+                                clippy::let_underscore_must_use,
+                                reason = "The caller may have cancelled its reply receiver"
+                            )]
                             let _ = reply.send(Err(WalError::Closed));
                         }
                     }
@@ -1818,6 +1874,10 @@ fn writer_body(
                         }
                         Err(e) => {
                             poison(shared, format!("sync failed: {e}"));
+                            #[allow(
+                                clippy::let_underscore_must_use,
+                                reason = "The caller may have cancelled its reply receiver"
+                            )]
                             let _ =
                                 reply.send(Err(WalError::Poisoned(format!("sync failed: {e}"))));
                             drain_after_poison(shared, rx);
@@ -1825,16 +1885,28 @@ fn writer_body(
                         }
                     }
                 }
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "The caller may have cancelled its reply receiver"
+                )]
                 let _ = reply.send(Ok(shared.durable_lsn.load(Ordering::Acquire)));
             }
             Request::Roll { reply } => {
                 if active.write_pos == SEGMENT_HEADER_LEN {
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "The caller may have cancelled its reply receiver"
+                    )]
                     let _ = reply.send(Ok(None));
                     continue;
                 }
                 if let Err(e) = roll_segment(shared, active, dir, vfs) {
                     let reason = format!("segment roll failed: {e}");
                     poison(shared, reason.clone());
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "The caller may have cancelled its reply receiver"
+                    )]
                     let _ = reply.send(Err(WalError::Poisoned(reason)));
                     drain_after_poison(shared, rx);
                     return;
@@ -1842,6 +1914,10 @@ fn writer_body(
                 // The roll synced every frame written so far (all in the sealed segment)
                 // and raised `durable_lsn` over them: nothing is left unsynced.
                 unsynced_since = None;
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "The caller may have cancelled its reply receiver"
+                )]
                 let _ = reply.send(Ok(Some(active.first_lsn)));
             }
             Request::Append {
@@ -1951,6 +2027,10 @@ fn writer_body(
                             // that appender's own stamp is already in place (its
                             // `compare_exchange` ran first), this one is a harmless no-op.
                             if cleared && shared.queued_bytes.load(Ordering::Acquire) > 0 {
+                                #[allow(
+                                    clippy::let_underscore_must_use,
+                                    reason = "A racing producer already installed the oldest queued timestamp"
+                                )]
                                 let _ = shared.oldest_enqueued_ms.compare_exchange(
                                     0,
                                     now_ms(),

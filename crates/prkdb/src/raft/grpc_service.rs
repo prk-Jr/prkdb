@@ -1,3 +1,8 @@
+#![allow(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_future,
+    reason = "not yet audited for spec §8: phase 4 Raft"
+)]
 use crate::db::PrkDb;
 use crate::raft::rpc::prk_db_service_server::{
     PrkDbService as PrkDbServiceTrait, PrkDbServiceServer,

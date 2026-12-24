@@ -1,3 +1,8 @@
+#![allow(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_future,
+    reason = "not yet audited for spec §8: phase 4 dashboard"
+)]
 //! Lightweight read-only dashboard server you can attach to any `PrkDb` instance.
 //! Shows collections, partitioning, live metrics, logs, and traces.
 use axum::{

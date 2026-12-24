@@ -1,3 +1,8 @@
+#![allow(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_future,
+    reason = "not yet audited for spec §8: phase 3 TXN-02"
+)]
 #![allow(clippy::type_complexity)]
 //! # IndexedStorage - High-Performance Storage with Secondary Indexes
 //!
