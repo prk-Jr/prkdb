@@ -19,7 +19,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 
 | ID | Severity | Phase | Status | Title |
 |---|---|---|---|---|
-| EVT-01 | critical | 2 | open | static OUTBOX_SEQ resets on restart; persisted consumer offsets skip new events |
+| EVT-01 | critical | 2 | fixed | static OUTBOX_SEQ resets on restart; persisted consumer offsets skip new events |
 | RFT-01 | critical | 4 | open | current_term/voted_for start at 0/None and are never persisted; double vote produces two leaders |
 | RFT-02 | critical | 4 | open | Raft log never reloaded; entries stored under a random UUID without index/term |
 | RFT-03 | critical | 4 | open | Commit index computed by ascending sort()/indices[len/2]; wrong majority on even node counts |

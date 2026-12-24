@@ -170,10 +170,18 @@ title = "static OUTBOX_SEQ resets on restart; persisted consumer offsets skip ne
 area = "events"
 severity = "critical"
 phase = 2
-status = "open"
+status = "fixed"
 sources = ["audit-2026-09-23#9"]
-evidence = ["crates/prkdb/src/outbox.rs:118"]
-tripwire = "test:crates/prkdb/tests/tripwires.rs::evt01_outbox_sequence_restarts_per_process_tripwire"
+evidence = ["crates/prkdb/src/outbox.rs:116", "crates/prkdb/src/storage/wal_adapter.rs:998"]
+regression_tests = [
+  "test:crates/prkdb/tests/tripwires.rs::evt01_event_ids_do_not_repeat_across_processes",
+  "test:crates/prkdb/tests/consumer_tests.rs::a_committed_consumer_sees_new_events_after_restart",
+  "test:crates/prkdb/tests/compaction_test.rs::event_ids_survive_compaction_and_reopen",
+  "test:crates/prkdb-verify/tests/power_loss.rs::fast_event_sequence_is_durable_before_ack",
+  "test:crates/prkdb-core/src/wal/log.rs::fast_write_ahead_of_event_does_not_inherit_its_sync_failure",
+  "test:crates/prkdb-core/src/wal/batch.rs::event_idx_is_stored_not_positional",
+]
+changes = ["f875b1ca884cc0acdad418dd439b5a24d8352c75"]
 
 [[finding]]
 id = "EVT-02"
