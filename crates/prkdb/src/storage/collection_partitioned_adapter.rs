@@ -1346,3 +1346,103 @@ mod tests {
         assert_eq!(health.direct_appends_total, 0);
     }
 }
+
+#[cfg(test)]
+mod forwarding_tests {
+    use super::*;
+
+    fn adapter(dir: &std::path::Path) -> CollectionPartitionedAdapter {
+        CollectionPartitionedAdapter::new(WalConfig {
+            log_dir: dir.to_path_buf(),
+            ..WalConfig::test_config()
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn bulk_operations_preserve_order_holes_and_prefix_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(dir.path());
+        let keys = vec![
+            b"member/b".to_vec(),
+            b"absent".to_vec(),
+            b"member/a".to_vec(),
+            b"member/b".to_vec(),
+        ];
+        db.put_many(vec![
+            (keys[0].clone(), vec![7]),
+            (keys[2].clone(), vec![9]),
+            (b"members".to_vec(), vec![8]),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(
+            db.get_many(keys.clone()).await.unwrap(),
+            [Some(vec![7]), None, Some(vec![9]), Some(vec![7])]
+        );
+        assert_eq!(db.count_prefix(b"member/").await.unwrap(), 2);
+        db.delete_many(vec![keys[0].clone(), keys[2].clone()])
+            .await
+            .unwrap();
+        assert_eq!(db.get_many(keys).await.unwrap(), [None, None, None, None]);
+        assert_eq!(db.get(b"members").await.unwrap(), Some(vec![8]));
+    }
+
+    #[tokio::test]
+    async fn checked_collection_feed_filters_records_but_advances_to_the_shared_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(dir.path());
+        let a = db.collection_key("left", b"k").await.unwrap();
+        let b = db.collection_key("right", b"k").await.unwrap();
+        let (_, start) = db
+            .get_changes_checked(ChangeCursor::default())
+            .await
+            .unwrap();
+        db.put(&a, b"one").await.unwrap();
+        db.put(&b, b"two").await.unwrap();
+        let (all, end) = db.changes_in_collection_checked("", start).await.unwrap();
+        assert_eq!(
+            all.iter().map(|c| c.key()).collect::<Vec<_>>(),
+            [a.as_slice(), b.as_slice()]
+        );
+        assert!(end.lsn > start.lsn);
+        let (left, next) = db
+            .changes_in_collection_checked("left", start)
+            .await
+            .unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].key(), a.as_slice());
+        assert_eq!(next, end);
+        let (missing, next) = db
+            .changes_in_collection_checked("missing", start)
+            .await
+            .unwrap();
+        assert!(missing.is_empty());
+        assert_eq!(next, end);
+    }
+
+    #[tokio::test]
+    async fn size_gauge_accumulates_only_writes_in_the_catalog_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(dir.path());
+        let name = "size_gauge_scope";
+        db.put_to_collection(name, b"a", b"123").await.unwrap();
+        db.put_to_collection(name, b"b", b"45678").await.unwrap();
+        let id = db.catalog.lookup(name).await.unwrap().unwrap();
+        let foreign = encode_key(b"other", id, b"k").unwrap();
+        assert_eq!(db.collection_of(&foreign).await, None);
+        assert_eq!(
+            db.collection_sizes
+                .get(name)
+                .unwrap()
+                .load(Ordering::Relaxed),
+            8
+        );
+        assert_eq!(
+            crate::prometheus_metrics::COLLECTION_SIZE_BYTES
+                .with_label_values(&["local", name])
+                .get(),
+            8.0
+        );
+    }
+}

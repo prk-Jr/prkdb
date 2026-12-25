@@ -711,3 +711,160 @@ async fn fast_event_sequence_is_durable_before_ack() {
     assert_eq!(db.outbox_list().await.unwrap().len(), 2);
     assert!(db.event_append("users:0", b"third").await.unwrap() > next);
 }
+
+const TEARS: [Tear; 4] = [Tear::None, Tear::Prefix, Tear::ZeroTail, Tear::Garbage];
+
+/// EVT-01 (Task 2.21): an event sequence is never issued twice after every event was
+/// drained, the sealed segments holding the events and their removals were compacted,
+/// and the power was cut with unsynced Fast writes in flight. Every later event, across a
+/// further clean reopen too, gets a sequence above everything ever published, so a
+/// sequence that restarts per process or per open is caught.
+///
+/// Scope: live writes after the events (the filler and the active segment) still survive
+/// above them, so this does not exercise a log in which no frame above the events
+/// survives. The public API cannot produce one (the active segment always keeps the newest
+/// frames), so a next-LSN rule that relied on surviving frames alone is not tested here.
+#[tokio::test(flavor = "multi_thread")]
+async fn event_ids_never_repeat_after_drain_compact_and_power_loss() {
+    for mode in [SyncMode::Durable, SyncMode::Fast] {
+        for (fault, tear) in TEARS.into_iter().enumerate() {
+            let fs = fresh();
+            let db = open(&fs, mode);
+            let mut published = Vec::new();
+            for i in 0..20u32 {
+                let key = format!("k{i}");
+                published.push(
+                    db.put_with_event(key.as_bytes(), &[0u8; 512], "s:0", &i.to_le_bytes())
+                        .await
+                        .unwrap(),
+                );
+            }
+            let high = *published.iter().max().unwrap();
+            for (id, _) in db.outbox_list().await.unwrap() {
+                db.outbox_remove(&id).await.unwrap();
+            }
+            assert!(db.outbox_list().await.unwrap().is_empty());
+            for _ in 0..40 {
+                db.put(b"filler", &[1u8; 512]).await.unwrap(); // seal the event segments
+            }
+            db.flush().await.unwrap();
+            let report = db.compact().await.unwrap();
+            assert!(report.segments_rewritten > 0, "{mode:?}: {report:?}");
+            db.put(b"tail", b"unsynced in Fast").await.unwrap();
+            fs.power_loss(&mut ChaCha8Rng::seed_from_u64(fault as u64), tear);
+            drop(db);
+
+            let db = open(&fs, mode);
+            assert!(
+                db.outbox_list().await.unwrap().is_empty(),
+                "{mode:?} {tear:?}: drained events came back"
+            );
+            let next = db.event_append("s:0", b"after").await.unwrap();
+            assert!(
+                next > high,
+                "{mode:?} {tear:?}: {next:?} reissued at or below {high:?}"
+            );
+            drop(db);
+            let db = open(&fs, mode);
+            let again = db.event_append("s:0", b"again").await.unwrap();
+            assert!(again > next, "{mode:?} {tear:?}: {again:?} after {next:?}");
+        }
+    }
+}
+
+/// EVT-01 (Task 2.21): a checkpoint followed by more events and a power cut neither
+/// loses an acknowledged event nor lets a later one reuse a published sequence.
+#[tokio::test(flavor = "multi_thread")]
+async fn event_id_after_checkpoint_and_power_loss_exceeds_published() {
+    for mode in [SyncMode::Durable, SyncMode::Fast] {
+        for (fault, tear) in TEARS.into_iter().enumerate() {
+            let fs = fresh();
+            let db = open(&fs, mode);
+            let mut published = BTreeMap::new();
+            for i in 0..5u32 {
+                let seq = db.event_append("s:0", &i.to_le_bytes()).await.unwrap();
+                published.insert(format!("s:0:{seq}"), i.to_le_bytes().to_vec());
+            }
+            db.save_checkpoint_async().await.unwrap();
+            for i in 5..10u32 {
+                let seq = db
+                    .put_with_event(format!("k{i}").as_bytes(), b"v", "s:0", &i.to_le_bytes())
+                    .await
+                    .unwrap();
+                published.insert(format!("s:0:{seq}"), i.to_le_bytes().to_vec());
+            }
+            db.put(b"tail", b"unsynced in Fast").await.unwrap();
+            fs.power_loss(&mut ChaCha8Rng::seed_from_u64(fault as u64), tear);
+            drop(db);
+
+            let db = open(&fs, mode);
+            let survived: BTreeMap<_, _> = db.outbox_list().await.unwrap().into_iter().collect();
+            assert_eq!(
+                survived, published,
+                "{mode:?} {tear:?}: acknowledged events changed"
+            );
+            let next = db.event_append("s:0", b"after").await.unwrap();
+            let high = survived
+                .keys()
+                .map(|id| id.rsplit_once(':').unwrap().1.parse::<u64>().unwrap())
+                .max()
+                .unwrap();
+            assert!(
+                next.raw() > high,
+                "{mode:?} {tear:?}: {next:?} at or below {high}"
+            );
+        }
+    }
+}
+
+/// Task 2.21's model rule, end to end: an acknowledged event makes every write
+/// acknowledged before it durable, in Fast mode too, whatever the tear. A write after the
+/// event is still in Fast mode's loss window (a clean cut loses it).
+#[tokio::test(flavor = "multi_thread")]
+async fn fast_event_ack_makes_earlier_writes_durable() {
+    for mode in [SyncMode::Durable, SyncMode::Fast] {
+        for (fault, tear) in TEARS.into_iter().enumerate() {
+            let fs = fresh();
+            let db = open(&fs, mode);
+            for key in [b"a", b"b", b"c"] {
+                db.put(key, b"before").await.unwrap();
+            }
+            db.delete(b"b").await.unwrap();
+            db.put_with_event(b"e", b"event", "s:0", b"payload")
+                .await
+                .unwrap();
+            db.put(b"d", b"after").await.unwrap();
+            fs.power_loss(&mut ChaCha8Rng::seed_from_u64(fault as u64), tear);
+            drop(db);
+
+            let db = open(&fs, mode);
+            assert_eq!(
+                db.get(b"a").await.unwrap(),
+                Some(b"before".to_vec()),
+                "{mode:?} {tear:?}"
+            );
+            assert_eq!(db.get(b"b").await.unwrap(), None, "{mode:?} {tear:?}");
+            assert_eq!(
+                db.get(b"c").await.unwrap(),
+                Some(b"before".to_vec()),
+                "{mode:?} {tear:?}"
+            );
+            assert_eq!(
+                db.get(b"e").await.unwrap(),
+                Some(b"event".to_vec()),
+                "{mode:?} {tear:?}"
+            );
+            assert_eq!(
+                db.outbox_list().await.unwrap().len(),
+                1,
+                "{mode:?} {tear:?}"
+            );
+            let d = db.get(b"d").await.unwrap();
+            match (mode, tear) {
+                (SyncMode::Durable, _) => assert_eq!(d, Some(b"after".to_vec())),
+                (SyncMode::Fast, Tear::None) => assert_eq!(d, None, "unsynced Fast write kept"),
+                _ => {}
+            }
+        }
+    }
+}

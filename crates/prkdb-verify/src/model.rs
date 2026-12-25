@@ -145,9 +145,281 @@ impl Model {
     }
 }
 
+/// An event-stream observation the harness rejects (Task 2.21). Every variant names
+/// the sequence (or row) it is about, so a report says which event went wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventFault {
+    /// A row of the harness's stream whose id does not end in a 20-digit sequence.
+    MalformedId { id: String },
+    /// The same id listed twice in one observation.
+    DuplicateRow { seq: u64 },
+    /// A published, undrained event is gone.
+    Missing { seq: u64 },
+    /// A row the harness never saw published (or one it drained) is present.
+    Extra { seq: u64 },
+    /// A published event's stored bytes changed.
+    ChangedPayload {
+        seq: u64,
+        expected: Vec<u8>,
+        actual: Vec<u8>,
+    },
+    /// A newly published sequence is not above every sequence ever published.
+    NotIncreasing { seq: u64, high_water: u64 },
+    /// An acknowledged emit added this many rows to the stream instead of one.
+    NewRows { count: usize },
+    /// An emit's event overwrote the published row `seq`: its id was issued again.
+    Reused { seq: u64 },
+    /// The emitted event's stored bytes are not the expected serialization.
+    WrongPayload {
+        seq: u64,
+        expected: Vec<u8>,
+        actual: Vec<u8>,
+    },
+    /// The id the write API returned is not the row that appeared.
+    AckMismatch { returned: u64, observed: u64 },
+    /// The record an acknowledged emit wrote does not read back.
+    DataMissing {
+        key: Key,
+        expected: Value,
+        actual: Option<Value>,
+    },
+    /// The emitted record and its event are not in one WAL frame.
+    SplitFrame { seq: u64 },
+    /// Events were published, but the SUT can no longer list its stream.
+    Unobservable,
+}
+
+/// The rows of `stream` among an outbox listing `rows` (ids `<stream>:<seq>`), in listing
+/// order. A row belongs to `stream` only when everything before the id's last `:` equals
+/// `stream` exactly, so `harness_events:01` is never mistaken for `harness_events:0`. The
+/// sequence must be exactly 20 ASCII digits (`EventSeq`'s `Display`). A repeated id is
+/// rejected before any map is built, so a duplicate cannot be collapsed away.
+pub fn stream_rows(
+    rows: &[(String, Vec<u8>)],
+    stream: &str,
+) -> Result<Vec<(u64, Vec<u8>)>, EventFault> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for (id, payload) in rows {
+        let Some((name, suffix)) = id.rsplit_once(':') else {
+            continue;
+        };
+        if name != stream {
+            continue;
+        }
+        let malformed = || EventFault::MalformedId { id: id.clone() };
+        if suffix.len() != 20 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(malformed());
+        }
+        let seq: u64 = suffix.parse().map_err(|_| malformed())?;
+        if !seen.insert(seq) {
+            return Err(EventFault::DuplicateRow { seq });
+        }
+        out.push((seq, payload.clone()));
+    }
+    Ok(out)
+}
+
+/// What the harness itself saw published on its event stream, kept outside the SUT
+/// across restarts, power losses, checkpoints and compactions (Task 2.21).
+///
+/// Every acknowledged event is durable in both modes (EVT-01, `f875b1c`), so the stream
+/// must always list exactly the published events minus those the harness drained, each
+/// with the bytes first observed. The high-water mark never decreases, also when the
+/// events holding it are drained: a sequence at or below it is never published again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventHistory {
+    published: BTreeMap<u64, Vec<u8>>,
+    drained: BTreeSet<u64>,
+    high_water: Option<u64>,
+}
+
+impl EventHistory {
+    /// The largest sequence ever published.
+    pub fn high_water(&self) -> Option<u64> {
+        self.high_water
+    }
+
+    /// The bytes first observed for published, undrained `seq`.
+    pub fn live_payload(&self, seq: u64) -> Option<&Vec<u8>> {
+        self.published
+            .get(&seq)
+            .filter(|_| !self.drained.contains(&seq))
+    }
+
+    /// Number of events ever published, drained ones included.
+    pub fn published(&self) -> usize {
+        self.published.len()
+    }
+
+    /// Records a newly observed event. Refuses a sequence that is not above every
+    /// sequence ever published, which also refuses any reuse.
+    pub fn publish(&mut self, seq: u64, payload: Vec<u8>) -> Result<(), EventFault> {
+        if let Some(high_water) = self.high_water.filter(|&h| seq <= h) {
+            return Err(EventFault::NotIncreasing { seq, high_water });
+        }
+        self.published.insert(seq, payload);
+        self.high_water = Some(seq);
+        Ok(())
+    }
+
+    /// The harness removed `seq` itself: it may be absent from now on, and must never
+    /// come back. The high-water mark keeps it.
+    pub fn drain(&mut self, seq: u64) {
+        self.drained.insert(seq);
+    }
+
+    /// Compares one observation of the stream (from [`stream_rows`]) with the history:
+    /// every published, undrained event present with its first bytes, and nothing else.
+    pub fn check(&self, observed: &[(u64, Vec<u8>)]) -> Result<(), EventFault> {
+        let mut by_seq = BTreeMap::new();
+        for (seq, payload) in observed {
+            if by_seq.insert(*seq, payload).is_some() {
+                return Err(EventFault::DuplicateRow { seq: *seq });
+            }
+        }
+        for (seq, expected) in &self.published {
+            if self.drained.contains(seq) {
+                continue;
+            }
+            match by_seq.get(seq) {
+                None => return Err(EventFault::Missing { seq: *seq }),
+                Some(actual) if *actual != expected => {
+                    return Err(EventFault::ChangedPayload {
+                        seq: *seq,
+                        expected: expected.clone(),
+                        actual: (*actual).clone(),
+                    })
+                }
+                Some(_) => {}
+            }
+        }
+        match by_seq
+            .keys()
+            .find(|seq| !self.published.contains_key(seq) || self.drained.contains(seq))
+        {
+            Some(seq) => Err(EventFault::Extra { seq: *seq }),
+            None => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row(stream: &str, seq: u64, payload: &[u8]) -> (String, Vec<u8>) {
+        (format!("{stream}:{seq:020}"), payload.to_vec())
+    }
+
+    #[test]
+    fn stream_rows_filter_the_exact_stream() {
+        let rows = vec![
+            row("harness_events:0", 5, b"a"),
+            row("harness_events:01", 6, b"loose prefix"),
+            row("harness_b:0", 7, b"unrelated"),
+            ("no-separator".to_string(), b"x".to_vec()),
+            row("harness_events:0", 3, b"b"),
+        ];
+        assert_eq!(
+            stream_rows(&rows, "harness_events:0").unwrap(),
+            vec![(5, b"a".to_vec()), (3, b"b".to_vec())],
+            "listing order is kept, not sorted"
+        );
+    }
+
+    #[test]
+    fn stream_rows_reject_malformed_and_duplicate_ids() {
+        let short = vec![("harness_events:0:12".to_string(), vec![])];
+        assert!(matches!(
+            stream_rows(&short, "harness_events:0"),
+            Err(EventFault::MalformedId { .. })
+        ));
+        let sign = vec![("harness_events:0:+0000000000000000001".to_string(), vec![])];
+        assert!(matches!(
+            stream_rows(&sign, "harness_events:0"),
+            Err(EventFault::MalformedId { .. })
+        ));
+        let twice = vec![
+            row("harness_events:0", 9, b"a"),
+            row("harness_events:0", 9, b"b"),
+        ];
+        assert_eq!(
+            stream_rows(&twice, "harness_events:0"),
+            Err(EventFault::DuplicateRow { seq: 9 })
+        );
+    }
+
+    #[test]
+    fn history_requires_strictly_increasing_sequences() {
+        let mut h = EventHistory::default();
+        h.publish(10, b"a".to_vec()).unwrap();
+        assert_eq!(
+            h.publish(10, b"b".to_vec()),
+            Err(EventFault::NotIncreasing {
+                seq: 10,
+                high_water: 10
+            })
+        );
+        assert_eq!(
+            h.publish(4, b"b".to_vec()),
+            Err(EventFault::NotIncreasing {
+                seq: 4,
+                high_water: 10
+            })
+        );
+        h.publish(11, b"b".to_vec()).unwrap();
+        assert_eq!(h.high_water(), Some(11));
+    }
+
+    #[test]
+    fn history_check_reports_missing_extra_and_changed_rows() {
+        let mut h = EventHistory::default();
+        h.publish(1, b"a".to_vec()).unwrap();
+        h.publish(2, b"b".to_vec()).unwrap();
+        let both = vec![(2, b"b".to_vec()), (1, b"a".to_vec())];
+        assert_eq!(h.check(&both), Ok(()), "order does not matter");
+        assert_eq!(
+            h.check(&[(1, b"a".to_vec())]),
+            Err(EventFault::Missing { seq: 2 })
+        );
+        assert_eq!(
+            h.check(&[(1, b"a".to_vec()), (2, b"b".to_vec()), (3, b"c".to_vec())]),
+            Err(EventFault::Extra { seq: 3 })
+        );
+        assert!(matches!(
+            h.check(&[(1, b"a".to_vec()), (2, b"B".to_vec())]),
+            Err(EventFault::ChangedPayload { seq: 2, .. })
+        ));
+        // Same payload, changed id: the old id is missing.
+        assert_eq!(
+            h.check(&[(1, b"a".to_vec()), (5, b"b".to_vec())]),
+            Err(EventFault::Missing { seq: 2 })
+        );
+    }
+
+    #[test]
+    fn drained_events_may_go_but_never_return_and_keep_the_high_water() {
+        let mut h = EventHistory::default();
+        h.publish(1, b"a".to_vec()).unwrap();
+        h.publish(2, b"b".to_vec()).unwrap();
+        h.drain(2);
+        assert_eq!(h.check(&[(1, b"a".to_vec())]), Ok(()));
+        assert_eq!(
+            h.check(&[(1, b"a".to_vec()), (2, b"b".to_vec())]),
+            Err(EventFault::Extra { seq: 2 }),
+            "a drained event that reappears is an extra row"
+        );
+        assert_eq!(
+            h.publish(2, b"c".to_vec()),
+            Err(EventFault::NotIncreasing {
+                seq: 2,
+                high_water: 2
+            }),
+            "draining the newest event must not lower the high-water mark"
+        );
+        assert_eq!(h.published(), 2);
+    }
 
     #[test]
     fn put_overwrite_delete() {

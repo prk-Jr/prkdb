@@ -324,43 +324,124 @@ impl RecoveryManager {
         ))
     }
 
-    /// Create a backup of the current WAL state
+    /// Back up a closed, single WAL directory into an empty destination.
+    ///
+    /// A live writer (including compaction) owns the source lock and causes
+    /// this operation to fail. On failure discard the incomplete destination.
+    /// The copy is durable once all files and directory entries are synced.
     #[instrument(skip(self), fields(backup_dir = %backup_dir.display()))]
     pub async fn create_backup(&self, backup_dir: PathBuf) -> Result<(), StorageError> {
-        info!("Creating WAL backup");
-
-        // Create backup directory if it doesn't exist
-        std::fs::create_dir_all(&backup_dir)
-            .map_err(|e| StorageError::Internal(format!("Failed to create backup dir: {}", e)))?;
-
-        // Copy all log files to backup directory
-        let entries = std::fs::read_dir(&self.log_dir)
-            .map_err(|e| StorageError::Internal(format!("Failed to read log dir: {}", e)))?;
-
-        let mut file_count = 0;
-        for entry in entries {
-            let entry = entry
-                .map_err(|e| StorageError::Internal(format!("Failed to read entry: {}", e)))?;
-            let path = entry.path();
-
-            // The lock file is not data, and Windows refuses reads of a locked file.
-            if path.is_file() && !path.ends_with(super::lock::LOCK_FILE) {
-                let filename = path
-                    .file_name()
-                    .ok_or_else(|| StorageError::Internal("Invalid filename".to_string()))?;
-                let backup_path = backup_dir.join(filename);
-
-                std::fs::copy(&path, &backup_path)
-                    .map_err(|e| StorageError::Internal(format!("Failed to copy file: {}", e)))?;
-                file_count += 1;
-            }
+        use super::format::FORMAT_FILE;
+        use super::lock::{lock_data_dir, LOCK_FILE};
+        let fs = self.vfs.as_ref();
+        let source = &self.log_dir;
+        let io = |path: &Path, e: std::io::Error| {
+            StorageError::Internal(format!("backup {}: {e}", path.display()))
+        };
+        if source
+            .components()
+            .chain(backup_dir.components())
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(StorageError::Validation(
+                "backup paths cannot contain parent traversal".into(),
+            ));
         }
-
-        info!(
-            "WAL backup created successfully. Copied {} files",
-            file_count
-        );
-        Ok(())
+        let src = fs.directory_identity(source).map_err(|e| io(source, e))?;
+        let dst = fs
+            .directory_identity(&backup_dir)
+            .map_err(|e| io(&backup_dir, e))?;
+        if src.is_absolute() != dst.is_absolute() || dst.starts_with(&src) || src.starts_with(&dst)
+        {
+            return Err(StorageError::Validation(
+                "backup and source must be separate directories".into(),
+            ));
+        }
+        let _source_lock = lock_data_dir(fs, source)?;
+        let marker = super::format::read_format_with(fs, source)?
+            .ok_or_else(|| StorageError::Validation("missing backup source FORMAT".into()))?;
+        super::format::check_format_kind(fs, source, marker.kind)?;
+        let mut files = fs.read_dir(source).map_err(|e| io(source, e))?;
+        files.retain(|p| !p.ends_with(LOCK_FILE));
+        if !files.iter().any(|p| p.ends_with(FORMAT_FILE))
+            || !files.iter().any(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .and_then(parse_segment_file_name)
+                    .is_some()
+            })
+        {
+            return Err(StorageError::Validation(
+                "backup requires a formatted single WAL directory".into(),
+            ));
+        }
+        prkdb_core::vfs::create_dir_all_durable(fs, &backup_dir).map_err(|e| io(&backup_dir, e))?;
+        // The caller's path may cross a symlink. Persist the directory
+        // entries above its target as well as the link's own ancestry.
+        if dst != backup_dir {
+            prkdb_core::vfs::create_dir_all_durable(fs, &dst).map_err(|e| io(&dst, e))?;
+        }
+        let _destination_lock = lock_data_dir(fs, &backup_dir)?;
+        if fs
+            .read_dir(&backup_dir)
+            .map_err(|e| io(&backup_dir, e))?
+            .iter()
+            .any(|p| !p.ends_with(LOCK_FILE))
+        {
+            return Err(StorageError::Validation(
+                "backup destination is not empty".into(),
+            ));
+        }
+        // Publish FORMAT only after every data file and its name are durable.
+        let snapshots = checkpoint::checkpoint_dir(source);
+        let copies = checkpoint::checkpoint_dir(&backup_dir);
+        let has_snapshots = files.contains(&snapshots);
+        if has_snapshots {
+            files.retain(|p| p != &snapshots);
+            fs.create_dir_all(&copies).map_err(|e| io(&copies, e))?;
+            files.extend(fs.read_dir(&snapshots).map_err(|e| io(&snapshots, e))?);
+        }
+        let marker = source.join(FORMAT_FILE);
+        files.sort_by_key(|p| p == &marker);
+        let mut buffer = vec![0; 64 * 1024];
+        for path in files {
+            let name = path
+                .file_name()
+                .ok_or_else(|| StorageError::Validation("missing backup file name".into()))?;
+            if path == marker {
+                if has_snapshots {
+                    fs.sync_dir(&copies).map_err(|e| io(&copies, e))?;
+                }
+                fs.sync_dir(&backup_dir).map_err(|e| io(&backup_dir, e))?;
+            }
+            let dest = if path.parent() == Some(snapshots.as_path()) {
+                copies.join(name)
+            } else {
+                backup_dir.join(name)
+            };
+            let input = fs.open(&path, OpenMode::Read).map_err(|e| io(&path, e))?;
+            let len = input.len().map_err(|e| io(&path, e))?;
+            let output = fs.create(&dest).map_err(|e| io(&dest, e))?;
+            let mut offset = 0;
+            while offset < len {
+                let size = (len - offset).min(buffer.len() as u64) as usize;
+                let n = input
+                    .read_at(offset, &mut buffer[..size])
+                    .map_err(|e| io(&path, e))?;
+                if n == 0 {
+                    return Err(StorageError::Corruption(format!(
+                        "unexpected EOF copying {} at {offset}",
+                        path.display()
+                    )));
+                }
+                output
+                    .write_at(offset, &buffer[..n])
+                    .map_err(|e| io(&dest, e))?;
+                offset += n as u64;
+            }
+            output.sync_data().map_err(|e| io(&dest, e))?;
+        }
+        fs.sync_dir(&backup_dir).map_err(|e| io(&backup_dir, e))
     }
 }
 

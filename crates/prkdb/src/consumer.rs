@@ -433,6 +433,17 @@ where
         Ok(Offset::from_value(next))
     }
 
+    async fn commit_checked(&mut self) -> Result<(), Error> {
+        if !self.commit().await?.is_success() {
+            return Err(prkdb_types::error::ConsumerError::CommitFailed(format!(
+                "could not persist every offset for group {}",
+                self.config.group_id
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
     async fn should_auto_commit(&self) -> bool {
         self.config.auto_commit
             && self.last_commit_time.elapsed() >= self.config.auto_commit_interval
@@ -446,6 +457,11 @@ where
     C::Id: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
     async fn poll(&mut self) -> Result<Vec<ConsumerRecord<C>>, Error> {
+        // Commit only positions from previous deliveries. On failure this
+        // poll must not advance past records the caller has never received.
+        if self.should_auto_commit().await {
+            self.commit_checked().await?;
+        }
         let collection_name: &str = &C::persisted_name();
         let entries = self.db.storage.outbox_list().await?;
 
@@ -586,11 +602,6 @@ where
             "Polled events from assigned partitions"
         );
 
-        // Auto-commit if enabled and interval elapsed, regardless of whether new records were returned
-        if self.should_auto_commit().await {
-            let _ = self.commit().await;
-        }
-
         Ok(all_records)
     }
 
@@ -627,9 +638,8 @@ where
             }
         }
 
-        self.last_commit_time = Instant::now();
-
         if all_success {
+            self.last_commit_time = Instant::now();
             // Return the highest offset as the committed offset
             let max_offset = self
                 .partition_offsets
@@ -744,8 +754,8 @@ where
     }
 
     async fn close(&mut self) -> Result<(), Error> {
-        // Final commit
-        self.commit().await?;
+        // Always release the assignment, even if persistence fails.
+        let committed = self.commit_checked().await;
 
         // Trigger dynamic rebalancing by removing this consumer from the group
         if let Some((num_partitions, _partitioner)) = self.db.get_partitioning::<C>() {
@@ -780,7 +790,7 @@ where
             consumer_id = ?self.config.consumer_id,
             "Consumer closed"
         );
-        Ok(())
+        committed
     }
 }
 
@@ -1146,5 +1156,49 @@ mod tests {
 
         let consumer = PrkConsumer::<TestItem>::new(db, config).await.unwrap();
         assert_eq!(consumer.position(), Offset::zero());
+    }
+
+    struct RejectOffsets;
+    #[async_trait]
+    impl OffsetStore for RejectOffsets {
+        async fn get_offset(&self, _: &str, _: &str, _: u32) -> Result<Option<Offset>, Error> {
+            Ok(None)
+        }
+        async fn save_offset(&self, _: &str, _: &str, _: u32, _: Offset) -> Result<(), Error> {
+            Err(Error::from("injected offset failure"))
+        }
+        async fn list_groups(&self) -> Result<Vec<ConsumerGroupId>, Error> {
+            unreachable!()
+        }
+        async fn get_group_offsets(&self, _: &str) -> Result<DashMap<String, Offset>, Error> {
+            unreachable!()
+        }
+        async fn delete_group(&self, _: &str) -> Result<(), Error> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_automatic_and_final_commits_reach_the_caller() {
+        let db = PrkDb::builder()
+            .with_storage(InMemoryAdapter::new())
+            .register_collection::<TestItem>()
+            .build()
+            .unwrap();
+        let cfg = ConsumerConfig {
+            group_id: "reject".into(),
+            auto_commit: true,
+            auto_commit_interval: std::time::Duration::ZERO,
+            auto_offset_reset: AutoOffsetReset::Earliest,
+            ..Default::default()
+        };
+        let mut c = PrkConsumer::<TestItem>::new(db, cfg).await.unwrap();
+        c.offset_store = Arc::new(RejectOffsets);
+        let poll = c.poll().await;
+        let close = c.close().await;
+        assert!(
+            poll.is_err() && close.is_err(),
+            "poll={poll:?}, close={close:?}"
+        );
     }
 }

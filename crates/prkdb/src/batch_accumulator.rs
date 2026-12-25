@@ -108,7 +108,7 @@ impl Flushes {
 
 /// The bincode-encoded size of `item`, counted without allocating the encoding. `add_put`
 /// charges this many bytes of the buffer budget per item.
-pub(crate) fn item_size<T: Serialize>(item: &T) -> usize {
+pub(crate) fn item_size<T: Serialize>(item: &T) -> BatchResult<usize> {
     struct Counter(usize);
     impl bincode::enc::write::Writer for Counter {
         fn write(&mut self, bytes: &[u8]) -> Result<(), bincode::error::EncodeError> {
@@ -117,10 +117,9 @@ pub(crate) fn item_size<T: Serialize>(item: &T) -> usize {
         }
     }
     let mut counter = Counter(0);
-    // An item that cannot be encoded will fail in the executor, where the error is reported;
-    // here it is charged what was counted before the failure.
-    let _ = bincode::serde::encode_into_writer(item, &mut counter, bincode::config::standard());
-    counter.0
+    bincode::serde::encode_into_writer(item, &mut counter, bincode::config::standard())
+        .map_err(|e| StorageError::Serialization(e.to_string()))?;
+    Ok(counter.0)
 }
 
 /// Accumulates operations and executes them in batches.
@@ -197,7 +196,7 @@ impl<C: Collection> BatchAccumulator<C> {
     /// Buffer a PUT. Returns once the item is queued, not once it is written; waits while
     /// the queued items already hold `max_buffer_bytes`. Write failures surface in `flush`.
     pub async fn add_put(&self, item: C) -> BatchResult<()> {
-        let permits = item_size(&item).min(self.max_permits) as u32;
+        let permits = item_size(&item)?.min(self.max_permits) as u32;
         // Fast path while the buffer has room; otherwise wait for the worker to drain it.
         let permit = match Arc::clone(&self.budget).try_acquire_many_owned(permits) {
             Ok(permit) => permit,
@@ -513,7 +512,7 @@ mod tests {
             id: "x".repeat(100),
             value: 0,
         };
-        let size = item_size(&big()); // the same counting-sink size add_put uses, ~102 bytes
+        let size = item_size(&big()).unwrap(); // the same counting-sink size add_put uses, ~102 bytes
         let acc = Arc::new(BatchAccumulator::new(
             // Room for exactly two queued items, not three.
             BatchConfig {

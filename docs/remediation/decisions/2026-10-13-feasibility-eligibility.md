@@ -79,7 +79,7 @@ not a new architectural verdict or permission to ship.
 
 The tracked requirements template cannot contain its own clean commit SHA. The
 maintainer approved a separate Git-ignored run artifact on 2026-10-13. Select it
-explicitly with --run-manifest .agents/verification/<run>/run.toml. It contains the
+explicitly with `--run-manifest .agents/verification/<run>/run.toml`. It contains the
 full schema1 values plus template_sha256, which must equal the SHA256 of the fixed
 tracked template blob at exact observed HEAD. Its source_sha must equal that HEAD.
 The checker validates the tracked template independently and refuses dirty template

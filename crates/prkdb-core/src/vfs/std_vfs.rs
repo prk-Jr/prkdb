@@ -165,15 +165,27 @@ impl ProcessLocks {
         if let Some(observer) = ACQUIRE_OBSERVER.with(|slot| slot.borrow().clone()) {
             match PROCESS_LOCKS.try_lock() {
                 Ok(table) => {
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "The test observer may already have finished"
+                    )]
                     let _ = observer.send(AcquireObservation::Acquired);
                     return table;
                 }
                 Err(std::sync::TryLockError::Poisoned(error)) => {
                     let table = error.into_inner();
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "The test observer may already have finished"
+                    )]
                     let _ = observer.send(AcquireObservation::Acquired);
                     return table;
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "The test observer may already have finished"
+                    )]
                     let _ = observer.send(AcquireObservation::Contended);
                 }
             }
@@ -219,6 +231,23 @@ fn held(path: &Path) -> io::Error {
 }
 
 impl Vfs for StdVfs {
+    fn directory_identity(&self, path: &Path) -> io::Result<PathBuf> {
+        let absolute = std::path::absolute(path)?;
+        for ancestor in absolute.ancestors() {
+            match fs::canonicalize(ancestor) {
+                Ok(base) => {
+                    return Ok(base.join(absolute.strip_prefix(ancestor).map_err(io::Error::other)?))
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no existing ancestor",
+        ))
+    }
+
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Arc<dyn VfsFile>> {
         let file = match mode {
             OpenMode::Read => OpenOptions::new().read(true).open(path)?,
@@ -300,6 +329,10 @@ fn lock_file(path: &Path) -> io::Result<StdLock> {
     // "unknown".
     let pid = format!("{}\n", std::process::id());
     if file.set_len(0).is_ok() {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "The PID is diagnostic only and the OS lock already protects the directory"
+        )]
         let _ = io::Write::write_all(&mut &file, pid.as_bytes());
     }
     Ok(StdLock {

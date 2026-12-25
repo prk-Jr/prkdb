@@ -1,3 +1,8 @@
+#![allow(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_future,
+    reason = "not yet audited for spec §8: phase 3 TTL-01"
+)]
 //! TTL (Time-To-Live) support for PrkDB
 //!
 //! This module provides automatic record expiration. Records can be set to

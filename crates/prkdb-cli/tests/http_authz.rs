@@ -3,36 +3,61 @@
 //! Regression guard for the HTTP half of spec S-01, where `PUT /collections/:name/data`
 //! and `DELETE /collections/:name/data/:id` were reachable with no credential at all.
 
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
+
+#[path = "common/server.rs"]
+pub mod server;
+use server::ServerProcess;
 
 const BOOTSTRAP: &str = "test-bootstrap-credential";
 
-/// A `prkdb-cli serve` child, killed on drop.
 struct Server {
-    child: Child,
+    _process: ServerProcess,
     base: String,
 }
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+fn authz_command(dir: &std::path::Path) -> Command {
+    // ServerProcess::command enables anonymous access, which would invalidate
+    // the default-deny tests. Only the explicit escape-hatch case may opt in.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_prkdb-cli"));
+    cmd.arg("--database")
+        .arg(dir)
+        .args([
+            "--format",
+            "json",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--grpc-port",
+            "0",
+        ])
+        .env_remove("PRKDB_BOOTSTRAP_TOKEN")
+        .env_remove("PRKDB_ADMIN_TOKEN")
+        .env_remove("PRKDB_WS_TOKEN")
+        .env_remove("PRKDB_CLUSTER_SECRET")
+        .env_remove("PRKDB_ADVERTISED_GRPC_ADDR")
+        .env_remove("PRKDB_ADVERTISED_HTTP_ADDR")
+        .env_remove("PRKDB_PEER_ADVERTISED_GRPC_ADDRS")
+        .env_remove("PRKDB_PEER_HTTP_ADDRS")
+        .env_remove("RUST_LOG");
+    cmd
+}
+
+#[test]
+fn authz_fixture_uses_server_owned_ports_and_defaults_to_protected() {
+    let cmd = authz_command(std::path::Path::new("db"));
+    let args: Vec<_> = cmd.get_args().collect();
+    for flag in ["--port", "--grpc-port"] {
+        let index = args.iter().position(|arg| *arg == flag).unwrap();
+        assert_eq!(args[index + 1], "0");
     }
+    assert!(!args.iter().any(|arg| *arg == "--allow-anonymous"));
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("binding an ephemeral port cannot fail")
-        .local_addr()
-        .expect("a bound listener has an address")
-        .port()
-}
-
-/// Start a server, optionally with a bootstrap credential.
-///
-/// Returns `None` when the process exits during startup, which is how the
-/// refuses-to-start case is asserted.
+/// Returns None only for the explicit no-principals refusal.
 fn spawn(bootstrap: Option<&str>, extra: &[&str]) -> Option<Server> {
     spawn_seeded(bootstrap, extra, &[])
 }
@@ -48,10 +73,8 @@ fn spawn_seeded(
     extra: &[&str],
     seed: &[prkdb::authz::Principal],
 ) -> Option<Server> {
-    let port = free_port();
-    let dir = std::env::temp_dir().join(format!("prkdb-authz-{}-{}", std::process::id(), port));
-    let _ = std::fs::create_dir_all(&dir);
-
+    let directory = tempfile::tempdir().expect("unique authz database");
+    let dir = directory.path();
     if !seed.is_empty() {
         // Seed through the same adapter `prkdb-cli serve` opens in single-node mode.
         // Seeding with `with_data_dir` instead builds a WAL adapter over the same path —
@@ -86,47 +109,67 @@ fn spawn_seeded(
         });
     }
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_prkdb-cli"));
-    // `--grpc-port 0`: serve binds gRPC too, and since it fails closed when a listener
-    // cannot be bound, servers sharing the default 50051 would refuse to start whenever
-    // this binary's tests run concurrently (`cargo test`, `cargo llvm-cov`).
-    cmd.args(["--database", dir.to_str().unwrap(), "serve", "--port"])
-        .arg(port.to_string())
-        .args(["--grpc-port", "0"])
-        .args(extra)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    match bootstrap {
-        Some(token) => {
-            cmd.env("PRKDB_BOOTSTRAP_TOKEN", token);
-        }
-        None => {
-            cmd.env_remove("PRKDB_BOOTSTRAP_TOKEN");
-        }
+    let mut cmd = authz_command(dir);
+    cmd.args(extra);
+    if let Some(token) = bootstrap {
+        cmd.env("PRKDB_BOOTSTRAP_TOKEN", token);
     }
 
-    let mut child = cmd.spawn().expect("the CLI binary must launch");
-    let base = format!("http://127.0.0.1:{port}");
-
-    // Poll /health rather than sleeping a fixed interval.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        if let Ok(Some(status)) = child.try_wait() {
-            // The process is already reaped by try_wait; this is the refuses-to-start
-            // path, which the caller asserts on.
-            assert!(!status.success() || bootstrap.is_none());
-            return None;
-        }
-        if reqwest::blocking::get(format!("{base}/health")).is_ok() {
-            return Some(Server { child, base });
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-
-    let _ = child.kill();
-    let _ = child.wait();
-    panic!("server did not become healthy within 20s");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("startup runtime");
+    let mut process = ServerProcess::spawn_command(cmd, directory);
+    let base = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let listening = match process.listening().await {
+                Ok(record) => record,
+                Err(error) => {
+                    let status = process
+                        .wait_for_exit()
+                        .await
+                        .unwrap_or_else(|reason| panic!("{error}\n{reason}"));
+                    assert!(
+                        bootstrap.is_none()
+                            && seed.is_empty()
+                            && !status.success()
+                            && process.stdout().is_empty()
+                            && process.stderr().contains("No principals are configured."),
+                        "unexpected CLI startup failure ({status}): {error}\n{}",
+                        process.diagnostics()
+                    );
+                    return None;
+                }
+            };
+            assert!(listening.http_address.ip().is_loopback());
+            assert_ne!(listening.http_address.port(), 0);
+            assert_ne!(listening.grpc_address.port(), 0);
+            let base = format!("http://{}", listening.http_address);
+            let health = reqwest::get(format!("{base}/health"))
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("health request failed: {err}\n{}", process.diagnostics())
+                });
+            assert!(
+                health.status().is_success(),
+                "health returned {}\n{}",
+                health.status(),
+                process.diagnostics()
+            );
+            Some(base)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "server did not become healthy within 20s\n{}",
+                process.diagnostics()
+            )
+        })
+    })?;
+    Some(Server {
+        _process: process,
+        base,
+    })
 }
 
 fn client() -> reqwest::blocking::Client {
@@ -602,4 +645,10 @@ fn metrics_require_admin() {
         "an admin must be able to scrape metrics; got {}",
         resp.status()
     );
+}
+
+#[test]
+#[should_panic(expected = "unexpected CLI startup failure")]
+fn unrelated_cli_exit_is_not_a_missing_principals_refusal() {
+    drop(spawn(None, &["--invalid-authz-fixture-option"]));
 }
