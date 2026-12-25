@@ -28,7 +28,7 @@ on:
         type: choice
         options: [none, wal-bench, iai, stream-read-profile, stream-read-symbols]
       base_ref:
-        description: "wal-bench only: also bench this ref first, in the same job"
+        description: "Optional baseline for wal-bench or iai. Paired iai requires two full commit SHAs."
         required: false
         default: ""
 
@@ -322,7 +322,8 @@ jobs:
           sudo rm -rf /opt/ghc
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve.outputs.sha }}
+          ref: ${{ inputs.base_ref != '' && github.sha || needs.resolve.outputs.sha }}
+          fetch-depth: ${{ inputs.base_ref != '' && '0' || '1' }}
           persist-credentials: false
       - name: Install Protoc
         run: sudo apt-get install -y protobuf-compiler
@@ -333,6 +334,7 @@ jobs:
       - run: sudo apt-get install -y valgrind
       - run: cargo install gungraun-runner --version 0.19.4 --locked
       - name: Instruction counts, one thread per summary
+        if: ${{ inputs.base_ref == '' }}
         env:
           GUNGRAUN_COLOR: never
         run: |
@@ -347,6 +349,61 @@ jobs:
           python3 scripts/perf_gate_deltas.py list-names target/gungraun
           python3 scripts/perf_gate_deltas.py floors target/gungraun scripts/perf_gate_floors.toml \
             | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Compare instruction counts for two pinned revisions
+        if: ${{ inputs.base_ref != '' }}
+        env:
+          BASE: ${{ inputs.base_ref }}
+          HEAD_SHA: ${{ needs.resolve.outputs.sha }}
+          REQUESTED: ${{ inputs.ref }}
+          GUNGRAUN_COLOR: never
+          CARGO_INCREMENTAL: '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/test_paired_iai.py
+          python3 scripts/paired_iai.py check-refs "$BASE" "$REQUESTED"
+          test "$HEAD_SHA" = "$REQUESTED"
+          evidence="$RUNNER_TEMP/paired-iai"
+          mkdir "$evidence"
+          {
+            echo "workflow $GITHUB_SHA"
+            echo "base $BASE"
+            echo "head $HEAD_SHA"
+            rustc -Vv
+            valgrind --version
+            cargo install --list | grep -Fx "gungraun-runner v0.19.4:"
+            lscpu
+          } | tee "$evidence/host.txt"
+          for side in base head; do
+            sha="$BASE"
+            if [[ "$side" == head ]]; then sha="$HEAD_SHA"; fi
+            src="$RUNNER_TEMP/iai-$side"
+            git worktree add --detach "$src" "$sha"
+            test "$(git -C "$src" rev-parse HEAD)" = "$sha"
+            cmp crates/prkdb/benches/iai_hot_paths.rs "$src/crates/prkdb/benches/iai_hot_paths.rs"
+            cmp scripts/perf_gate_floors.toml "$src/scripts/perf_gate_floors.toml"
+            (
+              cd "$src"
+              export CARGO_TARGET_DIR="$src/target"
+              test ! -e "$CARGO_TARGET_DIR"
+              cargo bench --locked -p prkdb --bench iai_hot_paths -- --save-summary=json \
+                --callgrind-args='--separate-threads=yes'
+            ) 2>&1 | tee "$evidence/$side.log"
+            mv "$src/target/gungraun" "$evidence/$side"
+            python3 scripts/perf_gate_deltas.py list-names "$evidence/$side"
+            python3 scripts/perf_gate_deltas.py floors "$evidence/$side" scripts/perf_gate_floors.toml \
+              | tee "$evidence/$side-floors.md" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          python3 scripts/paired_iai.py "$evidence" | tee "$evidence/comparison.md" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Retain paired summaries and raw Callgrind profiles
+        if: ${{ always() && inputs.base_ref != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: paired-iai-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/paired-iai/
+          if-no-files-found: error
+          retention-days: 30
 
   probe-stream-read-profile:
     name: Probe — measured-phase stream CPU profile (Linux)
