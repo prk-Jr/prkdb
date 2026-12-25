@@ -38,7 +38,7 @@ impl InMemoryAdapter {
     ) -> Result<EventSeq, StorageError> {
         let raw = self
             .next_event
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| StorageError::Validation("event sequence exhausted".into()))?;
         let seq = EventSeq::from_raw(raw);
         outbox.insert(format!("{stream}:{seq}"), payload.to_vec());

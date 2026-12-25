@@ -91,7 +91,7 @@ def validate_ledger(ledger):
                 re.fullmatch(r"[A-Z]+-[0-9]+", f["id"]) is None or f["id"] in rows or
                 not isinstance(f.get("area"), str) or f["area"] not in AREAS or
                 not isinstance(f.get("severity"), str) or f["severity"] not in {"critical", "high", "medium", "low"} or
-                not isinstance(f.get("status"), str) or f["status"] not in {"open", "fixed", "verified", "wont_fix", "duplicate"} or
+                not isinstance(f.get("status"), str) or f["status"] not in {"open", "in_progress", "fixed", "verified", "wont_fix", "duplicate"} or
                 type(f.get("phase")) is not int or not 0 <= f["phase"] <= 6 or
                 not isinstance(f.get("title"), str)):
             raise ValueError("Malformed or duplicate finding")

@@ -609,8 +609,8 @@ mod tests {
             compatibility: CompatibilityMode::Backward,
             is_breaking: false,
             migration_id: None,
-            created_at: chrono::Utc::now().timestamp_millis() as u64,
             descriptor_crc32: None,
+            created_at: prkdb_types::clock::unix_millis() as u64,
         }
     }
 

@@ -187,3 +187,42 @@ async fn test_websocket_resume_from_offset() {
     // If serve.rs polling uses prefix scan, it should find them.
     assert_eq!(items.len(), 5, "Should have received all 5 items");
 }
+
+/// cargo-mutants runs this native test binary concurrently, unlike nextest's
+/// per-test server group. Each endpoint must still reach its own database.
+#[tokio::test]
+async fn parallel_websocket_servers_keep_their_databases_isolated() {
+    let (first, second) = tokio::join!(TestServer::start(), TestServer::start());
+    let mut ports = vec![
+        first.http_port,
+        first.grpc_port,
+        second.http_port,
+        second.grpc_port,
+    ];
+    ports.sort_unstable();
+    ports.dedup();
+    assert_eq!(ports.len(), 4, "every listener must have its own port");
+
+    let first_client = PrkDbClient::with_config(
+        vec![format!("http://127.0.0.1:{}", first.grpc_port)],
+        ClientConfig::default(),
+    )
+    .await
+    .unwrap();
+    let second_client = PrkDbClient::with_config(
+        vec![format!("http://127.0.0.1:{}", second.grpc_port)],
+        ClientConfig::default(),
+    )
+    .await
+    .unwrap();
+    first_client.put(b"isolated:key", b"first").await.unwrap();
+    second_client.put(b"isolated:key", b"second").await.unwrap();
+    assert_eq!(
+        first_client.get(b"isolated:key").await.unwrap(),
+        Some(b"first".to_vec())
+    );
+    assert_eq!(
+        second_client.get(b"isolated:key").await.unwrap(),
+        Some(b"second".to_vec())
+    );
+}

@@ -1291,4 +1291,58 @@ mod tests {
             "an unhealthy adapter must name the cause: {health:?}"
         );
     }
+
+    // Both collections share a writer under D11. Seed their catalog entries
+    // before observing the queue or counting frames.
+    async fn seeded_adapter() -> (tempfile::TempDir, Arc<CollectionPartitionedAdapter>) {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = Arc::new(
+            CollectionPartitionedAdapter::new(WalConfig {
+                log_dir: dir.path().to_path_buf(),
+                ..WalConfig::test_config()
+            })
+            .unwrap(),
+        );
+        for name in ["users", "orders"] {
+            adapter
+                .put_to_collection(name, b"seed", b"v")
+                .await
+                .unwrap();
+        }
+        (dir, adapter)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_depths_sum_across_collections() {
+        use crate::storage::wal_adapter::fault_injection::StallGuard;
+        let (dir, adapter) = seeded_adapter().await;
+        let stall = StallGuard::new(dir.path());
+        let queued = ["users", "orders"].map(|name| {
+            let adapter = adapter.clone();
+            tokio::spawn(async move { adapter.put_to_collection(name, b"queued", b"v").await })
+        });
+        wait_until("both collections to queue", Duration::from_secs(10), || {
+            adapter.write_path_health().queue_depth == 2
+        })
+        .await;
+        drop(stall);
+        for task in queued {
+            task.await.unwrap().unwrap();
+        }
+        assert_eq!(adapter.write_path_health().queue_depth, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_aggregate_publish_total_sums_across_collections() {
+        let (_dir, adapter) = seeded_adapter().await;
+        let before = adapter.write_path_health().publishes_total;
+        for (name, count) in [("users", 2), ("orders", 3)] {
+            for key in 0..count {
+                adapter.put_to_collection(name, &[key], b"v").await.unwrap();
+            }
+        }
+        let health = adapter.write_path_health();
+        assert_eq!(health.publishes_total - before, 5);
+        assert_eq!(health.direct_appends_total, 0);
+    }
 }

@@ -10,7 +10,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 |---|---|---|---|
 | 0 | Honesty and tracking | gate_passed | 6/6 |
 | 1 | Harness and baseline | gate_passed | 2/2 |
-| 2 | Format v2 and single-node root fixes | in_progress | 0/41 |
+| 2 | Format v2 and single-node root fixes | in_progress | 0/44 |
 | 3 | Semantics | not_started | 0/9 |
 | 4 | Raft | not_started | 0/15 |
 | 5 | Documentation and release | not_started | 0/9 |
@@ -54,7 +54,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | STO-19 | high | 2 | fixed | WAL short reads expose fabricated bytes and recovery truncates acknowledged Durable frames |
 | STO-22 | high | 2 | fixed | Published stream partitions can be recreated at LSN 1 after identity or WAL loss, while extra numeric directories are ignored |
 | TST-01 | high | 4 | open | Chaos monkey tolerates 20% of acknowledged writes missing |
-| TST-09 | high | 2 | fixed | Perf gate WAL benches count ~500 instructions: the WAL work is outside the measured region |
+| TST-09 | high | 2 | in_progress | Perf gate async WAL and index benchmarks exclude operation work from instruction counts |
 | TST-11 | high | 2 | fixed | FaultFs::power_loss keeps the pre-crash synced baseline: a second power loss can resurrect data the first one lost |
 | TST-12 | high | 2 | fixed | Perf and CI gates pass vacuously: WAL bench rule fails open, compaction tail unenforced, blanket perf_note override, WAL core never mutated |
 | TST-14 | high | 2 | fixed | CLI startup reports success before both transports bind; port fixtures race and can leak failed startup children |
@@ -67,6 +67,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | DOC-08 | medium | 5 | open | Missing pages: consumer groups, Docker, CLI reference, Raft ops, troubleshooting, Python client, upgrade |
 | DOC-12 | medium | 5 | open | Nothing in CI runs the documented deploy recipes (docker compose up, 3-node setup) |
 | EVT-07 | medium | 2 | fixed | Fast-mode power loss reissues acked LSNs; a change-feed consumer that committed past them silently skips the new records |
+| EVT-09 | medium | 2 | fixed | WebSocket client announces readiness before the server captures the latest offset |
 | KEY-05 | medium | 4 | open | Multi-raft collection catalog is node-local; name-addressed records on multi-raft use raw name:id keys |
 | KEY-09 | medium | 2 | fixed | Stream key routing uses platform-sized Rust Hash framing |
 | RFT-08 | medium | 4 | open | RPC client never sends x-prkdb-cluster-secret; mTLS mode configures no server TLS, so cluster cannot elect |
@@ -86,6 +87,8 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | TST-06 | medium | 4 | open | No deterministic simulation of the cluster |
 | TST-10 | medium | 4 | open | mTLS cluster test intermittently misses its 15 s replication deadline |
 | TST-13 | medium | 2 | fixed | Wall-clock TTL and timeout tests flake when durable I/O or scheduling is slow |
+| TST-15 | medium | 2 | fixed | Aggregate publish counter test compares snapshots before all writes are accounted |
+| TST-16 | medium | 2 | fixed | Concurrent WebSocket test servers can choose the same random gRPC port |
 | TTL-01 | medium | 3 | open | Expiry deletes without re-checking the version; value and TTL metadata written non-atomically |
 | TXN-04 | medium | 3 | open | Default isolation is ReadCommitted; D5 makes Serializable the default |
 | DOC-10 | low | 5 | open | ignoreDeadLinks: true hides orphaned methodology/status pages |

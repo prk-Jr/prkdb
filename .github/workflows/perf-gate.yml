@@ -27,9 +27,124 @@ env:
   GUNGRAUN_VERSION: "0.19.4"
 
 jobs:
-  instruction-count-gate:
-    name: Instruction-count regression gate
-    runs-on: ubuntu-latest
+  same-harness:
+    name: Historical same-harness measurement
+    # Keep the paired measurement environment stable across ubuntu-latest upgrades.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        # Every piped step (`| tee`, etc.) below needs pipefail or a failing left-hand
+        # command is silently swallowed by tee's own zero exit. `bash -eo pipefail` is
+        # bash's default under `defaults.run.shell: bash` on GitHub-hosted runners.
+        shell: bash
+    steps:
+      - name: Record job budget origin
+        run: python3 -c 'import os,time,pathlib; pathlib.Path(os.environ["RUNNER_TEMP"],"measurement-job-start").write_text(str(time.monotonic()))'
+      # CI preamble (spec conventions): identical to ci.yml's `test` job setup.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Protoc
+        run: |
+          # Hosted images can retain indexes for package versions removed from mirrors.
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Valgrind
+        run: sudo apt-get install -y valgrind libclang-dev
+
+      - name: Install gungraun-runner
+        run: cargo install gungraun-runner --version "$GUNGRAUN_VERSION" --locked
+
+      - name: Resolve base and head SHAs
+        id: shas
+        run: |
+          echo "base=${{ github.event.pull_request.base.sha }}" >> "$GITHUB_OUTPUT"
+          echo "head=${{ github.event.pull_request.head.sha }}" >> "$GITHUB_OUTPUT"
+
+      - name: Test strict measurement and overlay guards
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -m unittest discover -s scripts -p 'test_perf_measurement_*.py' -v
+
+      - name: Prove coverage and compare identical measurement definitions
+        id: head_bench
+        timeout-minutes: 35
+        env:
+          BASE_SHA: ${{ steps.shas.outputs.base }}
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python3 - <<'PYBUDGET'
+          import os,time
+          from pathlib import Path
+          elapsed = time.monotonic() - float((Path(os.environ['RUNNER_TEMP']) / 'measurement-job-start').read_text())
+          assert elapsed <= 240, f'setup exhausted benchmark/upload reserve: {elapsed:.1f}s'
+          PYBUDGET
+          python3 scripts/perf_measurement_run.py \
+            --repo "$GITHUB_WORKSPACE" --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --output "$RUNNER_TEMP/perf-measurement"
+
+      - name: Print qualified deltas and coverage status
+        if: always()
+        run: |
+          evidence="$RUNNER_TEMP/perf-measurement"
+          echo '## TST-09 same-harness comparison (5% gate unchanged)' >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$evidence/result.json" ]; then
+            cat "$evidence/result.json" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'No eligible result: setup or qualification failed.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f "$evidence/deltas.json" ]; then
+            python3 scripts/perf_gate_deltas.py --summary "$evidence/deltas.json" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Enforce the regression gate
+        run: |
+          code="${{ steps.head_bench.outputs.exit_code }}"
+
+          if [ "$code" = "0" ]; then
+            echo "gungraun reported no regression (exit 0)"
+            exit 0
+          fi
+
+          test "$code" = "3"
+          git diff "${{ steps.shas.outputs.base }}...${{ steps.shas.outputs.head }}" \
+            -- docs/remediation/ledger.toml > ledger.diff
+          python3 scripts/perf_gate_deltas.py justify --self-test
+          python3 scripts/perf_gate_deltas.py justify "$RUNNER_TEMP/perf-measurement/deltas.json" ledger.diff
+
+      - name: Retain raw measurements and any failed prefix
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-measurement-${{ github.event.pull_request.head.sha }}
+          path: |
+            ${{ runner.temp }}/perf-measurement/commands
+            ${{ runner.temp }}/perf-measurement/base
+            ${{ runner.temp }}/perf-measurement/head
+            ${{ runner.temp }}/perf-measurement/*.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  phase-two:
+    name: Phase 2 instruction floors and regressions
+    runs-on: ubuntu-24.04
+    # The base may still use the historical harness with mandatory controls.
+    env:
+      PRKDB_PERF_CANARY: "0"
+      PRKDB_PERF_SKIP_OPERATION: "0"
     timeout-minutes: 45
     defaults:
       run:
@@ -49,13 +164,16 @@ jobs:
           # Need both the PR head and its merge base in the same checkout to bench each
           # in turn.
           fetch-depth: 0
+          persist-credentials: false
       - name: Install Protoc
-        run: sudo apt-get install -y protobuf-compiler
-      - uses: dtolnay/rust-toolchain@1.98.1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
 
       - name: Install Valgrind
-        run: sudo apt-get install -y valgrind
+        run: sudo apt-get install -y valgrind libclang-dev
 
       - name: Install gungraun-runner
         run: cargo install gungraun-runner --version "$GUNGRAUN_VERSION" --locked
@@ -233,3 +351,20 @@ jobs:
             -- docs/remediation/ledger.toml > ledger.diff
           python3 scripts/perf_gate_deltas.py justify --self-test
           python3 scripts/perf_gate_deltas.py justify deltas.json ledger.diff
+
+  # Keep the required status red if either component fails or is skipped.
+  instruction-count-gate:
+    name: Instruction-count regression gate
+    needs: [same-harness, phase-two]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require both measurements
+        shell: bash
+        env:
+          PHASE_TWO: ${{ needs.phase-two.result }}
+          PAIRED: ${{ needs.same-harness.result }}
+        run: |
+          test "$PHASE_TWO" = success
+          test "$PAIRED" = success

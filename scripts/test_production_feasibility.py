@@ -106,6 +106,7 @@ class InventoryTests(unittest.TestCase):
         next(f for f in l["finding"] if f["id"] == "EVT-07")["status"] = "open"
         result = self.result(m, l, c)
         self.blocked(result, "FINDING_UNRESOLVED", "stream_consumer_resume")
+        self.assertIn("EVT-07", result["capabilities"]["stream_consumer_resume"]["finding_ids"])
         self.assertEqual(result["capabilities"]["stream_append_read"]["status"], "READY_FOR_REVIEW")
 
     def test_new_critical_storage_finding_blocks_both_lanes(self):
@@ -311,7 +312,11 @@ class InventoryTests(unittest.TestCase):
         report = json.loads(result.stdout)
         self.blocked(report, "LOADS_UNAPPROVED")
         self.assertIn("KEY-02", report["capabilities"]["indexed_data"]["finding_ids"])
-        self.assertIn("EVT-07", report["capabilities"]["stream_consumer_resume"]["finding_ids"])
+        ledger = tomllib.loads((ROOT / "docs/remediation/ledger.toml").read_text())
+        event = next(row for row in ledger["finding"] if row["id"] == "EVT-07")
+        self.assertIn(event["status"], {"fixed", "verified"})
+        self.assertIn("4d3c650", event["changes"])
+        self.assertNotIn("EVT-07", report["capabilities"]["stream_consumer_resume"]["finding_ids"])
 
     def test_cli_missing_repo_is_machine_readable_blocked(self):
         self.module()

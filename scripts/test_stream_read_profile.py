@@ -56,7 +56,7 @@ def samples(count=100):
 def retained_fixture(output):
     binary = output/"benchmark-profiled"; binary.write_bytes(SHA.encode())
     build = {"source_sha": SHA, "binary_sha256": profile.sha256(binary), "profile": "bench",
-             "toolchain": "1.98.1", "rustflags": "-Cdebuginfo=1 -Cforce-frame-pointers=yes"}
+             "toolchain": "1.100.0", "rustflags": "-Cdebuginfo=1 -Cforce-frame-pointers=yes"}
     (output/"record.stdout").write_text(stdout())
     (output/"script.stdout").write_text(samples())
     (output/"record.stderr").write_text("")
@@ -342,7 +342,7 @@ class RunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp)/"binary"; binary.write_bytes(SHA.encode())
             manifest = {"source_sha": SHA, "binary_sha256": profile.sha256(binary), "profile": "bench",
-                        "toolchain": "1.98.1", "rustflags": "-Cdebuginfo=1 -Cforce-frame-pointers=yes -Cdebuginfo=0"}
+                        "toolchain": "1.100.0", "rustflags": "-Cdebuginfo=1 -Cforce-frame-pointers=yes -Cdebuginfo=0"}
             with self.assertRaises(profile.QualificationError):
                 profile.validate_build_manifest(manifest, SHA, binary)
 
@@ -368,7 +368,7 @@ class RunnerTests(unittest.TestCase):
             output = Path(tmp)
             binary = output/"benchmark-profiled"; binary.write_bytes(SHA.encode())
             build = {"source_sha": SHA, "binary_sha256": profile.sha256(binary), "profile": "bench",
-                     "toolchain": "1.98.1", "rustflags": "-Cdebuginfo=1 -Cforce-frame-pointers=yes"}
+                     "toolchain": "1.100.0", "rustflags": "-Cdebuginfo=1 -Cforce-frame-pointers=yes"}
             (output/"record.stdout").write_text(stdout())
             (output/"script.stdout").write_text(samples())
             profile.save_json(output/"source-manifest.json", {"source_sha": SHA, "build": build, "artifacts": {}})
@@ -400,7 +400,7 @@ class RunnerTests(unittest.TestCase):
             binary = Path(tmp)/"binary"
             binary.write_bytes(b"synthetic source marker " + SHA.encode())
             manifest = {"source_sha": SHA, "binary_sha256": profile.sha256(binary), "profile": "bench",
-                        "toolchain": "1.98.1", "rustflags": "-C debuginfo=1 -C force-frame-pointers=yes"}
+                        "toolchain": "1.100.0", "rustflags": "-C debuginfo=1 -C force-frame-pointers=yes"}
             profile.validate_build_manifest(manifest, SHA, binary)
             for field, value in (("source_sha", "b"*40), ("binary_sha256", "0"*64), ("binary_sha256", "bad"),
                                  ("rustflags", ""), ("profile", "debug"), ("toolchain", "nightly")):

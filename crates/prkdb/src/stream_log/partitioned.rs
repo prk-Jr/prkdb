@@ -350,7 +350,7 @@ impl PartitionedStream {
             Route::Key(key) => (seahash::hash(key) % u64::from(n)) as u32,
             Route::RoundRobin => self
                 .round_robin
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |p| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |p| {
                     Some(if p + 1 == n { 0 } else { p + 1 })
                 })
                 .expect("round-robin update always supplies a value"),

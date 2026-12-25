@@ -89,7 +89,7 @@ impl StorageAdapter for MemoryAdapter {
         let raw = self
             .inner
             .next_seq
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| StorageError::Validation("event sequence exhausted".into()))?;
         let seq = EventSeq::from_raw(raw);
         data.insert(key.to_vec(), value.to_vec());

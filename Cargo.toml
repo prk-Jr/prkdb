@@ -26,7 +26,7 @@ version = "0.6.0"
 edition = "2021"
 # Keep in sync with rust-toolchain.toml. The previous README claim of "Rust 1.70+"
 # was never verified or enforced by anything.
-rust-version = "1.98"
+rust-version = "1.100.0"
 license = "Apache-2.0"
 repository = "https://github.com/prk-Jr/prkdb"
 authors = ["prk-Jr"]
@@ -40,7 +40,7 @@ serde_json = { version = "1.0" }
 thiserror = "2.0"
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
-chrono = { version = "0.4", features = ["serde", "alloc"] }
+time = { version = "0.3.55", features = ["formatting", "parsing", "macros", "local-offset"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 criterion = { version = "0.5", features = ["async_tokio"] }
@@ -93,3 +93,7 @@ debug = 0
 
 [profile.test.package."*"]
 debug = 0
+
+# SQLx 0.8.6 pins vulnerable bundled SQLite; see vendor/sqlx-sqlite/README.prkdb.md.
+[patch.crates-io]
+sqlx-sqlite = { path = "vendor/sqlx-sqlite" }

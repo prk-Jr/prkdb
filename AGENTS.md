@@ -82,7 +82,7 @@ These have no exceptions unless the maintainer (Prakash) says so for a specific 
   - Never build in release mode unless a step requires it.
   - When your task is reported and the integrator no longer needs your build, remove
     that directory: `cargo clean --target-dir "$CARGO_TARGET_DIR"`.
-- The toolchain is pinned to 1.98.1 by `rust-toolchain.toml`. Fuzzing uses nightly
+- The toolchain is pinned to 1.100.0 by `rust-toolchain.toml`. Fuzzing uses nightly
   (`cargo +nightly fuzz …`).
 - The instruction-count perf gate (iai/gungraun) needs Linux and Valgrind. It cannot
   run on this Mac, so never report instruction counts you did not measure. Linux probes

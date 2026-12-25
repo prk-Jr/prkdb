@@ -84,7 +84,7 @@ jobs:
           persist-credentials: false
       - name: Install Protoc
         run: sudo apt-get install -y protobuf-compiler
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: false
@@ -129,7 +129,7 @@ jobs:
           persist-credentials: false
       - name: Install Protoc
         run: sudo apt-get install -y protobuf-compiler
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: false
@@ -172,7 +172,7 @@ jobs:
           persist-credentials: false
       - name: Install Protoc
         run: sudo apt-get install -y protobuf-compiler
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: false
@@ -257,7 +257,7 @@ jobs:
           fetch-depth: 0
       - name: Install Protoc
         run: sudo apt-get install -y protobuf-compiler
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - name: Bench base ref (optional)
         if: ${{ inputs.base_ref != '' }}
@@ -326,7 +326,7 @@ jobs:
           persist-credentials: false
       - name: Install Protoc
         run: sudo apt-get install -y protobuf-compiler
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - run: |
           echo "**PROBE — not gate evidence**" >> "$GITHUB_STEP_SUMMARY"
@@ -371,7 +371,7 @@ jobs:
           fetch-depth: 0
       - name: Install Protoc
         run: sudo apt-get install -y protobuf-compiler
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
         with:
           key: stream-read-profile
@@ -422,7 +422,7 @@ jobs:
           binary = artifacts[0]
           digest = hashlib.file_digest(binary.open('rb'), 'sha256').hexdigest()
           manifest = dict(source_sha=os.environ['PROFILE_SOURCE_SHA'], binary_sha256=digest,
-                          rustflags=os.environ['RUSTFLAGS'], profile='bench', toolchain='1.98.1')
+                          rustflags=os.environ['RUSTFLAGS'], profile='bench', toolchain='1.100.0')
           (out / 'build-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
           (out / 'binary-path.txt').write_text(str(binary) + '\n')
           PY

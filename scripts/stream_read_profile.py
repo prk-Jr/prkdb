@@ -217,7 +217,7 @@ def quiet_processes():
 def preflight():
     require(platform.system() == "Linux", "Linux perf host required; Mac walltime cannot qualify")
     for tool, install in (("perf", "sudo apt-get install linux-tools-common linux-tools-generic"),
-                          ("git", "sudo apt-get install git"), ("rustc", "rustup toolchain install 1.98.1"),
+                          ("git", "sudo apt-get install git"), ("rustc", "rustup toolchain install 1.100.0"),
                           ("df", "sudo apt-get install coreutils"), ("true", "sudo apt-get install coreutils")):
         require(shutil.which(tool), f"missing {tool}; maintainer install command: {install}")
     quiet = quiet_processes()
@@ -265,7 +265,7 @@ def validate_build_manifest(manifest, source, binary):
     wanted = manifest.get("binary_sha256")
     require(isinstance(wanted, str) and re.fullmatch(r"[0-9a-f]{64}", wanted), "invalid build binary hash")
     require(sha256(binary) == wanted, "stale or changed binary")
-    require(manifest.get("profile") == "bench" and manifest.get("toolchain") == "1.98.1", "wrong build profile/toolchain")
+    require(manifest.get("profile") == "bench" and manifest.get("toolchain") == "1.100.0", "wrong build profile/toolchain")
     flags = manifest.get("rustflags", "")
     require(isinstance(flags, str), "invalid profiling flags")
     tokens = shlex.split(flags)
@@ -364,7 +364,7 @@ def run_profile(binary, output, build_manifest):
     try:
         host = preflight()
         save_json(output / "host-before.json", host)
-        require("release: 1.98.1\n" in host["rustc"], "actual rustc differs from pinned 1.98.1")
+        require("release: 1.100.0\n" in host["rustc"], "actual rustc differs from pinned 1.100.0")
         require(not capture(["git", "status", "--porcelain"]).strip(), "source worktree must be clean")
         source = capture(["git", "rev-parse", "HEAD"]).strip()
         build = read_json(build_manifest.read_text())

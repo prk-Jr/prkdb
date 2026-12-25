@@ -758,14 +758,16 @@ changes = ["9c9e00a"]
 
 [[finding]]
 id = "TST-09"
-title = "Perf gate WAL benches count ~500 instructions: the WAL work is outside the measured region"
+title = "Perf gate async WAL and index benchmarks exclude operation work from instruction counts"
 area = "tests"
 severity = "high"
 phase = 2
-status = "fixed"
+status = "in_progress"
 sources = ["pr-80-perf-gate-first-run"]
-evidence = ["crates/prkdb/benches/iai_hot_paths.rs", "https://github.com/prk-Jr/prkdb/actions/runs/35961505566", "https://github.com/prk-Jr/prkdb/actions/runs/36029778339", "https://github.com/prk-Jr/prkdb/actions/runs/36072484141", "https://github.com/prk-Jr/prkdb/actions/runs/36074847032"]
-regression_tests = ["script:scripts/check_perf_gate_floors.sh", "ci-job:perf-gate.yml/instruction-count-gate", "ci-job:ci.yml/perf-gate-floors"]
+evidence = ["crates/prkdb/benches/iai_hot_paths.rs", "https://github.com/prk-Jr/prkdb/actions/runs/35961505566", "https://github.com/prk-Jr/prkdb/actions/runs/36029778339", "https://github.com/prk-Jr/prkdb/actions/runs/36072484141", "https://github.com/prk-Jr/prkdb/actions/runs/36074847032", "scripts/perf_measurement_run.py", "https://github.com/prk-Jr/prkdb/actions/runs/40823663027", "https://github.com/prk-Jr/prkdb/actions/runs/40838719175"]
+regression_tests = ["script:scripts/check_perf_gate_floors.sh", "ci-job:perf-gate.yml/instruction-count-gate", "ci-job:ci.yml/perf-gate-floors", "test:crates/prkdb/tests/perf_measurement_contract.rs::benchmark_controls_require_explicit_environment_values", "test:crates/prkdb/tests/perf_measurement_contract.rs::canary_returns_the_number_of_volatile_updates", "test:crates/prkdb/tests/perf_measurement_contract.rs::skipped_indexed_insert_fails_record_and_index_postconditions", "script:scripts/test_perf_measurement_gate.py", "script:scripts/test_perf_measurement_run.py"]
+# Earlier WAL and floor repairs remain recorded below. Linux qualification of
+# the expanded async WAL and indexed-insert measurements is outstanding.
 # fb44332: the three bench_encode_record_key_* floors were 0.005x (29 Ir, printed "0.0x")
 # and could never fail; floors under 0.01x are now refused, and the floors check runs in
 # CI and pre-push instead of nowhere.
@@ -1115,6 +1117,43 @@ sources = ["codex-independent-format-review-2026-10-03"]
 evidence = ["crates/prkdb/src/storage/format.rs", "crates/prkdb/src/storage/migrations.rs"]
 regression_tests = ["test:crates/prkdb/src/storage/migrations.rs::migration_marker_records_each_step_target_and_preserves_kind"]
 changes = ["6e9c783f1288917a53754ca201bba1641dea7e2e"]
+
+# PR #96 landed the three fixes below as 9c4345a (original commit bcdddca367c58bcd120f4c45663c143946204d76).
+[[finding]]
+id = "EVT-09"
+title = "WebSocket client announces readiness before the server captures the latest offset"
+area = "events"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["ci-43588912071-2026-11-18"]
+evidence = ["crates/prkdb-client/src/ws.rs", "crates/prkdb-cli/src/commands/serve.rs", "https://github.com/prk-Jr/prkdb/actions/runs/43588912071"]
+regression_tests = ["test:crates/prkdb-client/src/ws.rs::connected_is_emitted_once_from_the_server_acknowledgement", "test:crates/prkdb-client/src/ws.rs::an_error_before_subscription_readiness_does_not_emit_connected"]
+changes = ["9c4345a0636a7aaca08f3b9a28c9a12e3a0a445b"]
+
+[[finding]]
+id = "TST-15"
+title = "Aggregate publish counter test compares snapshots before all writes are accounted"
+area = "tests"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["ci-43710386790-2026-11-18"]
+evidence = ["crates/prkdb/src/storage/collection_partitioned_adapter.rs", "https://github.com/prk-Jr/prkdb/actions/runs/43710386790"]
+regression_tests = ["test:crates/prkdb/src/storage/collection_partitioned_adapter.rs::the_aggregate_publish_total_sums_across_collections"]
+changes = ["9c4345a0636a7aaca08f3b9a28c9a12e3a0a445b"]
+
+[[finding]]
+id = "TST-16"
+title = "Concurrent WebSocket test servers can choose the same random gRPC port"
+area = "tests"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["ci-43588912071-2026-11-18"]
+evidence = ["crates/prkdb-cli/tests/websocket_integration.rs", "https://github.com/prk-Jr/prkdb/actions/runs/43588912071"]
+regression_tests = ["test:crates/prkdb-cli/tests/websocket_integration.rs::parallel_websocket_servers_keep_their_databases_isolated", "test:crates/prkdb-cli/tests/websocket_integration.rs::test_websocket_streaming_flow", "test:crates/prkdb-cli/tests/websocket_integration.rs::test_websocket_resume_from_offset"]
+changes = ["9c4345a0636a7aaca08f3b9a28c9a12e3a0a445b"]
 
 [[phase]]
 id = 0

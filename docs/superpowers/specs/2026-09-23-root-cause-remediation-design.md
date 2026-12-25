@@ -4,7 +4,7 @@
 **Status:** proposed — awaiting maintainer review
 **Baseline commit:** 6ce73a8 (main)
 **Program branch:** `remediation/root-cause`
-**Toolchain:** rustc 1.98.1
+**Toolchain:** rustc 1.100.0 (prior benchmark records retain their recorded compiler)
 **Supersedes for scheduling:** `2026-08-08-correctness-and-production-readiness.md` (its requirements R1–R16 stay in force)
 **Absorbs:** `docs/reviews/2026-09-07-senior-review.md` (R01–R12)
 **Phase 6 defers to:** `2026-09-07-ai-database-design.md`, `2026-09-07-embedded-ai-state-design.md`
@@ -130,6 +130,7 @@ Sources: **A** = 2026-09-23 correctness audit (A#n), **R** = 2026-09-07 senior r
 | EVT-06 | HIGH | Auto-commit commits inside `poll()` before processing (at-most-once); no generation fencing; unassigned consumer falls back to partition 0; `let _ = self.commit()`. | `consumer.rs:71,422,435,667` (A#16) | Reported | 3 |
 | EVT-07 | MED | In `Fast` mode a power loss can drop acked frames, and the next appends reissue their LSNs. A change-feed consumer (`get_changes_since`, `changes_in_collection`) that read the lost frames and committed past them holds a cursor that looks valid once the log refills, and silently skips the new records. Fix: the cursor carries a divergence check (the CRC of the last consumed frame for streams; for the keyed feed, whose frames compaction rewrites, the open-boundary check of the streaming design note §7.4), and a mismatch is `OffsetDiverged`. Plan Tasks 2.15b.6 and 2.15b.10. | `storage/wal_adapter.rs:1739-1741`, `storage/collection_partitioned_adapter.rs:457-460`, `wal/log.rs:790-792` (Task 2.15b design, 2026-10-02) | Verified (code read) | 2 |
 | EVT-08 | LOW | The unmerged versioned group-offset reader changed malformed-data errors from `Error::Deserialization` to storage-wrapped errors. Preserve the existing group API while leaving backend errors storage-wrapped. | `consumer.rs::StorageOffsetStore::get_group_offsets` (Task 2.15b.6 review) | Fixed (runtime regression) | 2 |
+| EVT-09 | MED | WebSocket client emits Connected after HTTP upgrade, before server chooses latest offset; a subsequent write can be skipped. | `prkdb-client/src/ws.rs`; CI 43588912071 | Reproduced | 2 |
 
 ### 3.4 Transactions and TTL (TXN, TTL)
 
@@ -176,12 +177,14 @@ Sources: **A** = 2026-09-23 correctness audit (A#n), **R** = 2026-09-07 senior r
 | TST-05 | MED | No power-loss (unsynced-data) testing; needs the WAL routed through `Vfs` (2a). | 2 |
 | TST-06 | MED | No deterministic simulation of the cluster. | 4 |
 | TST-07 | LOW | No fuzzing of WAL record, segment, snapshot, and proto decoding. | 2 |
-| TST-09 | HIGH | The instruction-count perf gate's WAL benches count ~500 instructions for 100 1 KiB puts (`bench_wal_put`), ~500 for a get and for a 100-entry batch: the measured region does not contain the WAL work (likely executed on a runtime thread outside callgrind's toggle-collect), so the gate would not catch WAL regressions. Found on its first real CI run (https://github.com/prk-Jr/prkdb/actions/runs/35961505566). | 2 |
+| TST-09 | HIGH | Async WAL benchmarks count about 500 instructions for 100 1 KiB puts, one get and a 100-entry batch; operation work is outside the effective measured region (first evidence: https://github.com/prk-Jr/prkdb/actions/runs/35961505566). The indexed-insert benchmark uses the same nested async-wrapper pattern; its 222→519 counter change after the compiler update is not a qualified full-path slowdown. The first bounded repair probe was inconclusive because Gungraun cleared control variables; coverage and a same-harness comparison remain required. | 2 |
 | TST-10 | MEDIUM | `a_cluster_elects_and_replicates_over_mtls` (`crates/prkdb/tests/peer_mtls.rs`) intermittently times out: a committed write does not reach every node within 15 s. It failed the scheduled CI mutation baseline on main (https://github.com/prk-Jr/prkdb/actions/runs/36118013335, shard 6). Cause not yet established: a slow runner, or a replication stall in the experimental cluster (D8). | 4 |
 | TST-11 | HIGH | `FaultFs::power_loss` (`crates/prkdb-verify/src/faultfs.rs`) wrote each file's surviving bytes into its written contents but kept the pre-crash synced snapshot and directory snapshots, so a second power loss with no writes in between started from a stale baseline: a persisted truncation or a kept in-place overwrite reverted to bytes the first crash had lost, a torn tail was torn again, and a recreated directory regained children durable only in a pre-crash snapshot. The simulator could therefore resurrect lost data and hide recovery bugs that depend on it staying lost. Fix: the post-crash state becomes the durable baseline for every file and directory. Re-running the power-loss tests and the harness (blocking and discovery, durable and fast, 1000 seeds each) exposed no product bug. Found by external review, 2026-10-02. | 2 |
 | TST-12 | HIGH | The perf and CI gates could pass vacuously: `wal_fast_rule.py` compared only cells present on both sides and accepted a zero reference, the compaction p99 the WAL bench claimed was gated was enforced nowhere, any added `perf_note` waived every regression, the floors were too low to fail, the benchmark job built deleted examples, and no mutation job covered `prkdb-core`'s WAL. Found by external review; fixed in Phase 2. |
 | TST-13 | MEDIUM | TTL, rate-limiter and batch-accumulator tests asserted wall-clock margins (`ttl.rs` "readable immediately" inside a 50 ms TTL after two durable puts); a slow runner failed them (run 36982178554). Fixed in Phase 2 by an explicit clock in each test. |
 | TST-14 | HIGH | CLI reports startup success before both transports bind. A background gRPC failure leaves HTTP serving, HTTPS drops and rebinds its socket, and free-port fixtures can race or leak children before readiness. The CI mutation baseline exposed the failure; retained listeners, supervised transports and immediately owned child fixtures fix it, with occupied-port, TLS, cancellation and shutdown regressions. | 2 |
+| TST-15 | MED | Aggregate publish-counter test samples moving counters before all three writes are recorded, intermittently comparing 2 with 3. | 2 |
+| TST-16 | MED | Native concurrent WebSocket tests choose the same random gRPC port, so one child fails to bind and its client writes to the other database. | 2 |
 
 ### 3.8 Documentation (DOC)
 
@@ -548,6 +551,11 @@ No unrelated refactoring.
 
 | Rev | Date | Change |
 |---|---|---|
+| 39 | 2026-11-24 | PR #98 updated the workspace and CI to Rust 1.100.0. Historical benchmark evidence retains its original compiler version. |
+| 38 | 2026-11-18 | Record EVT-09 WebSocket subscription readiness and TST-15 aggregate-counter test race, and TST-16 concurrent WebSocket test port collision from main CI failures. |
+| 37 | 2026-10-29 | First bounded TST-09 probe was inconclusive: cleared child controls caused zero-versus-zero canaries. Correct explicit control transport, reject absent settings, require effective receipts, preserve live temporary profiles and history-independent tests. Same workloads, floors, 5% gate and time caps; additional execution requires approval. |
+| 36 | 2026-10-29 | Maintainer approved focused TST-09 repair: identical benchmark-only measurement overlay on both sources, whole-process async instrumentation, fixed 0/4096 canary and postconditions, strict all-thread/raw/baseline evidence, unchanged 5% gate and 45-minute job cap. TST-09 remains in progress pending Linux qualification; no performance waiver. |
+| 35 | 2026-10-29 | Maintainer requested Rust 1.99.1 on the reviewed CI-repair branch before merging. Update active compiler/CI/documentation pins; record actual compiler identities for baseline/head performance comparisons. Existing benchmark thresholds, shard coverage, security policy and historical evidence remain unchanged. |
 | 34 | 2026-10-13 | Execution: Task 2.15b.6 offset codec Step 1 verified; EVT-08 fixed with API error-class regressions; production-path consumer-position fuzz coverage added to TST-07 without changing limits. EVT-07 and consumer resume remain open. |
 | 1 | 2026-09-23 | Initial spec from the 2026-09-23 audits and the 2026-09-07 review; decisions D1–D9 (D9: publishing policy). |
 | 2 | 2026-09-23 | Spec review pass 1: `Vfs` seam defined in Phase 1, WAL routed through it in 2a; per-area `verified`; tripwires instead of expected-failure lists; single-phase IDs (DOC-11, DOC-12, TST-05..07 split out); harness op profiles per phase (§7.1); Fast mode from 2a; commit-based workflow with phase-PR CI sequence; private backup repo with Actions off; storage-compat timing; single globally ordered WAL; like-for-like Raft gate; madsim budget; DOC-11 interim wording. |

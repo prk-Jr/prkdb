@@ -20,7 +20,7 @@ async-trait = { workspace = true }
 dashmap = { workspace = true }
 # `StorageAdapter::allocation_lock` hands out a `tokio::sync::Mutex`.
 tokio = { version = "1", default-features = false, features = ["sync"] }
-chrono = { workspace = true, features = ["serde"] }
+time = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros"] }
