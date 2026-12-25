@@ -2,18 +2,27 @@
 
 use crate::faultfs::{FaultFs, Tear};
 use crate::model::{Key, Mode, Value};
+use crate::ops::index_tag;
+use prkdb::collection_handle::CollectionHandle;
+use prkdb::indexed_storage::IndexedStorage;
 use prkdb::storage::config::StorageConfig;
 use prkdb::storage::WalStorageAdapter;
+use prkdb::PrkDb;
+use prkdb_core::batch_config::BatchConfig;
 use prkdb_core::vfs::Vfs;
 use prkdb_core::wal::segment::parse_segment_file_name;
 use prkdb_core::wal::{SyncMode, WalConfig};
+use prkdb_macros::Collection;
 use prkdb_types::error::StorageError;
 use prkdb_types::replication::Change;
 use prkdb_types::storage::{ChangeCursor, StorageAdapter};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Returned by `Sut` methods a SUT does not implement. The runner treats it as
 /// a harness error (the profile asked for an op this SUT cannot do), never as
@@ -58,9 +67,11 @@ pub trait Sut: Send {
     fn unsynced_acked(&self) -> Option<u64> {
         None
     }
-    /// The number of WAL segment files, if the SUT can tell. Lets a run prove
-    /// that it crossed segment boundaries (see `Report::segment_rolls`).
-    fn segment_count(&self) -> Option<usize> {
+    /// The first LSNs of the WAL segment files that exist now, if the SUT can tell.
+    /// The runner samples it after every op and counts the distinct segments a run
+    /// ever had, so a run proves it crossed segment boundaries even when compaction
+    /// later removes the old segments (see `Report::segment_rolls`).
+    fn segment_first_lsns(&self) -> Option<Vec<u64>> {
         None
     }
 }
@@ -132,19 +143,74 @@ impl Sut for WalSut {
     }
 }
 
-/// Where `FaultSut` keeps its log on the simulated filesystem.
+/// Where `FaultSut` and `TypedSut` keep their log on the simulated filesystem.
 const FAULT_LOG_DIR: &str = "/db/wal";
 
-/// Segment size for `FaultSut`. A harness frame is ~50 bytes (17-byte frame
-/// header plus a one-op batch), so a 512-byte segment holds ~9 frames after
-/// its 24-byte header: a default 80-op sequence rolls several times, and
-/// recovery and power loss keep crossing segment boundaries.
+/// Segment size for `FaultSut` and `TypedSut`. A `FaultSut` frame is ~50 bytes
+/// (17-byte frame header plus a one-op batch), so a 512-byte segment holds ~9
+/// frames after its 24-byte header: a default 80-op sequence rolls several times,
+/// and recovery and power loss keep crossing segment boundaries. `TypedSut`'s
+/// frames are larger (a JSON or bincode record, an outbox entry), so it rolls
+/// more often still.
 const FAULT_SEGMENT_BYTES: u64 = 512;
+
+/// The adapter configuration both `FaultFs` SUTs open with.
+///
+/// In Fast mode the periodic sync timer is pinned off (an hour), and the background
+/// compaction task is off in both modes (`Compact` ops run it on demand), so nothing
+/// depends on a timer firing and every seed is deterministic.
+fn fault_config(mode: Mode) -> StorageConfig {
+    let (sync_mode, sync_interval_ms) = match mode {
+        Mode::Durable => (SyncMode::Durable, WalConfig::test_config().sync_interval_ms),
+        // Explicit syncs only: deterministic.
+        Mode::Fast => (SyncMode::Fast, 3_600_000),
+    };
+    StorageConfig {
+        wal: WalConfig {
+            log_dir: PathBuf::from(FAULT_LOG_DIR),
+            segment_bytes: FAULT_SEGMENT_BYTES,
+            sync_mode,
+            sync_interval_ms,
+            ..WalConfig::test_config()
+        },
+        compaction: prkdb::storage::CompactionConfig {
+            // Compaction drops every delete it may, so `Compact` exercises dropping them.
+            tombstone_retention_lsns: 0,
+            // No background task: a zero interval turns it off.
+            min_interval: Duration::ZERO,
+            ..Default::default()
+        },
+        ..StorageConfig::default()
+    }
+}
+
+/// Opens the adapter on `fs` with [`fault_config`], once. The previous instance must
+/// already be closed: a `Locked` error here is a finding (STO-10, STO-13), never
+/// something to wait out.
+async fn open_on_faultfs(fs: &FaultFs, mode: Mode) -> anyhow::Result<WalStorageAdapter> {
+    let config = fault_config(mode);
+    let vfs = Arc::new(fs.clone());
+    Ok(
+        tokio::task::spawn_blocking(move || WalStorageAdapter::open_with_vfs(config, vfs))
+            .await??,
+    )
+}
+
+/// The first LSNs of the segment files in [`FAULT_LOG_DIR`] on `fs`.
+fn segment_first_lsns_on(fs: &FaultFs) -> Option<Vec<u64>> {
+    let entries = fs.read_dir(Path::new(FAULT_LOG_DIR)).ok()?;
+    Some(
+        entries
+            .iter()
+            .filter_map(|p| p.file_name()?.to_str())
+            .filter_map(parse_segment_file_name)
+            .collect(),
+    )
+}
 
 /// The WAL adapter on [`FaultFs`] (Durable or Fast), for power-loss testing.
 ///
-/// In Fast mode the periodic sync timer is pinned off (an hour), so nothing
-/// depends on a timer firing and every seed is deterministic. The remaining
+/// Configured by [`fault_config`]: no timer-driven syncs or compactions. The remaining
 /// syncs (explicit flushes, and the WAL's own on open, close and segment roll)
 /// are reported to the runner through [`Sut::unsynced_acked`], from the
 /// adapter's `max_offset()` (last acknowledged LSN) and `durable_lsn()`. That
@@ -166,35 +232,8 @@ impl FaultSut {
         Ok(sut)
     }
 
-    fn config(&self) -> StorageConfig {
-        let (sync_mode, sync_interval_ms) = match self.mode {
-            Mode::Durable => (SyncMode::Durable, WalConfig::test_config().sync_interval_ms),
-            // Explicit syncs only: deterministic (see the type docs).
-            Mode::Fast => (SyncMode::Fast, 3_600_000),
-        };
-        StorageConfig {
-            wal: WalConfig {
-                log_dir: PathBuf::from(FAULT_LOG_DIR),
-                segment_bytes: FAULT_SEGMENT_BYTES,
-                sync_mode,
-                sync_interval_ms,
-                ..WalConfig::test_config()
-            },
-            // Compaction drops every delete it may, so `Compact` exercises dropping them.
-            compaction: prkdb::storage::CompactionConfig {
-                tombstone_retention_lsns: 0,
-                ..Default::default()
-            },
-            ..StorageConfig::default()
-        }
-    }
-
     async fn open(&mut self) -> anyhow::Result<()> {
-        let config = self.config();
-        let vfs = Arc::new(self.fs.clone());
-        let db = tokio::task::spawn_blocking(move || WalStorageAdapter::open_with_vfs(config, vfs))
-            .await??;
-        self.db = Some(db);
+        self.db = Some(open_on_faultfs(&self.fs, self.mode).await?);
         Ok(())
     }
 
@@ -265,15 +304,265 @@ impl Sut for FaultSut {
         let durable = db.durable_lsn();
         Some(db.max_offset().saturating_sub(durable))
     }
-    fn segment_count(&self) -> Option<usize> {
-        let entries = self.fs.read_dir(Path::new(FAULT_LOG_DIR)).ok()?;
+    fn segment_first_lsns(&self) -> Option<Vec<u64>> {
+        segment_first_lsns_on(&self.fs)
+    }
+}
+
+/// Collection `a` of [`TypedSut`]: written with `IndexedStorage::upsert`, with a
+/// secondary index on `tag` ([`index_tag`] of `v`).
+#[derive(Collection, Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[collection(name = "harness_a")]
+pub struct HarnessA {
+    #[id]
+    pub id: u64,
+    pub v: Vec<u8>,
+    #[index]
+    pub tag: u8,
+}
+
+/// Collection `b` of [`TypedSut`]: written through a batched `CollectionHandle`.
+#[derive(Collection, Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[collection(name = "harness_b")]
+pub struct HarnessB {
+    #[id]
+    pub id: u64,
+    pub v: Vec<u8>,
+    #[index]
+    pub tag: u8,
+}
+
+/// The typed handles of one open of [`TypedSut`]'s database, all over one adapter.
+struct TypedDb {
+    /// For checkpoints, compactions, flushes and the LSN watermarks.
+    adapter: WalStorageAdapter,
+    /// Collection `a`'s API (its own catalog over the same storage).
+    indexed: IndexedStorage<WalStorageAdapter>,
+    /// The database collection `b` is written through.
+    db: PrkDb,
+    /// Collection `b`'s batched handle: its worker's executor holds a clone of `db`.
+    b: CollectionHandle<HarnessB>,
+}
+
+/// The batching window for collection `b`: the linger timer never fires (an hour),
+/// so a batch executes only at the `flush` that follows every `put` — deterministic,
+/// and the only acknowledgement of a batched write is that flush (STO-07).
+fn harness_batching() -> BatchConfig {
+    BatchConfig {
+        linger_ms: 3_600_000,
+        max_batch_size: 64,
+        max_buffer_bytes: 1024 * 1024,
+        compression: Default::default(),
+    }
+}
+
+/// A harness key's collection byte and id.
+fn split_key(k: &Key) -> anyhow::Result<(u8, u64)> {
+    match k.as_slice() {
+        [coll @ (b'a' | b'b'), b'k', id] => Ok((*coll, u64::from(*id))),
+        _ => anyhow::bail!("TypedSut: {k:?} is not a harness (collection, id) key"),
+    }
+}
+
+/// The typed API over the WAL adapter on [`FaultFs`] (Task 2.18a, spec §7.1 "after 2d").
+///
+/// A harness key `[coll, b'k', id]` ([`crate::ops::key`]) is record `id` of collection
+/// `coll`: `a` is [`HarnessA`], written with `IndexedStorage::upsert` and deleted with
+/// `IndexedStorage::delete`; `b` is [`HarnessB`], written through
+/// `PrkDb::collection::<HarnessB>().with_batching(..)`, where each `put` is followed by
+/// `flush()` and only a successful flush acknowledges it (STO-07: a flush returning
+/// before the write is a lost acknowledged write at the next crash or power loss).
+/// Both collections share ids `0..8`, so a key codec that ignored the collection would
+/// mix them (KEY-01). `Checkpoint` and `Compact` run on the adapter underneath, so this
+/// SUT covers everything `FaultSut` does plus the typed layers.
+///
+/// A typed mutation writes several frames (catalog entries on first use, the record,
+/// index entries, an outbox entry), so [`Sut::unsynced_acked`] counts acknowledged
+/// mutations whose last frame is above the adapter's durable LSN: it records
+/// `max_offset()` after every acknowledged mutation.
+///
+/// Restarts close deterministically. Every batched `put` was flushed before it was
+/// acknowledged, so when the last `b` handle drops nothing is left unexecuted and the
+/// accumulator releases its executor's database at once (`batch_accumulator` module
+/// docs, STO-13); then the last adapter handle drops and releases the data-directory
+/// lock. [`TypedSut::close`] checks that nothing still holds the database instead of
+/// waiting for it, and the reopen is attempted once: a lingering holder or lock is a
+/// finding.
+///
+/// Secondary-index queries are not checked here: that is Task 2.18b, after Task 2.17
+/// (KEY-02, KEY-04).
+pub struct TypedSut {
+    fs: FaultFs,
+    mode: Mode,
+    open: Option<TypedDb>,
+    /// `max_offset()` after each acknowledged mutation since the last restart, oldest
+    /// first; entries at or below the durable LSN are pruned.
+    acked_ends: VecDeque<u64>,
+}
+
+impl TypedSut {
+    pub async fn new(mode: Mode) -> anyhow::Result<Self> {
+        let fs = FaultFs::new();
+        fs.mkdir_durable(Path::new("/db"))?;
+        let mut sut = Self {
+            fs,
+            mode,
+            open: None,
+            acked_ends: VecDeque::new(),
+        };
+        sut.open().await?;
+        Ok(sut)
+    }
+
+    async fn open(&mut self) -> anyhow::Result<()> {
+        let adapter = open_on_faultfs(&self.fs, self.mode).await?;
+        let db = PrkDb::builder()
+            .with_storage(adapter.clone())
+            .register_collection::<HarnessB>()
+            .build()?;
+        let indexed = IndexedStorage::new(Arc::new(adapter.clone()));
+        let b = db
+            .collection::<HarnessB>()
+            .with_batching(harness_batching());
+        self.open = Some(TypedDb {
+            adapter,
+            indexed,
+            db,
+            b,
+        });
+        self.acked_ends.clear();
+        Ok(())
+    }
+
+    /// Drops every handle without flushing anything, and fails unless that released the
+    /// database: no worker, executor or handle may still hold it (see the type docs).
+    async fn close(&mut self) -> anyhow::Result<()> {
+        let Some(TypedDb {
+            adapter,
+            indexed,
+            db,
+            b,
+        }) = self.open.take()
+        else {
+            return Ok(());
+        };
+        let storage = Arc::downgrade(db.storage());
+        drop(b);
+        drop(indexed);
+        drop(db);
+        let holders = storage.strong_count();
+        if holders > 0 {
+            anyhow::bail!(
+                "TypedSut: {holders} holder(s) kept the database after its last handle \
+                 dropped; the data directory would stay locked (STO-13)"
+            );
+        }
+        drop(adapter);
+        Ok(())
+    }
+
+    fn handles(&self) -> &TypedDb {
+        self.open.as_ref().expect("open")
+    }
+
+    /// Records the log position after an acknowledged mutation and forgets the
+    /// positions that are durable already.
+    fn acked(&mut self) {
+        let db = self.handles();
+        let durable = db.adapter.durable_lsn();
+        let end = db.adapter.max_offset();
+        while self.acked_ends.front().is_some_and(|&e| e <= durable) {
+            self.acked_ends.pop_front();
+        }
+        self.acked_ends.push_back(end);
+    }
+
+    /// Opens a second adapter on the same simulated disk while this one is open, for
+    /// tests of the data-directory lock: it must be refused.
+    pub async fn open_second_instance(&self) -> anyhow::Result<WalStorageAdapter> {
+        open_on_faultfs(&self.fs, self.mode).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Sut for TypedSut {
+    async fn put(&mut self, k: &Key, v: &Value) -> anyhow::Result<()> {
+        let (coll, id) = split_key(k)?;
+        let db = self.handles();
+        let (v, tag) = (v.clone(), index_tag(v));
+        if coll == b'a' {
+            db.indexed.upsert(&HarnessA { id, v, tag }).await?;
+        } else {
+            db.b.put(HarnessB { id, v, tag }).await?;
+            db.b.flush().await?;
+        }
+        self.acked();
+        Ok(())
+    }
+    async fn delete(&mut self, k: &Key) -> anyhow::Result<()> {
+        let (coll, id) = split_key(k)?;
+        let db = self.handles();
+        if coll == b'a' {
+            // `IndexedStorage::delete` takes the record, for its index values.
+            if let Some(record) = db.indexed.get::<HarnessA>(&id).await? {
+                db.indexed.delete(&record).await?;
+            }
+        } else {
+            db.b.delete(&id).await?;
+        }
+        self.acked();
+        Ok(())
+    }
+    async fn get(&mut self, k: &Key) -> anyhow::Result<Option<Value>> {
+        let (coll, id) = split_key(k)?;
+        let db = self.handles();
+        Ok(if coll == b'a' {
+            db.indexed.get::<HarnessA>(&id).await?.map(|r| r.v)
+        } else {
+            db.b.get(&id).await?.map(|r| r.v)
+        })
+    }
+    async fn reopen(&mut self) -> anyhow::Result<()> {
+        let db = self.handles();
+        db.b.flush().await?;
+        db.adapter.flush().await?;
+        self.close().await?;
+        self.open().await
+    }
+    async fn crash(&mut self) -> anyhow::Result<()> {
+        // A process exit: written data stays in FaultFs's page cache (and the last
+        // adapter handle's drop closes the log, which syncs).
+        self.close().await?;
+        self.open().await
+    }
+    async fn checkpoint(&mut self) -> anyhow::Result<()> {
+        Ok(self.handles().adapter.save_checkpoint_async().await?)
+    }
+    async fn compact(&mut self) -> anyhow::Result<()> {
+        self.handles().adapter.compact().await?;
+        Ok(())
+    }
+    async fn power_loss(&mut self, tear: Tear, fault_seed: u64) -> anyhow::Result<()> {
+        // The loss first, as in `FaultSut`: the old handles are stale afterwards.
+        self.fs
+            .power_loss(&mut ChaCha8Rng::seed_from_u64(fault_seed), tear);
+        self.close().await?;
+        self.open().await
+    }
+    fn unsynced_acked(&self) -> Option<u64> {
+        // Read durable first: it only grows, so a sync landing in between can only
+        // make the answer larger (conservative), never smaller.
+        let durable = self.open.as_ref()?.adapter.durable_lsn();
         Some(
-            entries
+            self.acked_ends
                 .iter()
-                .filter_map(|p| p.file_name()?.to_str())
-                .filter(|name| parse_segment_file_name(name).is_some())
-                .count(),
+                .rev()
+                .take_while(|&&e| e > durable)
+                .count() as u64,
         )
+    }
+    fn segment_first_lsns(&self) -> Option<Vec<u64>> {
+        segment_first_lsns_on(&self.fs)
     }
 }
 

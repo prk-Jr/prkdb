@@ -16,12 +16,30 @@ use rand_chacha::ChaCha8Rng;
 /// interleavings.
 pub const KEY_SPACE: u8 = 16;
 
+/// Ids per collection: [`KEY_SPACE`] keys are two collections of this many ids each.
+pub const IDS_PER_COLLECTION: u8 = 8;
+
 /// The single source of truth for turning a key index into an actual `Key`.
 /// Both the generator and the checker (via [`crate::model::Model`]) must go
 /// through this so that widening the generator's key space can never
 /// accidentally shrink what the checker verifies.
+///
+/// A key is `(collection, id)` (Task 2.18): `[b'a' + i / 8, b'k', i % 8]`, two
+/// collections `a` and `b` whose ids `0..8` collide across collections, which is what
+/// KEY-01 (collections sharing a key space) needs to be caught. SUTs over raw bytes
+/// store it as is; [`crate::sut::TypedSut`] maps it to a record of that collection.
 pub fn key(i: u8) -> Key {
-    vec![b'k', i]
+    vec![b'a' + i / IDS_PER_COLLECTION, b'k', i % IDS_PER_COLLECTION]
+}
+
+/// Distinct values of collection `a`'s indexed `tag` field.
+pub const TAGS: u8 = 4;
+
+/// The indexed `tag` of a collection `a` record holding `v`: its last byte modulo
+/// [`TAGS`]. Writing it keeps `IndexedStorage`'s index maintenance on the write path;
+/// querying it is Task 2.18b.
+pub fn index_tag(v: &Value) -> u8 {
+    v.last().copied().unwrap_or(0) % TAGS
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,8 +105,9 @@ pub enum Profile {
     /// The Phase 1 blocking table, frozen: the self-tests were tuned on its
     /// seeds and keep reproducing exactly, whatever `Blocking` later becomes.
     Core,
-    /// The gating profile: keyed power loss plus a full independent stream sequence. Needs a SUT
-    /// that can lose power (`FaultSut`).
+    /// The gating profile: keyed power loss, `Checkpoint` and `Compact` (Task 2.18a, spec
+    /// §7.1 "after 2d") plus a full independent stream sequence. Needs a SUT that can lose
+    /// power (`TypedSut`, the default, or `FaultSut`).
     Blocking,
     /// Everything implemented so far; failures are findings, not gates.
     Discovery,
@@ -176,11 +195,13 @@ const CORE_WEIGHTS: &[(Kind, u32)] = &[
     (Kind::Crash, 10),
 ];
 const BLOCKING_WEIGHTS: &[(Kind, u32)] = &[
-    (Kind::Put, 55),
-    (Kind::Delete, 20),
-    (Kind::Reopen, 8),
-    (Kind::Crash, 8),
-    (Kind::PowerLoss, 9),
+    (Kind::Put, 50),
+    (Kind::Delete, 18),
+    (Kind::Reopen, 7),
+    (Kind::Crash, 7),
+    (Kind::PowerLoss, 8),
+    (Kind::Checkpoint, 5),
+    (Kind::Compact, 5),
 ];
 const DISCOVERY_WEIGHTS: &[(Kind, u32)] = &[
     (Kind::Put, 51),
@@ -258,14 +279,19 @@ mod tests {
     }
 
     #[test]
-    fn blocking_never_checkpoints() {
-        for profile in [Profile::Core, Profile::Blocking] {
-            for seed in 0..50 {
-                assert!(
-                    !generate(seed, 200, profile).contains(&Op::Checkpoint),
-                    "{profile:?} generated a Checkpoint for seed {seed}"
-                );
-            }
+    fn core_never_checkpoints() {
+        for seed in 0..50 {
+            assert!(
+                !generate(seed, 200, Profile::Core).contains(&Op::Checkpoint),
+                "Core generated a Checkpoint for seed {seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn keyed_weight_tables_sum_to_100() {
+        for table in [CORE_WEIGHTS, BLOCKING_WEIGHTS, DISCOVERY_WEIGHTS] {
+            assert_eq!(table.iter().map(|(_, w)| w).sum::<u32>(), 100);
         }
     }
 
@@ -301,11 +327,12 @@ mod tests {
     }
 
     #[test]
-    fn discovery_compacts_and_blocking_does_not() {
-        assert!((0..20).any(|s| generate(s, 200, Profile::Discovery).contains(&Op::Compact)));
-        for profile in [Profile::Core, Profile::Blocking] {
-            assert!((0..50).all(|s| !generate(s, 200, profile).contains(&Op::Compact)));
+    fn discovery_and_blocking_compact_and_core_does_not() {
+        for profile in [Profile::Discovery, Profile::Blocking] {
+            assert!((0..20).any(|s| generate(s, 200, profile).contains(&Op::Compact)));
+            assert!((0..20).any(|s| generate(s, 200, profile).contains(&Op::Checkpoint)));
         }
+        assert!((0..50).all(|s| !generate(s, 200, Profile::Core).contains(&Op::Compact)));
     }
 
     #[test]
@@ -323,25 +350,7 @@ mod tests {
 
     #[test]
     fn op_kinds_follow_the_weight_tables() {
-        assert_eq!(
-            Profile::Blocking.op_kinds(),
-            vec![
-                "Put",
-                "Delete",
-                "Reopen",
-                "Crash",
-                "PowerLoss",
-                "StreamAppend",
-                "StreamRead",
-                "AdvanceClock",
-                "Roll",
-                "Retain",
-                "StreamReopen",
-                "StreamCrash",
-                "StreamPowerLoss",
-                "ChangeFeed"
-            ]
-        );
+        assert_eq!(Profile::Blocking.op_kinds(), OP_KIND_NAMES.to_vec());
         assert_eq!(
             Profile::Core.op_kinds(),
             vec!["Put", "Delete", "Reopen", "Crash"]
@@ -354,7 +363,17 @@ mod tests {
 
     #[test]
     fn key_and_key_space_agree() {
-        assert_eq!(key(0), vec![b'k', 0]);
-        assert_eq!(key(KEY_SPACE - 1), vec![b'k', KEY_SPACE - 1]);
+        assert_eq!(key(0), vec![b'a', b'k', 0]);
+        assert_eq!(key(7), vec![b'a', b'k', 7]);
+        assert_eq!(key(8), vec![b'b', b'k', 0]);
+        assert_eq!(key(KEY_SPACE - 1), vec![b'b', b'k', 7]);
+        let all: std::collections::BTreeSet<Key> = (0..KEY_SPACE).map(key).collect();
+        assert_eq!(all.len(), usize::from(KEY_SPACE), "keys are distinct");
+    }
+
+    #[test]
+    fn index_tag_is_the_last_byte_mod_tags() {
+        assert_eq!(index_tag(&b"v1-7".to_vec()), b'7' % TAGS);
+        assert_eq!(index_tag(&Vec::new()), 0);
     }
 }

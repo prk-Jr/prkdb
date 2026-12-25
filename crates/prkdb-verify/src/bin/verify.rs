@@ -1,15 +1,19 @@
 //! `verify` — model-based crash/restart harness driver (spec §7).
 //!
 //! Usage:
-//!   verify [--profile core|blocking|discovery|stream] [--mode durable|fast] [--sut fault|std]
-//!          [--seed N] [--seed-offset N] [--seeds K] [--ops M] [--help]
+//!   verify [--profile core|blocking|discovery|stream] [--mode durable|fast]
+//!          [--sut typed|fault|std] [--seed N] [--seed-offset N] [--seeds K] [--ops M] [--help]
 //!
 //! Flags (when a flag is given more than once, the later occurrence wins):
 //!   --profile <core|blocking|discovery|stream>  op-generation profile (default: blocking)
-//!   --mode <durable|fast>           the WAL's sync mode (default: durable); fast needs --sut fault
-//!   --sut <fault|std>               the WAL adapter on the simulated FaultFs (can lose power)
-//!                                   or on the real filesystem (cannot); default: fault for
-//!                                   blocking/discovery/stream, std for core
+//!   --mode <durable|fast>           the WAL's sync mode (default: durable); fast needs
+//!                                   --sut typed or fault
+//!   --sut <typed|fault|std>         typed: the typed collection API (an indexed upsert
+//!                                   collection and a batched handle) over the WAL adapter on
+//!                                   the simulated FaultFs; fault: the adapter's byte API on
+//!                                   FaultFs; both can lose power. std: the adapter on the
+//!                                   real filesystem, which cannot. Default: typed for
+//!                                   blocking/discovery, fault for stream, std for core
 //!   --seed N                        run exactly one seed N; equivalent to `--seed-offset N --seeds 1`
 //!   --seed-offset N                 first seed to run (default: 0)
 //!   --seeds K                       number of seeds to run (default: 200, must be >= 1)
@@ -17,28 +21,33 @@
 //!   --help, -h                      print this message and exit
 //!
 //! A green run prints `profile=<p> mode=<m> seeds=<n> checks=<c> ops=<Put:…,Delete:…,…>`
-//! (plus ` rolls=<r>`, the WAL segment rolls, on `--sut fault`) and still fails as
+//! (plus ` rolls=<r>`, the WAL segment rolls, on `--sut typed|fault`) and still fails as
 //! vacuous if no key was compared, if any op kind the profile enables never
-//! executed, or if a `fault` run never rolled a segment.
+//! executed, or if a FaultFs run never rolled a segment.
 
 use anyhow::{bail, Context, Result};
 use prkdb_verify::model::Mode;
 use prkdb_verify::ops::Profile;
 use prkdb_verify::runner::{run, Failure, Outcome, Report, RunConfig};
-use prkdb_verify::sut::{FaultSut, WalSut};
+use prkdb_verify::sut::{FaultSut, TypedSut, WalSut};
 
-const USAGE: &str = "verify [--profile core|blocking|discovery|stream] [--mode durable|fast] [--sut fault|std] [--seed N] [--seed-offset N] [--seeds K] [--ops M] [--help]
+const USAGE: &str = "verify [--profile core|blocking|discovery|stream] [--mode durable|fast] [--sut typed|fault|std] [--seed N] [--seed-offset N] [--seeds K] [--ops M] [--help]
 
 Flags (later flags override earlier ones):
   --profile <core|blocking|discovery|stream>  op-generation profile (default: blocking)
                                   core: the frozen Phase 1 table; blocking: the gate
-                                  (keyed PowerLoss plus streams); stream: stream harness only
-                                  discovery: everything implemented
-                                  (findings, not gates)
-  --mode <durable|fast>           the WAL's sync mode (default: durable); fast needs --sut fault
-  --sut <fault|std>               fault: the WAL adapter on the simulated FaultFs, which can
-                                  lose power; std: on the real filesystem, which cannot
-                                  (default: fault for blocking/discovery/stream, std for core)
+                                  (keyed PowerLoss, Checkpoint, Compact plus streams);
+                                  stream: stream harness only; discovery: everything
+                                  implemented (findings, not gates)
+  --mode <durable|fast>           the WAL's sync mode (default: durable); fast needs
+                                  --sut typed or fault
+  --sut <typed|fault|std>         typed: the typed collection API (collection a via
+                                  IndexedStorage::upsert, collection b via a batched
+                                  CollectionHandle) over the WAL adapter on the simulated
+                                  FaultFs; fault: the adapter's byte API on FaultFs; both
+                                  can lose power. std: the adapter on the real filesystem,
+                                  which cannot (default: typed for blocking/discovery,
+                                  fault for stream, std for core)
   --seed N                        run exactly one seed N (equivalent to --seed-offset N --seeds 1)
   --seed-offset N                 first seed to run (default: 0)
   --seeds K                       number of seeds to run (default: 200, must be >= 1)
@@ -46,12 +55,15 @@ Flags (later flags override earlier ones):
   --help, -h                      print this message and exit
 
 A green run prints `profile=<p> mode=<m> seeds=<n> checks=<c> ops=<Put:..,Delete:..,..>`
-(plus ` rolls=<r>` on --sut fault) and fails as vacuous if no key was compared, any op
-kind the profile enables never ran, or a fault run never rolled a WAL segment.";
+(plus ` rolls=<r>` on --sut typed|fault) and fails as vacuous if no key was compared, any
+op kind the profile enables never ran, or a FaultFs run never rolled a WAL segment.";
 
 /// Which storage the harness drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SutKind {
+    /// `TypedSut`: the typed collection API over the WAL adapter on `FaultFs`
+    /// (supports `PowerLoss`, `Checkpoint`, `Compact`).
+    Typed,
     /// `FaultSut`: the WAL adapter on `FaultFs` (supports `PowerLoss`).
     Fault,
     /// `WalSut`: the WAL adapter on the real filesystem.
@@ -61,6 +73,7 @@ enum SutKind {
 impl SutKind {
     fn parse(s: &str) -> Option<Self> {
         match s {
+            "typed" => Some(Self::Typed),
             "fault" => Some(Self::Fault),
             "std" => Some(Self::Std),
             _ => None,
@@ -69,6 +82,7 @@ impl SutKind {
 
     fn as_str(self) -> &'static str {
         match self {
+            Self::Typed => "typed",
             Self::Fault => "fault",
             Self::Std => "std",
         }
@@ -77,7 +91,8 @@ impl SutKind {
     fn default_for(profile: Profile) -> Self {
         match profile {
             Profile::Core => Self::Std,
-            Profile::Stream | Profile::Blocking | Profile::Discovery => Self::Fault,
+            Profile::Stream => Self::Fault,
+            Profile::Blocking | Profile::Discovery => Self::Typed,
         }
     }
 }
@@ -134,10 +149,10 @@ fn parse_args(args: &[String]) -> Result<Option<Args>> {
             }
             "--sut" => {
                 let v = val()?;
-                sut = Some(
-                    SutKind::parse(&v)
-                        .ok_or_else(|| anyhow::anyhow!("bad sut {v:?} (expected fault|std)"))?,
-                );
+                sut =
+                    Some(SutKind::parse(&v).ok_or_else(|| {
+                        anyhow::anyhow!("bad sut {v:?} (expected typed|fault|std)")
+                    })?);
             }
             "--seed" => {
                 config.first_seed = parse_u64(a, &val()?)?;
@@ -162,7 +177,7 @@ fn parse_args(args: &[String]) -> Result<Option<Args>> {
     if sut == SutKind::Std && config.mode == Mode::Fast {
         // `WalSut` always runs the WAL in Durable mode and cannot lose power,
         // so a Fast run on it would check nothing Fast-specific.
-        bail!("--mode fast needs --sut fault");
+        bail!("--mode fast needs --sut typed or fault");
     }
     Ok(Some(Args { config, sut }))
 }
@@ -231,6 +246,7 @@ fn main() -> Result<()> {
         .build()?;
     let mode = config.mode;
     let report: Report = match args.sut {
+        SutKind::Typed => rt.block_on(run(|| TypedSut::new(mode), config))?,
         SutKind::Fault => rt.block_on(run(|| FaultSut::new(mode), config))?,
         SutKind::Std => rt.block_on(run(WalSut::new, config))?,
     };

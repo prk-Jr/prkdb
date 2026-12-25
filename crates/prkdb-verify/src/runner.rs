@@ -13,7 +13,7 @@ use crate::checker::{check_after_power_loss, check_durable, CheckOutcome, Mismat
 use crate::model::{Mode, Model, Value};
 use crate::ops::{generate, Op, Profile, OP_KIND_NAMES};
 use crate::sut::{Sut, Unsupported};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 /// Executed ops per kind name (see [`Op::kind_name`]), plus [`FINAL_REOPEN`].
@@ -151,10 +151,12 @@ pub struct Report {
     /// explicit `Reopen` ops. A kind the profile enables but that shows 0
     /// here was never exercised, so a green run says nothing about it.
     pub op_counts: OpCounts,
-    /// Segment rolls across every seed run (each seed's final segment count
-    /// minus its first segment), or `None` if the SUT cannot count segments
-    /// ([`Sut::segment_count`]). `Some(0)` means no run ever crossed a segment
-    /// boundary, so roll and multi-segment recovery paths went untested.
+    /// Segment rolls across every seed run (each seed's distinct segments, sampled
+    /// after every op, minus its first), or `None` if the SUT cannot list segments
+    /// ([`Sut::segment_first_lsns`]). Counting distinct segments rather than the
+    /// final count keeps rolls visible after `Compact` removes old segments.
+    /// `Some(0)` means no run ever crossed a segment boundary, so roll and
+    /// multi-segment recovery paths went untested.
     pub segment_rolls: Option<u64>,
     pub failure: Option<Failure>,
 }
@@ -220,6 +222,13 @@ fn sut_failure(e: anyhow::Error, idx: usize, op: &Op) -> anyhow::Result<Outcome>
     })
 }
 
+/// Adds the SUT's current segments to `segments` (see [`Report::segment_rolls`]).
+fn sample_segments(sut: &dyn Sut, segments: &mut Option<BTreeSet<u64>>) {
+    if let Some(lsns) = sut.segment_first_lsns() {
+        segments.get_or_insert_with(BTreeSet::new).extend(lsns);
+    }
+}
+
 /// Runs `restart` (a `Reopen` or `Crash` op) and, if it succeeds, checks the
 /// SUT against `model`. Returns `Ok(Ok(compared))` on success, `Ok(Err(..))`
 /// with the finding on failure, and `Err` for a harness error. `idx` is the
@@ -260,7 +269,7 @@ async fn restart_and_check(
 /// carried in `Ok`, not `Err`. `Err` is reserved for harness errors,
 /// including a SUT reporting an op [`Unsupported`].
 pub async fn run_ops(sut: &mut dyn Sut, ops: &[Op], mode: Mode) -> anyhow::Result<Outcome> {
-    run_ops_counted(sut, ops, mode, &mut OpCounts::new()).await
+    run_ops_counted(sut, ops, mode, &mut OpCounts::new(), &mut None).await
 }
 
 async fn run_stream(ops: &[Op], mode: Mode, counts: &mut OpCounts) -> anyhow::Result<Outcome> {
@@ -276,18 +285,20 @@ async fn run_stream(ops: &[Op], mode: Mode, counts: &mut OpCounts) -> anyhow::Re
 }
 
 /// [`run_ops`], adding every executed op (including the implicit trailing
-/// reopen) to `counts`.
+/// reopen) to `counts`, and every segment the SUT had to `segments`.
 async fn run_ops_counted(
     sut: &mut dyn Sut,
     ops: &[Op],
     mode: Mode,
     counts: &mut OpCounts,
+    segments: &mut Option<BTreeSet<u64>>,
 ) -> anyhow::Result<Outcome> {
     if matches!(ops.first(), Some(Op::Stream(_))) {
         return run_stream(ops, mode, counts).await;
     }
     let mut model = Model::default();
     let mut checks = 0;
+    sample_segments(sut, segments);
 
     for (idx, op) in ops.iter().enumerate() {
         *counts.entry(op.kind_name()).or_default() += 1;
@@ -357,10 +368,13 @@ async fn run_ops_counted(
             let unsynced = usize::try_from(unsynced).unwrap_or(usize::MAX);
             model.mark_durable_prefix(model.pending.len().saturating_sub(unsynced));
         }
+        sample_segments(sut, segments);
     }
 
     *counts.entry(FINAL_REOPEN).or_default() += 1;
-    match restart_and_check(sut, &Op::Reopen, &model, ops.len()).await? {
+    let outcome = restart_and_check(sut, &Op::Reopen, &model, ops.len()).await?;
+    sample_segments(sut, segments);
+    match outcome {
         Ok(n) => Ok(Outcome::Pass { checks: checks + n }),
         Err(outcome) => Ok(*outcome),
     }
@@ -438,9 +452,13 @@ where
                 result
             } else {
                 let mut sut = make().await?;
-                let result = run_ops_counted(&mut sut, &ops, config.mode, &mut counts).await?;
-                if let Some(segments) = sut.segment_count() {
-                    *report.segment_rolls.get_or_insert(0) += segments.saturating_sub(1) as u64;
+                let mut segments = None;
+                let result =
+                    run_ops_counted(&mut sut, &ops, config.mode, &mut counts, &mut segments)
+                        .await?;
+                if let Some(segments) = segments {
+                    *report.segment_rolls.get_or_insert(0) +=
+                        segments.len().saturating_sub(1) as u64;
                 }
                 result
             };

@@ -9,13 +9,14 @@
 //! the real WAL storage end to end and is the actual Phase 1 gate. From Task
 //! 2.10b it runs the WAL adapter on `FaultFs` (`FaultSut`), so the blocking
 //! profile's `PowerLoss` ops are real simulated power cuts, in both Durable and
-//! Fast mode.
+//! Fast mode. From Task 2.18a the blocking profile also checkpoints and compacts,
+//! and its gate runs the typed collection API on the same adapter (`TypedSut`).
 
 use prkdb_verify::faultfs::Tear;
 use prkdb_verify::model::{Key, Mode, Value};
 use prkdb_verify::ops::{Op, Profile};
 use prkdb_verify::runner::{run, run_seeds, Failure, Outcome, RunConfig};
-use prkdb_verify::sut::{FaultSut, Sut};
+use prkdb_verify::sut::{FaultSut, Sut, TypedSut};
 
 /// Wraps a `FaultSut`, silently dropping every 10th `put` (acking it to the
 /// caller/model without ever writing it to storage) — a lossy implementation
@@ -52,6 +53,9 @@ impl Sut for LossySut {
     async fn checkpoint(&mut self) -> anyhow::Result<()> {
         self.inner.checkpoint().await
     }
+    async fn compact(&mut self) -> anyhow::Result<()> {
+        self.inner.compact().await
+    }
     async fn power_loss(&mut self, tear: Tear, fault_seed: u64) -> anyhow::Result<()> {
         self.inner.power_loss(tear, fault_seed).await
     }
@@ -81,9 +85,27 @@ async fn meta_harness_catches_a_lossy_sut() {
     );
 }
 
-/// The blocking profile (Put/Delete/Reopen/Crash/PowerLoss, no Checkpoint)
-/// must be green on current code in Durable mode: no findings, a non-vacuous
-/// number of checks performed, and at least one power loss survived.
+/// Every keyed op kind of `report`'s run executed: PowerLoss, Checkpoint and Compact
+/// above all, which only the blocking profile's gate exercises under power loss.
+fn assert_blocking_kinds_ran(report: &prkdb_verify::runner::Report) {
+    for kind in ["PowerLoss", "Checkpoint", "Compact"] {
+        assert!(
+            report.op_counts.get(kind).copied().unwrap_or(0) > 0,
+            "{kind} never ran: {:?}",
+            report.op_counts
+        );
+    }
+    assert!(
+        report.missing_op_kinds(Profile::Blocking).is_empty(),
+        "blocking kinds never executed: {:?}",
+        report.missing_op_kinds(Profile::Blocking)
+    );
+}
+
+/// The blocking profile (Put/Delete/Reopen/Crash/PowerLoss/Checkpoint/Compact over the
+/// typed collections, plus the stream sequence) must be green on current code in
+/// Durable mode: no findings, a non-vacuous number of checks performed, and every
+/// keyed op kind executed.
 #[tokio::test(flavor = "multi_thread")]
 async fn blocking_profile_is_green_on_current_code() {
     let cfg = RunConfig {
@@ -94,7 +116,7 @@ async fn blocking_profile_is_green_on_current_code() {
         mode: Mode::Durable,
         repro_attempts: 1,
     };
-    let report = run(|| FaultSut::new(Mode::Durable), &cfg)
+    let report = run(|| TypedSut::new(Mode::Durable), &cfg)
         .await
         .expect("harness error");
     assert!(
@@ -103,14 +125,10 @@ async fn blocking_profile_is_green_on_current_code() {
         report.failure
     );
     assert!(
-        report.checks > 0,
-        "vacuous run: no key comparisons were performed"
+        report.checks > report.stream_checks,
+        "vacuous run: no keyed comparisons were performed"
     );
-    assert!(
-        report.op_counts.get("PowerLoss").copied().unwrap_or(0) > 0,
-        "PowerLoss never ran: {:?}",
-        report.op_counts
-    );
+    assert_blocking_kinds_ran(&report);
 }
 
 /// True only for STO-01's own shape: a minimized sequence containing a
@@ -130,9 +148,9 @@ fn is_sto01(failure: &Failure) -> bool {
 /// `Checkpoint`, finds no checkpoint-shaped loss.
 #[tokio::test(flavor = "multi_thread")]
 async fn discovery_profile_checkpoint_keeps_every_key() {
-    // Discovery includes `PowerLoss`, which only the `FaultFs`-backed SUT supports.
+    // Discovery includes `PowerLoss`, which only the `FaultFs`-backed SUTs support.
     let report = run_seeds(
-        || FaultSut::new(Mode::Durable),
+        || TypedSut::new(Mode::Durable),
         0,
         100,
         60,
@@ -174,14 +192,15 @@ async fn report_counts_ops_per_kind() {
         report.missing_op_kinds(Profile::Blocking),
         report.op_counts
     );
-    // Discovery also enables Checkpoint and Compact, which a blocking run never executes.
-    assert_eq!(
-        report.missing_op_kinds(Profile::Discovery),
-        vec!["Checkpoint", "Compact"]
+    // From Task 2.18a a blocking run executes every keyed kind Discovery enables.
+    assert!(
+        report.missing_op_kinds(Profile::Discovery).is_empty(),
+        "{:?}",
+        report.missing_op_kinds(Profile::Discovery)
     );
     let formatted = report.format_op_counts();
     assert!(formatted.starts_with("Put:"), "{formatted}");
-    assert!(!formatted.contains("Checkpoint"), "{formatted}");
+    assert!(formatted.contains("Checkpoint:"), "{formatted}");
 }
 
 /// A Fast-mode SUT that loses data it had already synced must be caught: the checker
@@ -209,6 +228,9 @@ impl Sut for ForgetsSyncedKey {
     }
     async fn checkpoint(&mut self) -> anyhow::Result<()> {
         self.inner.checkpoint().await
+    }
+    async fn compact(&mut self) -> anyhow::Result<()> {
+        self.inner.compact().await
     }
     async fn power_loss(&mut self, tear: Tear, fault_seed: u64) -> anyhow::Result<()> {
         self.inner.power_loss(tear, fault_seed).await?;
@@ -275,15 +297,11 @@ async fn blocking_profile_is_green_in_fast_mode() {
         mode: Mode::Fast,
         repro_attempts: 1,
     };
-    let report = run(|| FaultSut::new(Mode::Fast), &cfg)
+    let report = run(|| TypedSut::new(Mode::Fast), &cfg)
         .await
         .expect("harness error");
     assert!(report.failure.is_none(), "{:?}", report.failure);
-    assert!(
-        report.op_counts.get("PowerLoss").copied().unwrap_or(0) > 0,
-        "PowerLoss never ran: {:?}",
-        report.op_counts
-    );
+    assert_blocking_kinds_ran(&report);
     assert!(
         report.segment_rolls.unwrap_or(0) > 0,
         "no segment ever rolled: {:?}",
@@ -319,6 +337,191 @@ async fn a_default_length_seed_rolls_segments() {
             total += rolls;
         }
         assert!(total >= 60, "{mode:?}: only {total} rolls in 20 seeds");
+    }
+}
+
+#[test]
+fn blocking_profile_checkpoints_and_compacts() {
+    let ops: Vec<Op> = (0..20)
+        .flat_map(|s| prkdb_verify::ops::generate(s, 200, Profile::Blocking))
+        .collect();
+    assert!(ops.iter().any(|o| matches!(o, Op::Checkpoint)));
+    assert!(ops.iter().any(|o| matches!(o, Op::Compact)));
+    assert!(
+        ops.iter()
+            .any(|o| matches!(o, Op::Put(k, _) if k[0] == b'a'))
+            && ops
+                .iter()
+                .any(|o| matches!(o, Op::Put(k, _) if k[0] == b'b')),
+        "both collections"
+    );
+}
+
+/// Rewrites a harness key into collection `a`, so collections `a` and `b` collide.
+fn in_collection_a(k: &Key) -> Key {
+    let mut k = k.clone();
+    k[0] = b'a';
+    k
+}
+
+/// KEY-01 through the harness: a SUT that ignores the collection must be caught.
+struct IgnoresCollection {
+    inner: TypedSut,
+}
+
+#[async_trait::async_trait]
+impl Sut for IgnoresCollection {
+    async fn put(&mut self, k: &Key, v: &Value) -> anyhow::Result<()> {
+        self.inner.put(&in_collection_a(k), v).await
+    }
+    async fn delete(&mut self, k: &Key) -> anyhow::Result<()> {
+        self.inner.delete(&in_collection_a(k)).await
+    }
+    async fn get(&mut self, k: &Key) -> anyhow::Result<Option<Value>> {
+        self.inner.get(&in_collection_a(k)).await
+    }
+    async fn reopen(&mut self) -> anyhow::Result<()> {
+        self.inner.reopen().await
+    }
+    async fn crash(&mut self) -> anyhow::Result<()> {
+        self.inner.crash().await
+    }
+    async fn checkpoint(&mut self) -> anyhow::Result<()> {
+        self.inner.checkpoint().await
+    }
+    async fn compact(&mut self) -> anyhow::Result<()> {
+        self.inner.compact().await
+    }
+    async fn power_loss(&mut self, tear: Tear, fault_seed: u64) -> anyhow::Result<()> {
+        self.inner.power_loss(tear, fault_seed).await
+    }
+    fn unsynced_acked(&self) -> Option<u64> {
+        self.inner.unsynced_acked()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn typed_harness_catches_colliding_collections() {
+    let cfg = RunConfig {
+        first_seed: 0,
+        seeds: 30,
+        ops: 60,
+        profile: Profile::Blocking,
+        mode: Mode::Durable,
+        repro_attempts: 1,
+    };
+    let report = run(
+        || async {
+            Ok(IgnoresCollection {
+                inner: TypedSut::new(Mode::Durable).await?,
+            })
+        },
+        &cfg,
+    )
+    .await
+    .expect("harness error");
+    let failure = report
+        .failure
+        .expect("a SUT that mixes collections a and b must be caught");
+    assert!(
+        matches!(&failure.outcome, Outcome::Mismatch { .. }),
+        "expected a value mismatch from the collision, got {:?}",
+        failure.outcome
+    );
+}
+
+/// Positive control for KEY-01: equal ids in collections `a` and `b` stay two records,
+/// across every kind of restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn typed_collections_with_equal_ids_stay_apart() {
+    for mode in [Mode::Durable, Mode::Fast] {
+        let mut sut = TypedSut::new(mode).await.unwrap();
+        let (a, b) = (prkdb_verify::ops::key(1), prkdb_verify::ops::key(9));
+        assert_eq!((a[0], a[2]), (b'a', 1));
+        assert_eq!((b[0], b[2]), (b'b', 1));
+        sut.put(&a, &b"in a".to_vec()).await.unwrap();
+        sut.put(&b, &b"in b".to_vec()).await.unwrap();
+        sut.checkpoint().await.unwrap();
+        for step in 0..3 {
+            match step {
+                0 => sut.reopen().await.unwrap(),
+                1 => sut.crash().await.unwrap(),
+                _ => sut.power_loss(Tear::None, 7).await.unwrap(),
+            }
+            assert_eq!(sut.get(&a).await.unwrap(), Some(b"in a".to_vec()));
+            assert_eq!(sut.get(&b).await.unwrap(), Some(b"in b".to_vec()));
+        }
+    }
+}
+
+/// Restarts release the data-directory lock without waiting: every reopen, crash and
+/// power loss succeeds on its single open attempt, and while the database is open a
+/// second instance on the same disk is refused as `Locked`.
+#[tokio::test(flavor = "multi_thread")]
+async fn typed_sut_restarts_release_the_lock_deterministically() {
+    use prkdb_types::error::StorageError;
+    for mode in [Mode::Durable, Mode::Fast] {
+        let mut sut = TypedSut::new(mode).await.unwrap();
+        for i in 0..30u8 {
+            let k = prkdb_verify::ops::key(i % prkdb_verify::ops::KEY_SPACE);
+            sut.put(&k, &vec![i]).await.unwrap();
+            match i % 3 {
+                0 => sut.reopen().await,
+                1 => sut.crash().await,
+                _ => sut.power_loss(Tear::None, u64::from(i)).await,
+            }
+            .unwrap_or_else(|e| panic!("{mode:?} restart {i} did not reopen at once: {e:#}"));
+            let Err(err) = sut.open_second_instance().await else {
+                panic!("{mode:?}: a second instance opened the locked data directory");
+            };
+            assert!(
+                matches!(
+                    err.downcast_ref::<StorageError>(),
+                    Some(StorageError::Locked(_))
+                ),
+                "{err:#}"
+            );
+        }
+    }
+}
+
+/// Tripwire for KEY-02's write path (Task 2.17): on this base `IndexedStorage::upsert`
+/// overwrites a record as a delete and a separate insert, so a Fast power cut that tears
+/// between them loses a record whose previous value was already durable (here made
+/// durable by collection `b`'s synced event). No prefix of the acknowledged writes
+/// explains a missing record. Found by `cargo xtask verify --profile blocking --mode fast
+/// --seed 16` (minimized). Task 2.17's single-frame `IndexedStorage` writes
+/// (`every_indexed_write_is_one_wal_frame`) remove the loss: this test then fails, and
+/// becomes the regression test asserting `is_pass()`.
+#[tokio::test(flavor = "multi_thread")]
+async fn typed_upsert_torn_by_power_loss_loses_the_record_tripwire() {
+    let a7 = prkdb_verify::ops::key(7);
+    let ops = vec![
+        Op::Put(a7.clone(), b"v16-23".to_vec()),
+        Op::Put(prkdb_verify::ops::key(8), b"v16-46".to_vec()),
+        Op::Put(a7.clone(), b"v16-75".to_vec()),
+        Op::PowerLoss {
+            tear: Tear::Prefix,
+            fault_seed: 8_058_716_532_553_726_203,
+        },
+    ];
+    let mut sut = TypedSut::new(Mode::Fast).await.unwrap();
+    let outcome = prkdb_verify::runner::run_ops(&mut sut, &ops, Mode::Fast)
+        .await
+        .expect("harness error");
+    match &outcome {
+        Outcome::Mismatch { mismatch, .. } => {
+            assert_eq!(mismatch.key, a7);
+            assert_eq!(mismatch.actual, None, "{mismatch:?}");
+            assert!(
+                mismatch.acceptable.iter().all(Option::is_some),
+                "{mismatch:?}"
+            );
+        }
+        other => panic!(
+            "the torn two-frame upsert no longer loses the record: if Task 2.17 merged, \
+             turn this tripwire into a regression test asserting a pass ({other:?})"
+        ),
     }
 }
 
