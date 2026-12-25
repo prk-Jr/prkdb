@@ -815,6 +815,67 @@ async fn test_snapshot_recovery() {
     }
 }
 
+// Attempt numbers can have gaps when writes fail. Verify exactly the
+// first 100 acknowledgements (or all of them for a short run).
+fn chaos_sample(acknowledged: &[u64]) -> anyhow::Result<&[u64]> {
+    anyhow::ensure!(
+        !acknowledged.is_empty(),
+        "no writes acknowledged during chaos"
+    );
+    Ok(&acknowledged[..acknowledged.len().min(100)])
+}
+
+async fn finish_chaos_writes(
+    running: &std::sync::atomic::AtomicBool,
+    writer: tokio::task::JoinHandle<Vec<u64>>,
+    restart: anyhow::Result<()>,
+) -> anyhow::Result<Vec<u64>> {
+    // Even on a failed restart, stop the writer before tearing down its cluster.
+    running.store(false, std::sync::atomic::Ordering::Relaxed);
+    let joined = writer.await;
+    restart?;
+    Ok(joined?)
+}
+
+#[test]
+fn chaos_sample_uses_acknowledged_ids_even_after_failed_attempts() {
+    let acknowledged = [1, 4, 7];
+    assert_eq!(chaos_sample(&acknowledged).unwrap(), acknowledged);
+    let many: Vec<u64> = (0..250).step_by(2).collect();
+    assert_eq!(chaos_sample(&many).unwrap(), &many[..100]);
+    assert!(chaos_sample(&[]).is_err());
+}
+
+#[tokio::test]
+async fn failed_chaos_restart_stops_and_joins_the_writer() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let running = Arc::new(AtomicBool::new(true));
+    let stopped = running.clone();
+    let writer = tokio::spawn(async move {
+        while stopped.load(Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+        }
+        vec![4]
+    });
+    let restart = Err(anyhow::anyhow!("node 3 restart refused"));
+    let err = finish_chaos_writes(&running, writer, restart)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("node 3 restart refused"));
+    assert!(!running.load(Ordering::Relaxed));
+    assert_eq!(Arc::strong_count(&running), 1);
+}
+
+#[tokio::test]
+async fn chaos_writer_failure_cannot_be_reported_as_a_short_sample() {
+    let running = std::sync::atomic::AtomicBool::new(true);
+    let writer = tokio::spawn(async { panic!("injected writer failure") });
+    assert!(finish_chaos_writes(&running, writer, Ok(())).await.is_err());
+}
+
 /// Test: Chaos Monkey - Continuous Load with Random Node Kills
 ///
 /// This is the DEEP INTEGRATED chaos test that:
@@ -874,6 +935,7 @@ async fn test_chaos_monkey_continuous_load() {
         // Spawn writer task - continuously writes with retries
         let writer_handle = tokio::spawn(async move {
             let mut current_node_idx = 0;
+            let mut acknowledged = Vec::new();
 
             while running_writer.load(Ordering::Relaxed) {
                 let key_num = write_count_writer.fetch_add(1, Ordering::Relaxed);
@@ -896,6 +958,7 @@ async fn test_chaos_monkey_continuous_load() {
                             {
                                 Ok(Ok(resp)) => {
                                     if resp.into_inner().success {
+                                        acknowledged.push(key_num);
                                         success_count_writer.fetch_add(1, Ordering::Relaxed);
                                         succeeded = true;
                                         break;
@@ -941,18 +1004,14 @@ async fn test_chaos_monkey_continuous_load() {
 
                 sleep(Duration::from_millis(WRITE_INTERVAL_MS)).await;
             }
+            acknowledged
         });
-
-        // Clone for chaos task (reserved for future use)
-        let _running_chaos = running.clone();
-
-        // Collect node IDs for chaos operations
-        let _node_ids: Vec<u64> = (1..=CLUSTER_SIZE as u64).collect();
 
         // Chaos monkey - kills random nodes and restarts them
         let start_time = std::time::Instant::now();
         let mut killed_nodes: Vec<u64> = Vec::new();
         let mut rng = rand::thread_rng();
+        let mut restart = Ok(());
 
         while start_time.elapsed() < Duration::from_secs(CHAOS_DURATION_SECS) {
             sleep(Duration::from_millis(KILL_INTERVAL_MS)).await;
@@ -984,7 +1043,11 @@ async fn test_chaos_monkey_continuous_load() {
                         "🔄 Chaos: Restarting node {} (still killed: {:?})",
                         revive, killed_nodes
                     );
-                    cluster.restart_node(revive).await.ok();
+                    if let Err(error) = cluster.restart_node(revive).await {
+                        restart =
+                            Err(error.context(format!("restarting node {revive} during chaos")));
+                        break;
+                    }
                 }
             }
 
@@ -1004,13 +1067,15 @@ async fn test_chaos_monkey_continuous_load() {
         }
 
         // Stop writer
-        running.store(false, Ordering::Relaxed);
-        writer_handle.await.ok();
+        let acknowledged = finish_chaos_writes(&running, writer_handle, restart).await?;
 
         // Restart all killed nodes for verification
         for node_id in killed_nodes {
             println!("🔄 Restarting node {} for verification", node_id);
-            cluster.restart_node(node_id).await.ok();
+            cluster
+                .restart_node(node_id)
+                .await
+                .map_err(|e| e.context(format!("restarting node {node_id} for verification")))?;
         }
 
         // Wait for cluster to stabilize
@@ -1035,9 +1100,18 @@ async fn test_chaos_monkey_continuous_load() {
         println!("\n🔍 Verifying data integrity...");
         let mut verified = 0;
         let mut missing = 0;
-        let sample_size = 100.min(total_successes as usize);
+        anyhow::ensure!(
+            acknowledged.len() as u64 == total_successes,
+            "acknowledgement count mismatch"
+        );
+        anyhow::ensure!(
+            total_successes + total_errors == total_writes,
+            "incomplete write accounting"
+        );
+        let sample = chaos_sample(&acknowledged)?;
+        let sample_size = sample.len();
 
-        for i in 0..sample_size {
+        for i in sample {
             let key = format!("chaos_key_{}", i).into_bytes();
             let expected_value = format!("chaos_value_{}", i).into_bytes();
 
@@ -1052,10 +1126,10 @@ async fn test_chaos_monkey_continuous_load() {
                     );
                 }
                 Err(e) => {
-                    // Some writes may have failed during chaos
+                    // The write was acknowledged. A read error does not establish data loss.
                     missing += 1;
                     if missing <= 5 {
-                        println!("⚠️ Key {} not found: {}", i, e);
+                        println!("⚠️ Read failed for acknowledged key {}: {}", i, e);
                     }
                 }
             }
@@ -1063,7 +1137,7 @@ async fn test_chaos_monkey_continuous_load() {
 
         println!("\n✅ VERIFICATION COMPLETE:");
         println!("   Verified: {}/{}", verified, sample_size);
-        println!("   Missing: {} (expected during chaos)", missing);
+        println!("   Read errors: {}", missing);
 
         // We expect high availability - at least 80% of sampled writes should be readable
         let verification_rate = verified as f64 / sample_size as f64;
@@ -1073,12 +1147,12 @@ async fn test_chaos_monkey_continuous_load() {
             verification_rate * 100.0
         );
 
-        cluster.stop_all().await;
         println!("\n🐵 CHAOS MONKEY TEST COMPLETE ✅");
         Ok::<(), anyhow::Error>(())
     }
     .await;
 
+    cluster.stop_all().await;
     if let Err(e) = result {
         println!("Test failed: {:?}", e);
         panic!("CHAOS MONKEY TEST FAILED: {:?}", e);
