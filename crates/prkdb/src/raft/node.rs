@@ -459,8 +459,11 @@ impl RaftNode {
 
     /// Handle ReadIndex RPC from a follower
     ///
-    /// Returns the current commit_index if this node is still the leader.
-    /// This enables linearizable follower reads without forwarding to the leader.
+    /// A stale caller term receives the current term and index zero, which
+    /// the RPC reports as unsuccessful. For the current term, the same quorum
+    /// and inherited-entry checks as [`Self::read_index`] apply. A read-only
+    /// cluster can remain unable to serve these reads after an election until
+    /// a current-term write commits the unresolved prefix.
     pub async fn handle_read_index(&self, term: u64) -> Result<(u64, u64), RaftError> {
         let current_term = *self.current_term.read().await;
 
@@ -526,6 +529,17 @@ impl RaftNode {
     /// commit index is captured first, then a majority must acknowledge, then the index is
     /// returned. A leader that cannot reach a majority now fails the read instead of
     /// answering it wrongly.
+    ///
+    /// # Availability after an election
+    ///
+    /// A newly elected leader can have entries from a previous term without
+    /// knowing whether the old leader acknowledged them. In that case this
+    /// method returns a replication error. A quorum heartbeat alone cannot
+    /// establish which writes committed. Committing a write in the new term
+    /// establishes the prefix and allows reads again. No automatic no-op is
+    /// appended, so a read-only workload can remain blocked indefinitely.
+    /// Callers requiring linearizability must propagate the failure and must
+    /// not silently fall back to a stale read.
     ///
     /// # Cost
     ///
