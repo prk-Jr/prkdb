@@ -120,12 +120,14 @@ pub fn raw_event_payload(k: &Key, v: &Value) -> Vec<u8> {
     [b"event:".as_slice(), k, b"=", v].concat()
 }
 
-/// Whether the change feed holds a put of `value` in the frame at LSN `seq >> 16`. The
-/// scan starts just below that frame. A compaction floor above that offset refuses it
+/// Raw values do not include the id, so require their exact storage key too.
+/// Typed values already encode the requested record id alongside its value.
+/// Scan from just below the frame at LSN `seq >> 16`. A higher compaction floor refuses it
 /// (`CompactedCursor`); then the scan starts at 0, which no floor refuses. The frame was
 /// just written, so it is its key's last write and compaction cannot have dropped it.
 async fn put_in_event_frame(
     db: &WalStorageAdapter,
+    raw_key: Option<&[u8]>,
     value: &[u8],
     seq: u64,
 ) -> anyhow::Result<bool> {
@@ -134,9 +136,14 @@ async fn put_in_event_frame(
         Err(StorageError::CompactedCursor { .. }) => db.get_changes_since(0).await?,
         result => result?,
     };
-    Ok(changes.iter().any(
-        |c| matches!(c, Change::Put { value: v, version, .. } if *version == lsn && v == value),
-    ))
+    Ok(changes.iter().any(|change| match change {
+        Change::Put {
+            key,
+            value: stored,
+            version,
+        } => *version == lsn && stored == value && raw_key.is_none_or(|expected| key == expected),
+        Change::Delete { .. } => false,
+    }))
 }
 
 pub struct WalSut {
@@ -217,13 +224,8 @@ impl Sut for WalSut {
     async fn outbox_rows(&mut self) -> anyhow::Result<Option<Vec<(String, Vec<u8>)>>> {
         Ok(Some(self.db().outbox_list().await?))
     }
-    async fn shares_frame(
-        &mut self,
-        _k: &Key,
-        v: &Value,
-        seq: u64,
-    ) -> anyhow::Result<Option<bool>> {
-        Ok(Some(put_in_event_frame(self.db(), v, seq).await?))
+    async fn shares_frame(&mut self, k: &Key, v: &Value, seq: u64) -> anyhow::Result<Option<bool>> {
+        Ok(Some(put_in_event_frame(self.db(), Some(k), v, seq).await?))
     }
 }
 
@@ -401,13 +403,8 @@ impl Sut for FaultSut {
     async fn outbox_rows(&mut self) -> anyhow::Result<Option<Vec<(String, Vec<u8>)>>> {
         Ok(Some(self.db().outbox_list().await?))
     }
-    async fn shares_frame(
-        &mut self,
-        _k: &Key,
-        v: &Value,
-        seq: u64,
-    ) -> anyhow::Result<Option<bool>> {
-        Ok(Some(put_in_event_frame(self.db(), v, seq).await?))
+    async fn shares_frame(&mut self, k: &Key, v: &Value, seq: u64) -> anyhow::Result<Option<bool>> {
+        Ok(Some(put_in_event_frame(self.db(), Some(k), v, seq).await?))
     }
     fn unsynced_acked(&self) -> Option<u64> {
         // Read durable first: it only grows, so a sync landing between the two
@@ -726,7 +723,7 @@ impl Sut for TypedSut {
         let stored =
             bincode::serde::encode_to_vec(event_record(k, v)?, bincode::config::standard())?;
         Ok(Some(
-            put_in_event_frame(&self.handles().adapter, &stored, seq).await?,
+            put_in_event_frame(&self.handles().adapter, None, &stored, seq).await?,
         ))
     }
     fn publishes_event(&self, k: &Key) -> bool {
@@ -823,6 +820,33 @@ async fn check_change_feed_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn event_frame_requires_the_requested_key_even_for_equal_values() -> anyhow::Result<()> {
+        let requested = crate::ops::event_key(0);
+        let other = crate::ops::event_key(1);
+        let value = b"same".to_vec();
+        let mut sut = FaultSut::new(Mode::Durable).await?;
+        sut.put(&requested, &value).await?;
+        // A stale read of the requested key will still match the expected bytes.
+        let seq = sut
+            .adapter()
+            .put_with_event(
+                &other,
+                &value,
+                EVENT_STREAM,
+                &raw_event_payload(&requested, &value),
+            )
+            .await?
+            .raw();
+        assert_eq!(sut.get(&requested).await?, Some(value.clone()));
+        assert_eq!(sut.shares_frame(&other, &value, seq).await?, Some(true));
+        assert_eq!(
+            sut.shares_frame(&requested, &value, seq).await?,
+            Some(false)
+        );
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn change_feed_survives_or_reports_divergence() {
