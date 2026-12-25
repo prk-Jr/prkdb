@@ -9,9 +9,24 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 CRITERION = {
-    "storage_bench": ["storage_put/durable/single_put", "storage_put/fast/single_put"],
-    "recovery_bench": ["recovery/durable/replay", "recovery/fast/replay"],
-    "e2e_throughput_bench": ["e2e/durable/batch", "e2e/fast/batch", "e2e_batch_10/batch"],
+    "storage_bench": [
+        f"storage_{group}/{mode}/{case}"
+        for mode in ("durable", "fast")
+        for group, case in [
+            ("put", "single_put"), ("batch", "batch_put_100"), ("get", "single_get"),
+            ("mixed", "mixed_70_30"), ("cache", "cache_hit_rate"),
+        ]
+    ],
+    "recovery_bench": [
+        f"recovery/{mode}/open_async_after_{source}"
+        for mode in ("durable", "fast")
+        for source in ("large_wal", "checkpoint_at_tail")
+    ],
+    "e2e_throughput_bench": [
+        "e2e/durable/batch_100_wal", "e2e/fast/batch_100_wal",
+        "e2e_throughput/single_event_1kb",
+        *[f"e2e_batch_{n}/batch_put_poll" for n in (10, 100, 1000)],
+    ],
     "cluster_write_bench": ["cluster_write/put_3_node_quorum"],
     "batch_bench": ["batch/100"],
     "query_bench": ["query/get"],
@@ -98,6 +113,28 @@ cat "$5"
                 )
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stdout, "")
+
+    def test_missing_workload_pair_preserves_baseline(self):
+        for bench, case in [
+            ("storage_bench", "single_get"),
+            ("recovery_bench", "open_async_after_large_wal"),
+            ("e2e_throughput_bench", "batch_100_wal"),
+        ]:
+            with self.subTest(bench=bench):
+                path = self.root / bench
+                original = path.read_text()
+                self.out.write_text("old baseline")
+                if bench == "e2e_throughput_bench":
+                    # Keep matching nonempty mode tables even for the sole WAL pair.
+                    path.write_text(original.replace(case, "wrong_workload"))
+                else:
+                    path.write_text("".join(
+                        line for line in original.splitlines(keepends=True) if case not in line
+                    ))
+                result = self.capture()
+                path.write_text(original)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.out.read_text(), "old baseline")
 
     def test_partial_criterion_rows_do_not_replace_previous_capture(self):
         for bench, row in [

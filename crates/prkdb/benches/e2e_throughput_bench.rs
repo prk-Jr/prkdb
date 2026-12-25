@@ -151,7 +151,8 @@ fn bench_e2e_throughput_wal_mode(c: &mut Criterion, label: &str, mode: SyncMode)
 
                 (db, config, dir)
             },
-            |(db, config, _dir)| async move {
+            |(db, config, dir)| async move {
+                debug_assert!(dir.path().is_dir());
                 // Write batch
                 let coll = db.collection::<BenchEvent>();
                 let events: Vec<BenchEvent> = (0..100)
@@ -161,15 +162,20 @@ fn bench_e2e_throughput_wal_mode(c: &mut Criterion, label: &str, mode: SyncMode)
                     })
                     .collect();
 
-                coll.put_batch(events).await.unwrap();
+                let writes = coll.put_batch(events).await.unwrap();
+                assert_eq!(writes.len(), 100);
+                assert!(writes.iter().all(|result| result.is_ok()));
 
-                // Read batch
                 let mut consumer = db.consumer::<BenchEvent>(config).await.unwrap();
                 let records = consumer.poll().await.unwrap();
-
+                assert_eq!(records.len(), 100);
                 black_box(records);
+
+                // Criterion drops the output after timing. Keep the WAL linked until
+                // the database closes and avoid accumulating live databases in a batch.
+                (db, dir)
             },
-            BatchSize::SmallInput,
+            BatchSize::PerIteration,
         )
     });
 

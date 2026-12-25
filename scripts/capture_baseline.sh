@@ -98,6 +98,31 @@ if "fast" in tables:
     durable = {name.replace("/durable/", "/fast/") for name in tables["durable"]}
     if durable != set(tables["fast"]):
         sys.exit(f"{path}: unmatched Durable and Fast benchmarks")
+    # Symmetry alone cannot detect a workload removed or renamed in both modes.
+    required = {
+        "storage_bench": {
+            "storage_put/durable/single_put",
+            "storage_batch/durable/batch_put_100",
+            "storage_get/durable/single_get",
+            "storage_mixed/durable/mixed_70_30",
+            "storage_cache/durable/cache_hit_rate",
+        },
+        "recovery_bench": {
+            "recovery/durable/open_async_after_large_wal",
+            "recovery/durable/open_async_after_checkpoint_at_tail",
+        },
+        "e2e_throughput_bench": {"e2e/durable/batch_100_wal"},
+    }[bench]
+    missing = required.difference(tables["durable"])
+    if missing:
+        sys.exit(f"{path}: missing required benchmark pairs: {sorted(missing)}")
+if bench == "e2e_throughput_bench":
+    independent = {"e2e_throughput/single_event_1kb"} | {
+        f"e2e_batch_{size}/batch_put_poll" for size in (10, 100, 1000)
+    }
+    missing = independent.difference(tables["mode_independent"])
+    if missing:
+        sys.exit(f"{path}: missing independent benchmarks: {sorted(missing)}")
 for mode, rows in tables.items():
     if not rows:
         sys.exit(f"{path}: no parsed rows for {mode}.{bench}")
