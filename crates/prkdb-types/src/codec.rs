@@ -135,7 +135,18 @@ macro_rules! scaled {
 
 /// Decodes one record's, Raft entry's or message's `bincode::Decode` value; the limit
 /// scales with the input, up to [`MAX_RECORD_CLAIM`] (module docs).
+#[inline]
 pub fn decode<T: bincode::Decode<()>>(bytes: &[u8]) -> Result<(T, usize), DecodeError> {
+    // Keep the first tier on the short path. Comparing lengths directly
+    // avoids scaling and checking the ceiling for small records.
+    if bytes.len() <= (1 << 20) / CLAIM_PER_INPUT_BYTE {
+        return decode_with_limit::<T, { 1 << 20 }>(bytes);
+    }
+    decode_large_record(bytes)
+}
+
+#[inline(never)]
+fn decode_large_record<T: bincode::Decode<()>>(bytes: &[u8]) -> Result<(T, usize), DecodeError> {
     if over_record_ceiling(bytes) {
         return Err(DecodeError::LimitExceeded);
     }
@@ -204,6 +215,23 @@ mod tests {
             assert_eq!(&decode_file::<Shape>(&plain).unwrap().0, v);
             assert_eq!(&decode_serde_file::<Shape>(&plain).unwrap().0, v);
         }
+    }
+
+    #[test]
+    fn first_record_tier_ends_at_exactly_one_eighth_mib() {
+        // The same truncated input claims 2 MiB. In the first tier the
+        // allocation limit fires first. In the next tier the bytes run out.
+        let mut bytes = declares_string_of(2 << 20);
+        bytes.resize(1 << 17, 0);
+        assert!(matches!(
+            decode::<Shape>(&bytes),
+            Err(DecodeError::LimitExceeded)
+        ));
+        bytes.push(0);
+        assert!(matches!(
+            decode::<Shape>(&bytes),
+            Err(DecodeError::UnexpectedEnd { .. })
+        ));
     }
 
     #[test]

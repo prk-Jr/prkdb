@@ -1143,7 +1143,7 @@ impl WalStorageAdapter {
     /// another key's value).
     async fn read_at(&self, key: &[u8], loc: RecordLoc) -> Result<ReadAt, StorageError> {
         let metrics = &self.inner.metrics;
-        if let Some((lsn, value)) = self.inner.cache.get(&key.to_vec()).await {
+        if let Some((lsn, value)) = self.inner.cache.get_borrowed(key).await {
             if lsn == loc.lsn {
                 metrics.record_cache_hit();
                 metrics.record_read((key.len() + value.len()) as u64);

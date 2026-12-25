@@ -322,7 +322,11 @@ impl Catalog {
         if let Some(id) = self.cache.get(name) {
             return Ok(*id);
         }
-        if let Some(id) = self.read_forward(name).await? {
+        // The key is stable across the allocation lock. Read the entry again
+        // under the lock, reusing the encoding even when another writer won.
+        let forward_key = self.forward_key(name)?;
+        if let Some(entry) = self.read_forward_at(name, &forward_key).await? {
+            let id = entry.id;
             self.remember(name, id);
             return Ok(id);
         }
@@ -330,7 +334,8 @@ impl Catalog {
         let _guard = self.lock.lock().await;
 
         // Another `Catalog` over this storage may have allocated it while this one waited.
-        if let Some(id) = self.read_forward(name).await? {
+        if let Some(entry) = self.read_forward_at(name, &forward_key).await? {
+            let id = entry.id;
             self.remember(name, id);
             return Ok(id);
         }
@@ -361,7 +366,7 @@ impl Catalog {
             type_name.as_bytes(),
         ]
         .concat();
-        self.storage.put(&self.forward_key(name)?, &forward).await?;
+        self.storage.put(&forward_key, &forward).await?;
         self.remember(name, id);
         Ok(id)
     }
@@ -447,7 +452,15 @@ impl Catalog {
         &self,
         name: &str,
     ) -> Result<Option<CollectionRecord>, StorageError> {
-        match self.storage.get(&self.forward_key(name)?).await? {
+        self.read_forward_at(name, &self.forward_key(name)?).await
+    }
+
+    async fn read_forward_at(
+        &self,
+        name: &str,
+        key: &[u8],
+    ) -> Result<Option<CollectionRecord>, StorageError> {
+        match self.storage.get(key).await? {
             Some(bytes) => {
                 let entry = decode_forward(&bytes)?;
                 self.records.insert(name.to_string(), entry.clone());

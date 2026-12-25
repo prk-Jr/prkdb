@@ -1,5 +1,6 @@
 use hashlink::LinkedHashMap;
 use prkdb_metrics::storage::StorageMetrics;
+use std::borrow::Borrow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
@@ -70,7 +71,7 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLruCache<K, V> {
 
     /// Get the shard index for a given key
     #[inline]
-    fn shard_index(&self, key: &K) -> usize {
+    fn shard_index<Q: Hash + ?Sized>(&self, key: &Q) -> usize {
         let mut hasher = DefaultHasher::new();
         key.hash(&mut hasher);
         (hasher.finish() as usize) % self.shard_count
@@ -78,9 +79,17 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLruCache<K, V> {
 
     /// Get a value from the cache
     pub async fn get(&self, key: &K) -> Option<V> {
-        let shard_idx = self.shard_index(key);
-        let mut shard = self.shards[shard_idx].write().await;
-        shard.get(key)
+        self.get_borrowed(key).await
+    }
+
+    /// Borrow guarantees the lookup hashes like the stored key, including
+    /// when selecting the shard before taking its lock.
+    pub(super) async fn get_borrowed<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        let mut shard = self.shards[self.shard_index(key)].write().await;
+        shard.map.to_back(key).cloned()
     }
 
     /// Insert a value into the cache
@@ -570,6 +579,22 @@ mod tests {
         assert_eq!(cache.len().await, 6);
         cache.clear().await;
         assert!(cache.is_empty().await);
+    }
+
+    #[tokio::test]
+    async fn borrowed_hits_promote_the_same_entry_as_owned_keys() {
+        let cache = ShardedLruCache::with_shard_count(2, 1);
+        cache.put(b"first".to_vec(), (7, vec![1])).await;
+        cache.put(b"second".to_vec(), (8, vec![2])).await;
+        assert_eq!(cache.get_borrowed(&b"first"[..]).await, Some((7, vec![1])));
+        cache.put(b"third".to_vec(), (9, vec![3])).await;
+        assert!(cache.get(&b"second".to_vec()).await.is_none());
+        assert_eq!(cache.get(&b"first".to_vec()).await, Some((7, vec![1])));
+        let sharded = ShardedLruCache::with_shard_count(64, 16);
+        for k in 0u8..64 {
+            sharded.put(vec![k], k).await;
+            assert_eq!(sharded.get_borrowed(&[k][..]).await, Some(k));
+        }
     }
 
     #[tokio::test]
