@@ -10,6 +10,9 @@ description = "Model-based crash/restart verification harness for PrkDB (not pub
 prkdb = { workspace = true }
 prkdb-core = { workspace = true, features = ["vfs-conformance"] }
 prkdb-types = { workspace = true }
+# TypedSut (Task 2.18a): records derived with `Collection` like a user's. The derive's
+# generated code names `prost_types` and `serde_json` (both below).
+prkdb-macros = { workspace = true }
 # Fuzz entry points (TST-07): the gRPC messages, and frame CRCs recomputed so mutations
 # reach the parsers behind the checksum.
 prkdb-proto = { workspace = true }
