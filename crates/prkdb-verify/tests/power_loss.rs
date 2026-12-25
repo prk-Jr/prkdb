@@ -714,10 +714,16 @@ async fn fast_event_sequence_is_durable_before_ack() {
 
 const TEARS: [Tear; 4] = [Tear::None, Tear::Prefix, Tear::ZeroTail, Tear::Garbage];
 
-/// EVT-01 (Task 2.21): an event sequence is never issued twice, even after every event
-/// was drained, the segments holding them and their removals were compacted away, and the
-/// power was cut with unsynced Fast writes in flight. Every later event, across a further
-/// clean reopen too, gets a sequence above everything ever published.
+/// EVT-01 (Task 2.21): an event sequence is never issued twice after every event was
+/// drained, the sealed segments holding the events and their removals were compacted,
+/// and the power was cut with unsynced Fast writes in flight. Every later event, across a
+/// further clean reopen too, gets a sequence above everything ever published, so a
+/// sequence that restarts per process or per open is caught.
+///
+/// Scope: live writes after the events (the filler and the active segment) still survive
+/// above them, so this does not exercise a log in which no frame above the events
+/// survives. The public API cannot produce one (the active segment always keeps the newest
+/// frames), so a next-LSN rule that relied on surviving frames alone is not tested here.
 #[tokio::test(flavor = "multi_thread")]
 async fn event_ids_never_repeat_after_drain_compact_and_power_loss() {
     for mode in [SyncMode::Durable, SyncMode::Fast] {
