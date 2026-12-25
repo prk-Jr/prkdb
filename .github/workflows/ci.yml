@@ -552,23 +552,17 @@ jobs:
       - run: cargo test -p prkdb --test chaos_tests chaos_test_memory_pressure -- --ignored --test-threads=1
 
   nightly-harness:
-    name: Nightly Crash/Restart Harness
+    name: Nightly Crash/Restart Harness (${{ matrix.mode }}, seed offset ${{ matrix.offset }})
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    # Measured locally: `time cargo xtask verify --profile blocking --seeds 200 --mode
-    # durable` is ~5s warm (debug profile), i.e. ~25ms/seed. Extrapolated to the 20k
-    # seeds run here that's ~500s (~8.3 min) of harness time; a cold GitHub-hosted
-    # runner also has to do a cold-cache debug build plus the discovery-profile step
-    # below, and none of that has been measured on the actual runner yet, so 40 minutes
-    # is a deliberately generous estimate rather than a tight one. Plan: after the first
-    # scheduled run reports its actual wall time, lower this to roughly 1.5x that
-    # observed figure instead of carrying the guess forward.
-    #
-    # Deliberately debug, not release: debug_assertions and overflow checks stay on,
-    # which is what a crash/restart harness is for, and a cold release build on a fresh
-    # runner is roughly break-even against a cold debug build anyway — release doesn't
-    # buy back enough compile time here to be worth losing those checks.
+    # Run 51627987817 spent 34 minutes on Durable alone. Give both modes
+    # disjoint ranges on independent runners, retaining debug assertions.
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [durable, fast]
+        offset: [0, 5000, 10000, 15000]
     timeout-minutes: 40
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
@@ -582,27 +576,18 @@ jobs:
         run: sudo apt-get install -y protobuf-compiler
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
-      # Both sync modes (Task 2.10b): blocking includes PowerLoss, and on the FaultFs SUT
-      # 2000 seeds measured ~12s warm per mode locally (debug), so 20k per mode is ~2 min.
-      - run: cargo xtask verify --profile blocking --seeds 20000 --mode durable
-      - run: cargo xtask verify --profile blocking --seeds 20000 --mode fast
-      # profile=discovery currently and deliberately fails (it reproduces STO-01, see
-      # the ledger), so it must never gate the workflow. It stays here, non-blocking,
-      # as a standing repro/detection signal until STO-01 is fixed.
-      - name: Discovery profile (non-blocking; reproduces STO-01 by design)
+      - name: Run blocking crash and restart checks
+        run: cargo xtask verify --profile blocking --seeds 5000 --seed-offset ${{ matrix.offset }} --mode ${{ matrix.mode }}
+      # Discovery is a separate diagnostic. Run it once for each mode.
+      - name: Discovery profile (non-blocking)
         id: discovery
+        if: matrix.offset == 0
         continue-on-error: true
-        run: |
-          cargo xtask verify --profile discovery --seeds 2000 --mode durable
-          cargo xtask verify --profile discovery --seeds 2000 --mode fast
-      # Surfaces the outcome even though the step itself can't fail the job: a
-      # continue-on-error step that silently stays green forever is easy to forget
-      # about. Expected to say "failure" until STO-01 is fixed; once it starts
-      # reporting "success", remove continue-on-error above and update the ledger.
+        run: cargo xtask verify --profile discovery --seeds 2000 --mode ${{ matrix.mode }}
       - name: Publish discovery-profile outcome
-        if: always()
+        if: always() && matrix.offset == 0
         run: |
-          echo "Discovery profile outcome: ${{ steps.discovery.outcome }} (expected: failure, until STO-01 is fixed)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Discovery (${{ matrix.mode }}) outcome: ${{ steps.discovery.outcome }}" >> "$GITHUB_STEP_SUMMARY"
       # TODO(Task 1.12): once the §6.1 Criterion benches exist, add the nightly trend
       # step here — run them with `--output-format bencher` and publish via
       # `benchmark-action/github-action-benchmark@v1` (tool: cargo, gh-pages-branch:
