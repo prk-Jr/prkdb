@@ -464,26 +464,45 @@ impl RaftNode {
     pub async fn handle_read_index(&self, term: u64) -> Result<(u64, u64), RaftError> {
         let current_term = *self.current_term.read().await;
 
-        // Reply false if term < currentTerm
+        // The RPC encodes stale caller terms as success=false (index zero).
+        // Local reads must never mistake that sentinel for a valid read.
         if term < current_term {
-            return Ok((current_term, 0)); // Stale term
+            return Ok((current_term, 0));
+        }
+        if term > current_term {
+            return Err(RaftError::NotLeader(None));
+        }
+        Ok((term, self.confirmed_read_index(term).await?))
+    }
+
+    async fn confirmed_read_index(&self, term: u64) -> Result<u64, RaftError> {
+        if *self.state.read().await != RaftState::Leader {
+            return Err(RaftError::NotLeader(self.get_leader().await));
         }
 
-        // Check if we're still the leader
-        let state = self.state.read().await;
-        if *state != RaftState::Leader {
-            let known_leader = *self.leader_id.read().await;
-            return Err(RaftError::NotLeader(known_leader));
+        // The previous leader may have acknowledged an entry before its
+        // commit watermark reached us. A quorum heartbeat proves leadership,
+        // not whether that inherited suffix was committed. Until a write in
+        // this term commits the prefix, refuse to serve an uncertain read.
+        // Check the first pending entry: a newer proposal can hide an older
+        // entry at the head of the suffix. No locks span the network round.
+        let index = *self.commit_index.read().await;
+        {
+            let log = self.log.read().await;
+            let pending = log.partition_point(|entry| entry.index <= index);
+            if log.get(pending).is_some_and(|entry| entry.term != term) {
+                return Err(prkdb_types::error::StorageError::Replication(
+                    "ReadIndex unavailable until the inherited log prefix is committed".into(),
+                )
+                .into());
+            }
         }
-
-        // Get current commit index
-        let commit_idx = *self.commit_index.read().await;
-
-        // Note: For full linearizability, we should confirm leadership
-        // with a heartbeat round to majority. For now, we trust our
-        // leadership status which is good enough for most cases.
-
-        Ok((current_term, commit_idx))
+        self.confirm_leadership(term).await?;
+        let current = self.current_term.read().await;
+        if *current != term || *self.state.read().await != RaftState::Leader {
+            return Err(RaftError::NotLeader(None));
+        }
+        Ok(index)
     }
 
     /// ReadIndex: the commit index a linearizable read may be served at.
@@ -519,10 +538,7 @@ impl RaftNode {
         // Capture the index *before* confirming leadership. Doing it after would let a
         // commit that landed during the round leak into a read that is meant to reflect
         // the state as of the moment the read began.
-        let (_, index) = self.handle_read_index(current_term).await?;
-
-        self.confirm_leadership(current_term).await?;
-        Ok(index)
+        self.confirmed_read_index(current_term).await
     }
 
     /// Exchange a heartbeat round with a majority, proving this node still leads in `term`.
@@ -554,7 +570,6 @@ impl RaftNode {
             return Err(RaftError::NotLeader(None));
         };
 
-        let commit_index = *self.commit_index.read().await;
         let partition_id = self.config.partition_id;
         let leader_id = self.config.local_node_id;
 
@@ -569,12 +584,14 @@ impl RaftNode {
                     leader_id,
                     prev_log_index: 0,
                     prev_log_term: 0,
-                    leader_commit: commit_index,
+                    // This probe proves no matching log prefix. Only ordinary
+                    // replication may move the follower's commit watermark.
+                    leader_commit: 0,
                     entries: vec![],
                 };
                 pool.send_append_entries(peer_id, &addr, request, partition_id)
                     .await
-                    .map(|response| response.term)
+                    .map(|response| (response.term, response.success))
             });
         }
 
@@ -582,12 +599,12 @@ impl RaftNode {
         let mut acks = 1usize; // this node
         while let Some(result) = round.next().await {
             match result {
-                Ok(peer_term) if peer_term > term => {
+                Ok((peer_term, _)) if peer_term > term => {
                     // Someone has moved on; this node is not the leader any more, whatever
                     // its local state still says.
                     return Err(RaftError::NotLeader(None));
                 }
-                Ok(_) => {
+                Ok((peer_term, true)) if peer_term == term => {
                     acks += 1;
                     if acks >= majority {
                         return Ok(());
@@ -595,7 +612,7 @@ impl RaftNode {
                 }
                 // Unreachable peers are not failures in themselves — only failing to
                 // reach a majority is.
-                Err(_) => {}
+                Ok(_) | Err(_) => {}
             }
         }
 
@@ -1272,6 +1289,21 @@ impl RaftNode {
             }
         }
 
+        // Only a contiguous extension of the verified prefix can establish
+        // a match. Validate the whole range before modifying the local log.
+        let mut matched = prev_log_index;
+        for entry in &entries {
+            if matched.checked_add(1) != Some(entry.index) {
+                return AppendEntriesResult {
+                    term: *current_term,
+                    success: false,
+                    conflict_index: prev_log_index.saturating_add(1),
+                    conflict_term: 0,
+                };
+            }
+            matched = entry.index;
+        }
+
         // 3. Delete conflicting entries and append new ones
         if !entries.is_empty() {
             let mut handles = Vec::with_capacity(entries.len());
@@ -1373,18 +1405,14 @@ impl RaftNode {
 
         drop(log); // Release log lock
 
-        // 5. If leaderCommit > commitIndex, set commitIndex =
-        // min(leaderCommit, index of last new entry)
-        let should_notify = if leader_commit > *commit_index {
-            let log_len = self.log.read().await.len() as u64;
-            let new_commit = std::cmp::min(leader_commit, log_len);
-            let old_commit = *commit_index;
+        // A follower can have a longer, divergent suffix. Even an empty
+        // heartbeat may advance commit only through its proven prev_log_index.
+        let new_commit = leader_commit.min(matched);
+        let should_notify = new_commit > *commit_index;
+        if should_notify {
             *commit_index = new_commit;
             tracing::debug!("Updated commit_index to {}", new_commit);
-            new_commit > old_commit
-        } else {
-            false
-        };
+        }
 
         let result = AppendEntriesResult {
             term: *current_term,
@@ -2266,6 +2294,170 @@ mod tests {
         ) -> Result<(), super::super::state_machine::StateMachineError> {
             Ok(())
         }
+    }
+
+    // Two votes are a quorum. Drive the leadership change explicitly so the
+    // result cannot depend on election timers or losing a packet by chance.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_index_cannot_skip_an_inherited_majority_write() {
+        use crate::raft::{
+            partition_manager::PartitionManager, rpc::raft_service_server::RaftServiceServer,
+            rpc_client::RpcClientPool, service::RaftServiceImpl,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = ClusterConfig::default();
+        config.nodes.push((2, addr));
+        let (storage, _dir) = create_test_storage();
+        let node = RaftNode::new(config.clone(), storage, Arc::new(MockStateMachine));
+        config.local_node_id = 2;
+        config.listen_addr = addr;
+        let peer_dir = TempDir::new().unwrap();
+        let manager = Arc::new(
+            PartitionManager::new(1, config, peer_dir.path().to_owned(), |_, _| {
+                Arc::new(MockStateMachine)
+            })
+            .unwrap(),
+        );
+        let peer = manager.get_partition(0).unwrap();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(RaftServiceServer::new(RaftServiceImpl::new(manager)))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        *node.rpc_pool.write().await = Some(Arc::new(RpcClientPool::new(1)));
+
+        // Both logs contain v21. Only the old leader has learned that it
+        // committed before the election. The new leader knows just v20.
+        let entries: Vec<_> = [b"v20", b"v21"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| crate::raft::rpc::LogEntry {
+                term: 1,
+                index: i as u64 + 1,
+                data: v.to_vec(),
+            })
+            .collect();
+        assert!(
+            peer.handle_append_entries(1, 2, 0, 0, 2, entries.clone())
+                .await
+                .1
+        );
+        assert!(node.handle_append_entries(1, 2, 0, 0, 1, entries).await.1);
+        assert_eq!(peer.commit_index().await, 2);
+        assert_eq!(node.commit_index().await, 1);
+        *node.current_term.write().await = 2;
+        *node.state.write().await = RaftState::Candidate;
+        assert!(node.claim_leadership(2, 2).await);
+        let early = node.read_index().await;
+        let remote = node.handle_read_index(2).await;
+
+        // After a current-term entry commits, the same quorum must serve reads.
+        node.log.write().await.push(LogEntry {
+            term: 2,
+            index: 3,
+            data: b"v22".to_vec(),
+        });
+        let current = crate::raft::rpc::LogEntry {
+            term: 2,
+            index: 3,
+            data: b"v22".to_vec(),
+        };
+        assert!(
+            peer.handle_append_entries(2, 1, 2, 1, 2, vec![current])
+                .await
+                .1
+        );
+        // Appending a current-term proposal locally is not a commit.
+        let pending = node.read_index().await;
+        let mut matched = FollowerState::new(3);
+        matched.match_index = 3;
+        node.followers.write().await.insert(2, matched);
+        node.update_commit_index().await;
+        assert_eq!(node.read_index().await.unwrap(), 3);
+        assert_eq!(node.handle_read_index(2).await.unwrap(), (2, 3));
+        assert_eq!(node.handle_read_index(1).await.unwrap(), (2, 0));
+        *node.rpc_pool.write().await = None;
+        assert!(node.handle_read_index(2).await.is_err());
+        server.abort();
+        let _ = server.await;
+        assert!(
+            !matches!(early, Ok(index) if index < 2),
+            "stale read barrier {early:?}"
+        );
+        assert!(matches!(
+            early,
+            Err(RaftError::Storage(
+                prkdb_types::error::StorageError::Replication(_)
+            ))
+        ));
+        assert!(remote.is_err(), "follower RPC returned {remote:?}");
+        assert!(
+            pending.is_err(),
+            "uncommitted proposal authorized {pending:?}"
+        );
+        // ReadIndex probes carry no log prefix proof. They cannot commit
+        // the peer's local suffix, even when the leader is farther ahead.
+        assert_eq!(peer.commit_index().await, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn empty_probe_does_not_commit_a_divergent_suffix() {
+        let (storage, _dir) = create_test_storage();
+        let node = RaftNode::new(
+            ClusterConfig::default(),
+            storage,
+            Arc::new(MockStateMachine),
+        );
+        let entry = crate::raft::rpc::LogEntry {
+            term: 1,
+            index: 1,
+            data: b"old".to_vec(),
+        };
+        assert!(
+            node.handle_append_entries(1, 2, 0, 0, 0, vec![entry])
+                .await
+                .1
+        );
+        assert!(node.handle_append_entries(2, 3, 0, 0, 1, vec![]).await.1);
+        assert_eq!(node.commit_index().await, 0);
+        // A heartbeat proving the last index and term can advance it.
+        assert!(node.handle_append_entries(2, 3, 1, 1, 1, vec![]).await.1);
+        assert_eq!(node.commit_index().await, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn partial_replication_can_only_commit_its_matched_prefix() {
+        let (storage, _dir) = create_test_storage();
+        let node = RaftNode::new(
+            ClusterConfig::default(),
+            storage,
+            Arc::new(MockStateMachine),
+        );
+        let entry = |index| crate::raft::rpc::LogEntry {
+            term: 1,
+            index,
+            data: vec![42],
+        };
+        assert!(
+            node.handle_append_entries(1, 2, 0, 0, 0, vec![entry(1), entry(2)])
+                .await
+                .1
+        );
+        assert!(
+            node.handle_append_entries(2, 3, 0, 0, 2, vec![entry(1)])
+                .await
+                .1
+        );
+        assert_eq!(node.commit_index().await, 1);
+        assert!(
+            !node
+                .handle_append_entries(2, 3, 1, 1, 3, vec![entry(3)])
+                .await
+                .1
+        );
+        assert_eq!(node.commit_index().await, 1);
+        assert_eq!(node.get_last_log_info().await, (2, 1));
     }
 
     /// RFT-11: a peer-supplied `last_included_index` of u64::MAX is refused before the
