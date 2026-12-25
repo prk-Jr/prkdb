@@ -432,6 +432,10 @@ fn read_full(file: &dyn VfsFile, offset: u64, buf: &mut [u8]) -> io::Result<usiz
             break;
         }
         read += n;
+        // A positive read must advance the destination. Catch a stalled
+        // cursor at its source before any recovery test spins forever.
+        #[cfg(test)]
+        assert!(read >= n, "segment read did not advance");
     }
     Ok(read)
 }
