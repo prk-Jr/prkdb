@@ -120,16 +120,20 @@ pub fn raw_event_payload(k: &Key, v: &Value) -> Vec<u8> {
     [b"event:".as_slice(), k, b"=", v].concat()
 }
 
-/// Whether the change feed holds a put of `value` in the frame at LSN `seq >> 16`. Reads
-/// from offset 0, which no compaction floor refuses; the frame was just written, so it is
-/// its key's last write and compaction cannot have dropped it.
+/// Whether the change feed holds a put of `value` in the frame at LSN `seq >> 16`. The
+/// scan starts just below that frame. A compaction floor above that offset refuses it
+/// (`CompactedCursor`); then the scan starts at 0, which no floor refuses. The frame was
+/// just written, so it is its key's last write and compaction cannot have dropped it.
 async fn put_in_event_frame(
     db: &WalStorageAdapter,
     value: &[u8],
     seq: u64,
 ) -> anyhow::Result<bool> {
     let lsn = seq >> 16;
-    let changes = db.get_changes_since(0).await?;
+    let changes = match db.get_changes_since(lsn.saturating_sub(1)).await {
+        Err(StorageError::CompactedCursor { .. }) => db.get_changes_since(0).await?,
+        result => result?,
+    };
     Ok(changes.iter().any(
         |c| matches!(c, Change::Put { value: v, version, .. } if *version == lsn && v == value),
     ))
