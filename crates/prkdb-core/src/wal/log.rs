@@ -2381,13 +2381,15 @@ mod tests {
     struct BlockingFile {
         fail_sync: bool,
         inner: Arc<dyn VfsFile>,
-        barrier: Arc<Barrier>,
+        barrier: Option<Arc<Barrier>>,
         calls: AtomicU64,
     }
     impl VfsFile for BlockingFile {
         fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
             if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
-                self.barrier.wait();
+                if let Some(barrier) = &self.barrier {
+                    barrier.wait();
+                }
             }
             self.inner.write_at(offset, buf)
         }
@@ -2409,7 +2411,7 @@ mod tests {
     }
     struct BlockingVfs {
         fail_sync: bool,
-        barrier: Arc<Barrier>,
+        barrier: Option<Arc<Barrier>>,
     }
     impl Vfs for BlockingVfs {
         fn open(&self, p: &Path, m: OpenMode) -> std::io::Result<Arc<dyn VfsFile>> {
@@ -2449,16 +2451,17 @@ mod tests {
     #[tokio::test]
     async fn fast_write_ahead_of_event_does_not_inherit_its_sync_failure() {
         let dir = tempfile::tempdir().unwrap();
-        let barrier = Arc::new(Barrier::new(2));
         let vfs = Arc::new(BlockingVfs {
             fail_sync: true,
-            barrier: barrier.clone(),
+            barrier: None,
         });
         let mut o = opts(SyncMode::Fast);
         o.sync_interval = Duration::from_secs(3600);
         let (wal, _) = Wal::open(vfs, dir.path(), o, 1, &mut |_, _, _| Ok(())).unwrap();
         // Hold the first write through admission of both subsequent requests.
-        let vfs_barrier = barrier.clone();
+        // If the writer drops the hook without publishing, the notification
+        // channel closes and the test fails instead of waiting on a barrier.
+        let (resume, release) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
         let first = wal
             .append_reserved(
@@ -2466,12 +2469,11 @@ mod tests {
                 vec![1],
                 Some(Box::new(move |_| {
                     tx.send(()).unwrap();
-                    barrier.wait();
+                    release.recv().unwrap();
                 })),
             )
             .unwrap();
-        // Release BlockingFile's first write, then wait for its publication hook.
-        vfs_barrier.wait();
+        // Wait until the first write has reached publication.
         rx.recv().unwrap();
         let ordinary = wal
             .append_reserved(wal.reserve(1).await.unwrap(), vec![2], None)
@@ -2487,7 +2489,7 @@ mod tests {
                 }),
             )
             .unwrap();
-        vfs_barrier.wait();
+        resume.send(()).unwrap();
         first.await.unwrap();
         ordinary.await.unwrap();
         assert!(event.await.is_err());
@@ -2500,7 +2502,7 @@ mod tests {
         let barrier = Arc::new(Barrier::new(2));
         let vfs = Arc::new(BlockingVfs {
             fail_sync: false,
-            barrier: barrier.clone(),
+            barrier: Some(barrier.clone()),
         });
         let mut o = opts(SyncMode::Fast);
         o.max_queued_bytes = 8; // tiny, so a second reservation must wait
@@ -3210,18 +3212,26 @@ mod boundary_tests {
                 recv,
             )
         };
-        let (first, first_reply) = append(None);
         shared.queued_bytes.store(1, Ordering::Release);
         shared.oldest_enqueued_ms.store(11, Ordering::Release);
-        tx.send(first).unwrap();
         let observer = shared.clone();
         let (second, second_reply) = append(Some(Box::new(move |_| {
             assert_ne!(observer.oldest_enqueued_ms.load(Ordering::Acquire), 0);
         })));
         let producer = shared.clone();
         let (reply, closed) = oneshot::channel();
+        // Stage the next requests after batch collection. The producer's byte
+        // count becomes visible at the interleaving point below. Keeping the
+        // sender out of the probe also makes a skipped probe observable.
+        let enqueue = tx.clone();
+        let (first, first_reply) = append(Some(Box::new(move |_| {
+            enqueue.send(second).unwrap();
+            enqueue.send(Request::Close { reply }).unwrap();
+        })));
+        tx.send(first).unwrap();
+        drop(tx);
         BEFORE_CLEAR.set(Some(Box::new(move || {
-            // Enqueue after the writer observed zero bytes, while the old timestamp
+            // The writer observed zero bytes, while the old timestamp
             // still prevents the producer from installing its own.
             assert_eq!(producer.queued_bytes.fetch_add(1, Ordering::AcqRel), 0);
             assert_eq!(
@@ -3233,10 +3243,9 @@ mod boundary_tests {
                 ),
                 Err(11)
             );
-            tx.send(second).unwrap();
-            tx.send(Request::Close { reply }).unwrap();
         })));
         writer_body(shared, &rx, &mut active, &opts, dir.path(), &shared.vfs);
+        assert!(BEFORE_CLEAR.take().is_none(), "queue probe was skipped");
         assert_eq!(first_reply.blocking_recv().unwrap().unwrap().lsn, 1);
         assert_eq!(second_reply.blocking_recv().unwrap().unwrap().lsn, 2);
         closed.blocking_recv().unwrap().unwrap();
