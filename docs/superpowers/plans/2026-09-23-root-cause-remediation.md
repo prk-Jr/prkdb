@@ -6349,6 +6349,7 @@ Invert the KEY-04 tripwire into `key04_secondary_indexes_survive_reopen` (same s
 **Split (decision `docs/remediation/decisions/2026-12-24-typed-event-harness.md`).** Only the index queries depend on Task 2.17, so the task lands in two parts:
 
 - **2.18a** (`wip-2.18a-events`, before 2.17): everything below except index queries. `TypedSut` restarts close deterministically: drop every handle, fail if anything still holds the database (batched puts are flushed before acknowledgement, so the accumulator releases its executor at once, `0d3bfbe`), and open once. A `Locked` reopen is a finding. The historical lock-retry loop and close-polling loop of `wip-2.18` (70bb10c) are not ported. Tests: `blocking_profile_checkpoints_and_compacts`, `typed_harness_catches_colliding_collections`, `typed_collections_with_equal_ids_stay_apart`, `typed_sut_restarts_release_the_lock_deterministically`, and `blocking_profile_is_green_on_current_code` / `_in_fast_mode` on `TypedSut` with `Checkpoint` and `Compact` executed. Ledger (Step 4) for STO-01, STO-03, STO-07 and KEY-01; KEY-02 waits for 2.18b.
+- **2.18a status (2026-12-25, `dc1492e`):** local checks pass. The 1000-seed Durable gate is green. The 1000-seed Fast gate on `TypedSut` fails: the base's `IndexedStorage::upsert` writes a delete and an insert as separate frames, so a torn Fast power cut loses a record whose previous value was durable (first at seed 16, four ops; every surveyed failure through seed 43 has this shape). This is not a harness defect and no check was weakened. `typed_upsert_torn_by_power_loss_loses_the_record_tripwire` pins it. Follow-up → Task 2.17 (KEY-02, `every_indexed_write_is_one_wal_frame`) · acceptance: the tripwire flipped to assert a pass, and `cargo xtask verify --profile blocking --seeds 1000 --mode fast` green on `TypedSut` · fixed by: open.
 - **2.18b** (after 2.17 merges): `Sut::index_query`, the index comparison after every restart and power loss, `TypedSut` index checks on by default, `blocking_profile_checks_secondary_indexes` (not ignored), and KEY-02's regression reference. Mandatory: Task 2.18 and the Phase 2 gate are not complete until it passes.
 
 The blocking profile gains `Checkpoint`, `Compact` and multi-collection keys (with index queries and a batched handle), in Durable and Fast, proving STO-01, STO-03, STO-07, KEY-01 and KEY-02 under crash and power loss.
@@ -6653,6 +6654,8 @@ and a unit test in `batch.rs`, `event_idx_is_stored_not_positional`: a batch who
 - [ ] **Step 3: Run** — `cargo nextest run -p prkdb-verify`; `cargo xtask verify --profile blocking --seeds 1000` in both modes → green.
 - [ ] **Step 4: Ledger** — append `test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code` to EVT-01's and EVT-02's `regression_tests`, and `test:crates/prkdb-verify/tests/power_loss.rs::event_ids_never_repeat_after_drain_compact_and_power_loss` to EVT-01's.
 - [ ] **Step 5: Commit** — `feat: check events across restarts in the blocking harness profile`.
+
+**Status (2026-12-25, `7b21377` on `dc1492e`):** local checks pass. The 1000-seed blocking gate is green in Durable on `TypedSut` and in Fast on `FaultSut`, with 7937 emits each. The Fast gate on `TypedSut` waits on the 2.18a follow-up above (Task 2.17).
 
 ---
 
