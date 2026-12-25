@@ -3374,6 +3374,16 @@ mod adapter_boundary_tests {
     }
 
     #[test]
+    fn dropping_an_unrun_compaction_pass_releases_the_gate() {
+        let gate = Arc::new(BackgroundGate::default());
+        gate.state.lock().running = true;
+        // The runtime can discard the task before its closure runs. Observe
+        // the completion state directly before attempting a blocking close.
+        drop(PassDone(gate.clone()));
+        assert!(!gate.state.lock().running);
+    }
+
+    #[test]
     fn raft_keys_use_independent_binary_uuids() {
         let a = raft_key();
         let b = raft_key();

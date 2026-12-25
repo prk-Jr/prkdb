@@ -271,8 +271,18 @@ fn scan_frames(
         let local = (cursor - buf_pos) as usize;
 
         // Make sure at least a header's worth of bytes is available, or we've hit EOF.
+        #[cfg(test)]
+        let mut previous = buf.len();
         while buf.len() - local < FRAME_HEADER_LEN && read_more(file, &mut buf, buf_pos, file_len)?
         {
+            #[cfg(test)]
+            {
+                assert!(
+                    buf.len() > previous,
+                    "successful segment refill made no progress"
+                );
+                previous = buf.len();
+            }
         }
 
         let avail = buf.len() - local;
@@ -294,7 +304,18 @@ fn scan_frames(
         }
         let frame_len = FRAME_HEADER_LEN + len as usize;
 
-        while buf.len() - local < frame_len && read_more(file, &mut buf, buf_pos, file_len)? {}
+        #[cfg(test)]
+        let mut previous = buf.len();
+        while buf.len() - local < frame_len && read_more(file, &mut buf, buf_pos, file_len)? {
+            #[cfg(test)]
+            {
+                assert!(
+                    buf.len() > previous,
+                    "successful segment refill made no progress"
+                );
+                previous = buf.len();
+            }
+        }
 
         match decode_frame(&buf[local..]) {
             Decoded::Frame {

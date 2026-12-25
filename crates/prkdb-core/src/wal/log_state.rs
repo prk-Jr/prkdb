@@ -305,6 +305,8 @@ impl StateFile {
                 break;
             }
             read += n;
+            #[cfg(test)]
+            assert!(read >= n, "state file read did not advance");
         }
         if read != len {
             return Err(WalError::CorruptSegment {
