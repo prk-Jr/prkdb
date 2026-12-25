@@ -398,6 +398,10 @@ fn in_collection_a(k: &Key) -> Key {
 }
 
 /// KEY-01 through the harness: a SUT that ignores the collection must be caught.
+///
+/// It deliberately does not forward `publishes_event`: its `b` writes go to collection
+/// `a`, which publishes no event, so claiming the `b` barrier would make the model assert
+/// a durability the wrapper does not provide.
 struct IgnoresCollection {
     inner: TypedSut,
 }
@@ -863,6 +867,13 @@ mod events {
         SplitFrame,
         /// Correct, plus events on `harness_b:0` and `harness_events:01` (negative control).
         UnrelatedStreams,
+        /// The first listing after a compaction omits the oldest event; later ones are
+        /// right again (a transient view a reopen would repair).
+        HideAfterCompact,
+        /// The same after a checkpoint.
+        HideAfterCheckpoint,
+        /// The same after a power loss.
+        HideAfterPowerLoss,
     }
 
     struct Faulty {
@@ -873,6 +884,8 @@ mod events {
         /// The ids the first process issued, in order (`ProcessLocal`).
         issued: Vec<u64>,
         restarted: bool,
+        /// The next stream listing omits its oldest event (`HideAfter*`).
+        hide_once: bool,
     }
 
     fn id(seq: u64) -> String {
@@ -887,6 +900,7 @@ mod events {
                 counter: 0,
                 issued: Vec::new(),
                 restarted: false,
+                hide_once: false,
             })
         }
 
@@ -949,13 +963,18 @@ mod events {
             self.after_restart().await
         }
         async fn checkpoint(&mut self) -> anyhow::Result<()> {
-            self.inner.checkpoint().await
+            self.inner.checkpoint().await?;
+            self.hide_once = self.bug == Bug::HideAfterCheckpoint;
+            Ok(())
         }
         async fn compact(&mut self) -> anyhow::Result<()> {
-            self.inner.compact().await
+            self.inner.compact().await?;
+            self.hide_once = self.bug == Bug::HideAfterCompact;
+            Ok(())
         }
         async fn power_loss(&mut self, tear: Tear, fault_seed: u64) -> anyhow::Result<()> {
             self.inner.power_loss(tear, fault_seed).await?;
+            self.hide_once = self.bug == Bug::HideAfterPowerLoss;
             self.after_restart().await
         }
         async fn emit(&mut self, k: &Key, v: &Value) -> anyhow::Result<Option<u64>> {
@@ -1020,7 +1039,16 @@ mod events {
             self.inner.event_payload(k, v)
         }
         async fn outbox_rows(&mut self) -> anyhow::Result<Option<Vec<(String, Vec<u8>)>>> {
-            self.inner.outbox_rows().await
+            let rows = self.inner.outbox_rows().await?;
+            if !std::mem::take(&mut self.hide_once) {
+                return Ok(rows);
+            }
+            let oldest = self.rows().await?.first().map(|(seq, _)| id(*seq));
+            Ok(rows.map(|rows| {
+                rows.into_iter()
+                    .filter(|(i, _)| Some(i) != oldest.as_ref())
+                    .collect()
+            }))
         }
         async fn shares_frame(
             &mut self,
@@ -1029,6 +1057,12 @@ mod events {
             seq: u64,
         ) -> anyhow::Result<Option<bool>> {
             self.inner.shares_frame(k, v, seq).await
+        }
+        fn unsynced_acked(&self) -> Option<u64> {
+            self.inner.unsynced_acked()
+        }
+        fn segment_first_lsns(&self) -> Option<Vec<u64>> {
+            self.inner.segment_first_lsns()
         }
     }
 
@@ -1156,6 +1190,32 @@ mod events {
         .await;
     }
 
+    /// The event stream is checked right after each op that could disturb it, not only at
+    /// the next reopen: a listing wrong only right after the op is caught at that op.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn event_stream_is_checked_after_compact_checkpoint_and_power_loss() {
+        for (bug, op) in [
+            (Bug::HideAfterCompact, Op::Compact),
+            (Bug::HideAfterCheckpoint, Op::Checkpoint),
+            (Bug::HideAfterPowerLoss, power_loss()),
+        ] {
+            let ops = vec![emit(0), op.clone(), emit(1)];
+            for mode in BOTH {
+                let control = outcome(Bug::None, mode, &ops).await;
+                assert!(control.is_pass(), "control {mode:?} {ops:?}: {control:?}");
+                let found = outcome(bug, mode, &ops).await;
+                assert!(
+                    matches!(
+                        &found,
+                        Outcome::EventMismatch { at: 1, after, fault: EventFault::Missing { .. } }
+                            if *after == op
+                    ),
+                    "{bug:?} {mode:?}: {found:?}"
+                );
+            }
+        }
+    }
+
     /// A matching payload does not prove atomicity: a record and its event written as two
     /// frames are caught only by the frame check.
     #[tokio::test(flavor = "multi_thread")]
@@ -1224,6 +1284,12 @@ mod events {
         async fn checkpoint(&mut self) -> anyhow::Result<()> {
             self.inner.checkpoint().await
         }
+        async fn compact(&mut self) -> anyhow::Result<()> {
+            self.inner.compact().await
+        }
+        async fn power_loss(&mut self, tear: Tear, fault_seed: u64) -> anyhow::Result<()> {
+            self.inner.power_loss(tear, fault_seed).await
+        }
         async fn emit(&mut self, k: &Key, v: &Value) -> anyhow::Result<Option<u64>> {
             let record = HarnessEvents {
                 id: u64::from(k[2]),
@@ -1272,6 +1338,113 @@ mod events {
                     &found,
                     Outcome::EventMismatch {
                         fault: EventFault::WrongPayload { .. },
+                        ..
+                    }
+                ),
+                "{mode:?}: {found:?}"
+            );
+        }
+    }
+
+    /// The typed frame check: a repeat emit of an id writes the exact record bytes and the
+    /// exact `OutboxRecord::Put` event, but as two frames (the record's key is learnt from
+    /// the change feed after the id's first, real emit). Every other check passes, so only
+    /// `TypedSut::shares_frame` can catch it.
+    struct SplitTypedEmit {
+        inner: TypedSut,
+        keys: std::collections::BTreeMap<u64, Vec<u8>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Sut for SplitTypedEmit {
+        async fn put(&mut self, k: &Key, v: &Value) -> anyhow::Result<()> {
+            self.inner.put(k, v).await
+        }
+        async fn delete(&mut self, k: &Key) -> anyhow::Result<()> {
+            self.inner.delete(k).await
+        }
+        async fn get(&mut self, k: &Key) -> anyhow::Result<Option<Value>> {
+            self.inner.get(k).await
+        }
+        async fn reopen(&mut self) -> anyhow::Result<()> {
+            self.inner.reopen().await
+        }
+        async fn crash(&mut self) -> anyhow::Result<()> {
+            self.inner.crash().await
+        }
+        async fn checkpoint(&mut self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+        async fn compact(&mut self) -> anyhow::Result<()> {
+            self.inner.compact().await
+        }
+        async fn power_loss(&mut self, tear: Tear, fault_seed: u64) -> anyhow::Result<()> {
+            self.inner.power_loss(tear, fault_seed).await
+        }
+        async fn emit(&mut self, k: &Key, v: &Value) -> anyhow::Result<Option<u64>> {
+            let id = u64::from(k[2]);
+            let record = bincode::serde::encode_to_vec(
+                HarnessEvents { id, v: v.clone() },
+                bincode::config::standard(),
+            )?;
+            let payload = self.inner.event_payload(k, v)?;
+            let storage = self.inner.database().storage().clone();
+            if let Some(key) = self.keys.get(&id) {
+                storage.put(key, &record).await?;
+                storage.event_append(EVENT_STREAM, &payload).await?;
+                return Ok(None);
+            }
+            let seq = self.inner.emit(k, v).await?;
+            let changes = storage.get_changes_since(0).await?;
+            let key = changes
+                .iter()
+                .rev()
+                .find_map(|c| match c {
+                    prkdb_types::replication::Change::Put { key, value, .. }
+                        if *value == record =>
+                    {
+                        Some(key.clone())
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| anyhow::anyhow!("record of {k:?} not in the change feed"))?;
+            self.keys.insert(id, key);
+            Ok(seq)
+        }
+        fn event_payload(&self, k: &Key, v: &Value) -> anyhow::Result<Vec<u8>> {
+            self.inner.event_payload(k, v)
+        }
+        async fn outbox_rows(&mut self) -> anyhow::Result<Option<Vec<(String, Vec<u8>)>>> {
+            self.inner.outbox_rows().await
+        }
+        async fn shares_frame(
+            &mut self,
+            k: &Key,
+            v: &Value,
+            seq: u64,
+        ) -> anyhow::Result<Option<bool>> {
+            self.inner.shares_frame(k, v, seq).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn event_harness_catches_a_split_typed_emit() {
+        let ops = vec![emit(0), Op::Emit(event_key(0), b"again".to_vec())];
+        for mode in BOTH {
+            let mut control = TypedSut::new(mode).await.unwrap();
+            let passed = run_ops(&mut control, &ops, mode).await.unwrap();
+            assert!(passed.is_pass(), "control {mode:?}: {passed:?}");
+            let mut sut = SplitTypedEmit {
+                inner: TypedSut::new(mode).await.unwrap(),
+                keys: Default::default(),
+            };
+            let found = run_ops(&mut sut, &ops, mode).await.unwrap();
+            assert!(
+                matches!(
+                    &found,
+                    Outcome::EventMismatch {
+                        at: 1,
+                        fault: EventFault::SplitFrame { .. },
                         ..
                     }
                 ),

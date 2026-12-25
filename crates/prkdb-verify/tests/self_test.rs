@@ -733,6 +733,9 @@ impl Sut for NoCheckpoint {
     async fn outbox_rows(&mut self) -> anyhow::Result<Option<Vec<(String, Vec<u8>)>>> {
         self.inner.outbox_rows().await
     }
+    async fn shares_frame(&mut self, k: &Key, v: &Value, seq: u64) -> anyhow::Result<Option<bool>> {
+        self.inner.shares_frame(k, v, seq).await
+    }
 }
 
 /// A profile asking for an op the SUT cannot do is a harness error (the run
@@ -816,14 +819,22 @@ enum Loss {
 /// power-loss check can be tested against exact, hand-picked survivals.
 /// Restarts (`reopen`, `crash`) and `checkpoint` make everything durable. `emit`
 /// syncs the window, then stores its record and event durably, as one WAL does.
+/// The flags below break that, one way each, for the barrier witnesses.
 struct MemSut {
     durable: BTreeMap<Key, Value>,
     unsynced: Vec<(Key, Option<Value>)>,
     loss: Loss,
     events: Vec<(u64, Vec<u8>)>,
-    /// `false`: `emit` makes only its own record and event durable and leaves earlier
-    /// unsynced writes exposed, which no single ordered WAL can do.
-    emit_syncs_prefix: bool,
+    /// `true`: `emit` makes only its event durable; its record and every earlier
+    /// unsynced write stay exposed, which no single ordered WAL can do.
+    emit_event_only: bool,
+    /// `true`: writes to collection `b` claim to publish an event ([`Sut::publishes_event`]).
+    evented_b: bool,
+    /// With `evented_b`: whether those writes really sync the window, as an event does.
+    b_syncs: bool,
+    /// `true`: report nothing through [`Sut::unsynced_acked`], so only the model's own
+    /// rules can mark writes durable.
+    blind: bool,
 }
 
 impl MemSut {
@@ -833,7 +844,17 @@ impl MemSut {
             unsynced: Vec::new(),
             loss,
             events: Vec::new(),
-            emit_syncs_prefix: true,
+            emit_event_only: false,
+            evented_b: false,
+            b_syncs: true,
+            blind: false,
+        }
+    }
+
+    /// A `b` write that publishes an event syncs the window (when `b_syncs`).
+    fn after_write(&mut self, k: &Key) {
+        if self.evented_b && self.b_syncs && k.first() == Some(&b'b') {
+            self.sync();
         }
     }
 
@@ -856,10 +877,12 @@ impl MemSut {
 impl Sut for MemSut {
     async fn put(&mut self, k: &Key, v: &Value) -> anyhow::Result<()> {
         self.unsynced.push((k.clone(), Some(v.clone())));
+        self.after_write(k);
         Ok(())
     }
     async fn delete(&mut self, k: &Key) -> anyhow::Result<()> {
         self.unsynced.push((k.clone(), None));
+        self.after_write(k);
         Ok(())
     }
     async fn get(&mut self, k: &Key) -> anyhow::Result<Option<Value>> {
@@ -894,10 +917,12 @@ impl Sut for MemSut {
         Ok(())
     }
     async fn emit(&mut self, k: &Key, v: &Value) -> anyhow::Result<Option<u64>> {
-        if self.emit_syncs_prefix {
+        if self.emit_event_only {
+            self.unsynced.push((k.clone(), Some(v.clone())));
+        } else {
             self.sync();
+            self.durable.insert(k.clone(), v.clone());
         }
-        self.durable.insert(k.clone(), v.clone());
         let seq = self.events.last().map_or(1, |(seq, _)| seq + 1);
         self.events.push((seq, raw_event_payload(k, v)));
         Ok(Some(seq))
@@ -913,30 +938,18 @@ impl Sut for MemSut {
                 .collect(),
         ))
     }
+    fn publishes_event(&self, k: &Key) -> bool {
+        self.evented_b && k.first() == Some(&b'b')
+    }
     fn unsynced_acked(&self) -> Option<u64> {
-        Some(self.unsynced.len() as u64)
+        (!self.blind).then_some(self.unsynced.len() as u64)
     }
 }
 
-/// Task 2.21: an acknowledged event commits every write acknowledged before it, in
-/// Fast mode too, and the model enforces that itself. A SUT that makes only the event's
-/// own frame durable, and even reports the earlier write as still unsynced, is caught
-/// when a power loss takes that earlier write.
-#[tokio::test(flavor = "multi_thread")]
-async fn event_barrier_catches_a_lost_earlier_fast_write() {
-    let ops = vec![
-        Op::Put(key(1), b"a1".to_vec()),
-        Op::Emit(event_key(0), b"e0".to_vec()),
-        power_loss_op(),
-    ];
-    let control = run_ops(&mut MemSut::new(Loss::KeepPrefix(0)), &ops, Mode::Fast)
-        .await
-        .expect("harness error");
-    assert!(control.is_pass(), "{control:?}");
-
-    let mut broken = MemSut::new(Loss::KeepPrefix(0));
-    broken.emit_syncs_prefix = false;
-    match run_ops(&mut broken, &ops, Mode::Fast)
+/// Runs `ops` in Fast mode on `sut` and asserts the model's barrier caught a durable
+/// write lost at the power loss: `key` came back as `actual`.
+async fn assert_barrier_caught(mut sut: MemSut, ops: &[Op], key: Key, actual: Option<Value>) {
+    match run_ops(&mut sut, ops, Mode::Fast)
         .await
         .expect("harness error")
     {
@@ -945,11 +958,92 @@ async fn event_barrier_catches_a_lost_earlier_fast_write() {
             mismatch,
             ..
         } => {
-            assert_eq!(mismatch.key, key(1));
-            assert_eq!(mismatch.actual, None);
+            assert_eq!(mismatch.key, key, "{mismatch:?}");
+            assert_eq!(mismatch.actual, actual, "{mismatch:?}");
         }
-        other => panic!("a write lost under an acknowledged event must be caught: {other:?}"),
+        other => panic!("a write behind an acknowledged event was lost uncaught: {other:?}"),
     }
+}
+
+/// Task 2.21: an acknowledged event commits every write acknowledged before it, and its
+/// own record, in Fast mode too, and the model enforces that itself. The broken SUT keeps
+/// only the event row and reports nothing, so what survives (nothing) is a valid prefix
+/// and the event stream is intact: only the model's own barrier after `Emit` catches the
+/// lost earlier write.
+#[tokio::test(flavor = "multi_thread")]
+async fn event_barrier_catches_a_lost_earlier_fast_write() {
+    let ops = vec![
+        Op::Put(key(1), b"a1".to_vec()),
+        Op::Emit(event_key(0), b"e0".to_vec()),
+        power_loss_op(),
+    ];
+    let mut control = MemSut::new(Loss::KeepPrefix(0));
+    control.blind = true;
+    let passed = run_ops(&mut control, &ops, Mode::Fast)
+        .await
+        .expect("harness error");
+    assert!(passed.is_pass(), "{passed:?}");
+
+    let mut broken = MemSut::new(Loss::KeepPrefix(0));
+    broken.blind = true;
+    broken.emit_event_only = true;
+    assert_barrier_caught(broken, &ops, key(1), None).await;
+}
+
+/// A SUT whose collection-`b` writes publish an event (as `TypedSut`'s do), configured
+/// as the gate does, with `b_syncs` deciding whether that event really syncs.
+fn evented_b(b_syncs: bool) -> MemSut {
+    let mut sut = MemSut::new(Loss::KeepPrefix(0));
+    sut.evented_b = true;
+    sut.b_syncs = b_syncs;
+    sut
+}
+
+/// Task 2.21: an acknowledged collection-`b` put publishes a synced event, so it is
+/// durable in Fast mode. The broken SUT honestly reports the put as unsynced, so its own
+/// report cannot save the check: only the model's `b` barrier catches the loss.
+#[tokio::test(flavor = "multi_thread")]
+async fn collection_b_put_barrier_catches_a_lost_put() {
+    let b1 = key(9);
+    let ops = vec![Op::Put(b1.clone(), b"b1".to_vec()), power_loss_op()];
+    let passed = run_ops(&mut evented_b(true), &ops, Mode::Fast)
+        .await
+        .expect("harness error");
+    assert!(passed.is_pass(), "{passed:?}");
+    assert_barrier_caught(evented_b(false), &ops, b1, None).await;
+}
+
+/// The same for a delete of a present `b` record, which publishes a delete event.
+#[tokio::test(flavor = "multi_thread")]
+async fn collection_b_delete_barrier_catches_a_lost_delete() {
+    let b1 = key(9);
+    let ops = vec![
+        Op::Put(b1.clone(), b"b1".to_vec()),
+        Op::Reopen,
+        Op::Delete(b1.clone()),
+        power_loss_op(),
+    ];
+    let passed = run_ops(&mut evented_b(true), &ops, Mode::Fast)
+        .await
+        .expect("harness error");
+    assert!(passed.is_pass(), "{passed:?}");
+    assert_barrier_caught(evented_b(false), &ops, b1, Some(b"b1".to_vec())).await;
+}
+
+/// Negative control: deleting an absent `b` record writes and publishes nothing, so it
+/// is no barrier. An earlier unsynced write may still be lost, and the harness must
+/// accept that.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_an_absent_b_record_is_no_barrier() {
+    let ops = vec![
+        Op::Put(key(1), b"a1".to_vec()),
+        Op::Delete(key(10)),
+        power_loss_op(),
+    ];
+    let passed = run_ops(&mut evented_b(false), &ops, Mode::Fast)
+        .await
+        .expect("harness error");
+    assert!(passed.is_pass(), "{passed:?}");
 }
 
 fn power_loss_op() -> Op {
