@@ -19,37 +19,70 @@ for line in pathlib.Path("scripts/let_underscore_allowlist.txt").read_text().spl
         errors.append(f"{path}: duplicate or empty exception")
     listed[path] = reason
 
-# rustfmt wraps long attributes. Include inner attributes and conditional
-# exceptions, and allow parentheses and closing brackets inside reason strings.
-# Keep comments and examples from creating fake attributes. Match
-# attributes first when they start before a contained string literal.
-lex = re.compile(r'//[^\n]*|/\*.*?\*/|r(?P<hash>\#*)".*?"(?P=hash)|"(?:\\.|[^"\\])*"',re.S)
-attr = re.compile(r'#\s*(!?)\s*\[((?:[^\]"]|"(?:\\.|[^"\\])*")*)\]', re.M)
+# Mask literals before looking for attributes. Keep their contents separately
+# so a reason can contain brackets, quotes or text resembling an attribute.
+token = re.compile(
+    r'//[^\n]*|/\*|(?:br|cr|r)(?P<hash>#{0,255})".*?"(?P=hash)'
+    r'|"(?:\\.|[^"\\])*"|'
+    r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'",
+    re.S,
+)
+comment_boundary = re.compile(r'/\*|\*/')
+attr = re.compile(r'#\s*(!?)\s*\[([^\]]*)\]')
+
+
+def mask_source(path, text):
+    parts, strings = [], []
+    pos = 0
+    while match := token.search(text, pos):
+        parts.append(text[pos:match.start()])
+        pos = match.end()
+        literal = match[0]
+        if literal == '/*':
+            depth = 1
+            for boundary in comment_boundary.finditer(text, pos):
+                depth += 1 if boundary[0] == '/*' else -1
+                if not depth:
+                    pos = boundary.end()
+                    break
+            if depth:
+                sys.exit(f"{path}: unclosed block comment")
+            parts.append(' ')
+        elif literal.startswith(("//", "'")):
+            parts.append(' ')
+        else:
+            parts.append(f'"{len(strings)}"')
+            strings.append(literal[literal.find('"') + 1:literal.rfind('"')])
+    return ''.join(parts) + text[pos:], strings
+
+
+for root in roots:
+    if not pathlib.Path(root).is_file():
+        errors.append(f"{root}: missing crate root")
 for path in pathlib.Path("crates").rglob("*.rs"):
     name = str(path)
     text = path.read_text(encoding="utf-8")
     if "let_underscore_" not in text and name not in roots:
         continue
-    text = lex.sub(lambda m: " " if m[0].startswith("/") else m[0], text)
-    literals = iter(lex.finditer(text))
-    literal = next(literals, None)
+    text, strings = mask_source(path, text)
     denied = set()
+    # Only leading inner attributes set crate-wide lint levels.
+    preamble = 0
     for match in attr.finditer(text):
-        while literal and literal.end() <= match.start():
-            literal = next(literals, None)
-        if literal and literal.start() <= match.start():
-            continue
         inner, body = match.groups()
+        if inner and not text[preamble:match.start()].strip():
+            preamble = match.end()
         body = re.sub(r'\s*::\s*', '::', body)
-        tokens = set(re.findall(r'clippy::let_underscore_(?:must_use|future)\b', re.sub(r'"[^"]*"', '', body)))
+        tokens = set(re.findall(r'clippy::let_underscore_(?:must_use|future)\b', body))
         if not tokens:
             continue
-        if inner and re.match(r'\s*deny\s*\(', body):
+        if match.end() == preamble and re.match(r'\s*deny\s*\(', body):
             denied.update(tokens)
         if not re.search(r'\b(?:allow|expect)\s*\(', body):
             continue
-        reason = re.search(r'\breason\s*=\s*"([^"]+)"', body)
-        if not reason or not reason[1].strip():
+        reason = re.search(r'\breason\s*=\s*"([0-9]+)"', body)
+        explanation = strings[int(reason[1])] if reason else ""
+        if not explanation.strip():
             errors.append(f"{path}: missing exception reason")
         elif not inner:
             rest = text[match.end():].lstrip()
@@ -63,7 +96,7 @@ for path in pathlib.Path("crates").rglob("*.rs"):
                 errors.append(f"{path}: audited module cannot opt out")
             if name in seen:
                 errors.append(f"{path}: multiple file-level exceptions")
-            seen[name] = reason[1]
+            seen[name] = explanation
     if name in roots and denied != lints:
         errors.append(f"{path}: both discarded-result lints must be denied")
 for name in sorted(set(seen) | set(listed)):
