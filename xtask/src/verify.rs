@@ -5,10 +5,10 @@
 //!                      [--sut typed|fault|std] [--seed N] [--seed-offset N] [--seeds K]
 //!                      [--ops M]
 //!
-//! `--sut` defaults to `typed` (the typed collection API over the WAL adapter on the
-//! simulated FaultFs, which can lose power) for blocking/discovery, `fault` (the adapter's
-//! byte API on FaultFs) for stream and `std` (the real filesystem) for core; `--mode fast`
-//! needs `--sut typed` or `fault`.
+//! `--sut` defaults to `fault` (the WAL adapter's byte API on the simulated FaultFs, which
+//! can lose power) for blocking/discovery/stream and `std` (the real filesystem) for core.
+//! `--sut typed` (the typed collection API on the same adapter) is opt-in until its Fast run
+//! is green, which needs Task 2.17. `--mode fast` needs `--sut typed` or `fault`.
 //!
 //! A green run prints `profile=<p> mode=<m> seeds=<n> checks=<c> ops=<Put:…,Delete:…,…>`
 //! and fails as vacuous if no key was compared or any op kind the profile enables never ran.

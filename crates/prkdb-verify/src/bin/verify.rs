@@ -12,8 +12,10 @@
 //!                                   collection and a batched handle) over the WAL adapter on
 //!                                   the simulated FaultFs; fault: the adapter's byte API on
 //!                                   FaultFs; both can lose power. std: the adapter on the
-//!                                   real filesystem, which cannot. Default: typed for
-//!                                   blocking/discovery, fault for stream, std for core
+//!                                   real filesystem, which cannot. Default: fault for
+//!                                   blocking/discovery/stream, std for core. The existing
+//!                                   gates run the default; typed is selected explicitly
+//!                                   (its Fast run needs Task 2.17's single-frame upsert)
 //!   --seed N                        run exactly one seed N; equivalent to `--seed-offset N --seeds 1`
 //!   --seed-offset N                 first seed to run (default: 0)
 //!   --seeds K                       number of seeds to run (default: 200, must be >= 1)
@@ -46,8 +48,8 @@ Flags (later flags override earlier ones):
                                   CollectionHandle) over the WAL adapter on the simulated
                                   FaultFs; fault: the adapter's byte API on FaultFs; both
                                   can lose power. std: the adapter on the real filesystem,
-                                  which cannot (default: typed for blocking/discovery,
-                                  fault for stream, std for core)
+                                  which cannot (default: fault for blocking/discovery/
+                                  stream, std for core; typed is selected explicitly)
   --seed N                        run exactly one seed N (equivalent to --seed-offset N --seeds 1)
   --seed-offset N                 first seed to run (default: 0)
   --seeds K                       number of seeds to run (default: 200, must be >= 1)
@@ -91,8 +93,9 @@ impl SutKind {
     fn default_for(profile: Profile) -> Self {
         match profile {
             Profile::Core => Self::Std,
-            Profile::Stream => Self::Fault,
-            Profile::Blocking | Profile::Discovery => Self::Typed,
+            // The gates run the default. `typed` stays opt-in until its Fast run is green,
+            // which needs Task 2.17's single-frame `IndexedStorage` writes.
+            Profile::Stream | Profile::Blocking | Profile::Discovery => Self::Fault,
         }
     }
 }

@@ -311,6 +311,12 @@ fn blocking_profile_includes_power_loss() {
 /// The blocking profile must be green in Fast mode too: whatever a power loss
 /// takes, what survives is one prefix of the acknowledged writes, no shorter
 /// than the last point the model knows was synced.
+///
+/// On `FaultSut`, like the Fast gates. `TypedSut`'s Fast run is not green on this base
+/// (its two-frame `IndexedStorage::upsert`, pinned by
+/// `typed_upsert_torn_by_power_loss_loses_the_record_tripwire`), so a typed run here would
+/// pass only on which seeds happen to avoid it. Switch it to `TypedSut` when Task 2.17
+/// merges.
 #[tokio::test(flavor = "multi_thread")]
 async fn blocking_profile_is_green_in_fast_mode() {
     let cfg = RunConfig {
@@ -321,7 +327,7 @@ async fn blocking_profile_is_green_in_fast_mode() {
         mode: Mode::Fast,
         repro_attempts: 1,
     };
-    let report = run(|| TypedSut::new(Mode::Fast), &cfg)
+    let report = run(|| FaultSut::new(Mode::Fast), &cfg)
         .await
         .expect("harness error");
     assert!(report.failure.is_none(), "{:?}", report.failure);

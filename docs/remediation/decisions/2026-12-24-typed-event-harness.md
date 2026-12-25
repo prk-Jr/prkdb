@@ -9,6 +9,8 @@ Task 2.18 put three things in one step: typed collections with checkpoint and co
 - **2.18a** (now): `TypedSut` (collection `a` through `IndexedStorage::upsert`, collection `b` through a batched `CollectionHandle`), keys that name a collection, and `Checkpoint` and `Compact` in the blocking profile with the plan's weights. Restarts close deterministically and open once.
 - **2.18b** (after 2.17): `Sut::index_query`, the checker's index comparison after every restart and power loss, and the test `blocking_profile_checks_secondary_indexes`, all mandatory. Task 2.18 and the Phase 2 gate are not complete until 2.18b passes. 2.18a adds no ignored test in its place.
 
+The CLI default stays `--sut fault` for every profile that uses FaultFs (review, 25 December). Making `typed` the default, as the original 2.18 design said, would switch every existing Fast gate to a run that fails on the base's two-frame `upsert` until 2.17 merges, and would leave no gate on the raw adapter. Typed runs are selected explicitly until then.
+
 The historical branch `wip-2.18` (70bb10c) waited out the data-directory lock with a retry loop and polled until the batching worker released the database. Neither is ported. Since `0d3bfbe`, dropping the last batching handle with nothing unexecuted releases the executor's database at once (STO-13), and every acknowledged batched `put` was flushed. `TypedSut::close` therefore drops every handle and fails if anything still holds the database. The reopen is a single attempt, and a `Locked` error is a finding.
 
 ## Why 2.21 changes
