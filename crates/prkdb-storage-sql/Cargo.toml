@@ -10,7 +10,7 @@ prkdb-core = { workspace = true }
 prkdb-types = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
-sqlx = { workspace = true, features = ["sqlite", "runtime-tokio-rustls"] }
+sqlx = { workspace = true, features = ["sqlite", "runtime-tokio", "tls-rustls-ring-webpki"] }
 
 [dev-dependencies]
 tempfile = "3"

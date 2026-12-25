@@ -1396,7 +1396,7 @@ impl PrkDb {
             (format!("__replication:state"), "Configured".to_string()),
             (
                 format!("__replication:last_sync"),
-                chrono::Utc::now().to_rfc3339(),
+                prkdb_types::timestamp::now_rfc3339(),
             ),
             (format!("__replication:total_changes"), "0".to_string()),
             (format!("__replication:changes_applied"), "0".to_string()),
@@ -1455,7 +1455,7 @@ impl PrkDb {
             let metadata = serde_json::json!({
                 "num_partitions": num_partitions,
                 "replication_factor": replication_factor,
-                "created_at": chrono::Utc::now().to_rfc3339()
+                "created_at": prkdb_types::timestamp::now_rfc3339()
             });
 
             let metadata_value = metadata.to_string().into_bytes();

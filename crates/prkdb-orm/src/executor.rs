@@ -1,6 +1,10 @@
 //! Optional executors backed by `sqlx`. Feature-gated per supported database.
 //! Users can also implement `QueryExecutor` on their own types if they prefer
 //! a different driver.
+//!
+//! As with the raw QueryExecutor API, SQL text and identifiers must come
+//! from trusted code. Only bound parameters may contain user input.
+//! AssertSqlSafe marks this boundary for SQLx, it does not escape SQL.
 
 use crate::builders::QueryExecutor;
 use crate::dialect::SqlDialect;
@@ -8,7 +12,7 @@ use crate::schema::Row;
 use crate::types::SqlValue;
 use async_trait::async_trait;
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-use sqlx::{Arguments, Column, Row as SqlxRow};
+use sqlx::{Arguments, AssertSqlSafe, Column, Row as SqlxRow};
 use std::collections::HashMap;
 
 /// Rewrite dialect-agnostic `?` placeholders to Postgres-style `$N`.
@@ -160,7 +164,7 @@ fn mysql_row_to_map(row: &sqlx::mysql::MySqlRow) -> Row {
 }
 
 #[cfg(feature = "sqlite")]
-fn bind_sqlite_args(params: &[SqlValue]) -> Result<sqlx::sqlite::SqliteArguments<'_>, sqlx::Error> {
+fn bind_sqlite_args(params: &[SqlValue]) -> Result<sqlx::sqlite::SqliteArguments, sqlx::Error> {
     let mut args = sqlx::sqlite::SqliteArguments::default();
     for v in params {
         match v {
@@ -258,7 +262,9 @@ impl<'a> QueryExecutor for SqlxSqliteExecutor<'a> {
         _dialect: SqlDialect,
     ) -> Result<Vec<Row>, Self::Error> {
         let args = bind_sqlite_args(params)?;
-        let rows = sqlx::query_with(sql, args).fetch_all(self.pool).await?;
+        let rows = sqlx::query_with(AssertSqlSafe(sql), args)
+            .fetch_all(self.pool)
+            .await?;
         Ok(rows.into_iter().map(|r| sqlite_row_to_map(&r)).collect())
     }
 
@@ -269,7 +275,9 @@ impl<'a> QueryExecutor for SqlxSqliteExecutor<'a> {
         _dialect: SqlDialect,
     ) -> Result<u64, Self::Error> {
         let args = bind_sqlite_args(params)?;
-        let res = sqlx::query_with(sql, args).execute(self.pool).await?;
+        let res = sqlx::query_with(AssertSqlSafe(sql), args)
+            .execute(self.pool)
+            .await?;
         Ok(res.rows_affected())
     }
 }
@@ -284,7 +292,9 @@ impl<'a> SqlxSqliteExecutor<'a> {
     ) -> Result<i64, sqlx::Error> {
         let args = bind_sqlite_args(params)?;
         let mut conn = self.pool.acquire().await?;
-        sqlx::query_with(sql, args).execute(&mut *conn).await?;
+        sqlx::query_with(AssertSqlSafe(sql), args)
+            .execute(&mut *conn)
+            .await?;
         let id: i64 = sqlx::query_scalar("SELECT last_insert_rowid()")
             .fetch_one(&mut *conn)
             .await?;
@@ -324,7 +334,9 @@ impl<'a> QueryExecutor for SqlxPostgresExecutor<'a> {
     ) -> Result<Vec<Row>, Self::Error> {
         let sql = rewrite_pg_placeholders(sql);
         let args = bind_pg_args(params)?;
-        let rows = sqlx::query_with(&sql, args).fetch_all(self.pool).await?;
+        let rows = sqlx::query_with(AssertSqlSafe(sql), args)
+            .fetch_all(self.pool)
+            .await?;
         Ok(rows.into_iter().map(|r| pg_row_to_map(&r)).collect())
     }
 
@@ -336,7 +348,9 @@ impl<'a> QueryExecutor for SqlxPostgresExecutor<'a> {
     ) -> Result<u64, Self::Error> {
         let sql = rewrite_pg_placeholders(sql);
         let args = bind_pg_args(params)?;
-        let res = sqlx::query_with(&sql, args).execute(self.pool).await?;
+        let res = sqlx::query_with(AssertSqlSafe(sql), args)
+            .execute(self.pool)
+            .await?;
         Ok(res.rows_affected())
     }
 }
@@ -352,7 +366,7 @@ impl<'a> SqlxPostgresExecutor<'a> {
     ) -> Result<i64, sqlx::Error> {
         let sql = format!("{} RETURNING {}", rewrite_pg_placeholders(sql), pk_column);
         let args = bind_pg_args(params)?;
-        let id: i64 = sqlx::query_scalar_with(&sql, args)
+        let id: i64 = sqlx::query_scalar_with(AssertSqlSafe(sql), args)
             .fetch_one(self.pool)
             .await?;
         Ok(id)
@@ -383,7 +397,9 @@ impl<'a> QueryExecutor for SqlxMySqlExecutor<'a> {
         _dialect: SqlDialect,
     ) -> Result<Vec<Row>, Self::Error> {
         let args = bind_mysql_args(params)?;
-        let rows = sqlx::query_with(sql, args).fetch_all(self.pool).await?;
+        let rows = sqlx::query_with(AssertSqlSafe(sql), args)
+            .fetch_all(self.pool)
+            .await?;
         Ok(rows.into_iter().map(|r| mysql_row_to_map(&r)).collect())
     }
 
@@ -394,7 +410,9 @@ impl<'a> QueryExecutor for SqlxMySqlExecutor<'a> {
         _dialect: SqlDialect,
     ) -> Result<u64, Self::Error> {
         let args = bind_mysql_args(params)?;
-        let res = sqlx::query_with(sql, args).execute(self.pool).await?;
+        let res = sqlx::query_with(AssertSqlSafe(sql), args)
+            .execute(self.pool)
+            .await?;
         Ok(res.rows_affected())
     }
 }
@@ -409,7 +427,9 @@ impl<'a> SqlxMySqlExecutor<'a> {
     ) -> Result<i64, sqlx::Error> {
         let args = bind_mysql_args(params)?;
         let mut conn = self.pool.acquire().await?;
-        sqlx::query_with(sql, args).execute(&mut *conn).await?;
+        sqlx::query_with(AssertSqlSafe(sql), args)
+            .execute(&mut *conn)
+            .await?;
         let id: i64 = sqlx::query_scalar("SELECT LAST_INSERT_ID()")
             .fetch_one(&mut *conn)
             .await?;

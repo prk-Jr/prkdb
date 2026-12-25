@@ -55,13 +55,17 @@ mod pg_demo {
             Order::drop_table_sql(SqlDialect::Postgres),
             Customer::drop_table_sql(SqlDialect::Postgres),
         ] {
-            let _ = sqlx::query(&ddl).execute(&pool).await;
+            let _ = sqlx::query(sqlx::AssertSqlSafe(ddl.as_str()))
+                .execute(&pool)
+                .await;
         }
         for ddl in [
             Customer::create_table_sql(SqlDialect::Postgres),
             Order::create_table_sql(SqlDialect::Postgres),
         ] {
-            sqlx::query(&ddl).execute(&pool).await?;
+            sqlx::query(sqlx::AssertSqlSafe(ddl.as_str()))
+                .execute(&pool)
+                .await?;
         }
 
         // Insert a customer + orders via generated SQL/params

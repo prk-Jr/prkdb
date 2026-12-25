@@ -609,7 +609,7 @@ mod tests {
             compatibility: CompatibilityMode::Backward,
             is_breaking: false,
             migration_id: None,
-            created_at: chrono::Utc::now().timestamp_millis() as u64,
+            created_at: jiff::Timestamp::now().as_millisecond() as u64,
             descriptor_crc32: None,
         }
     }

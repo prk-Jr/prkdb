@@ -114,7 +114,7 @@ async fn show_system_metrics(cli: &Cli) -> Result<()> {
         avg_latency_ms: 0.0, // Latency tracking not yet implemented
         max_latency_ms: 0,   // Latency tracking not yet implemented
         uptime_seconds,
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: prkdb_types::timestamp::now_rfc3339(),
     };
 
     display_single(&metrics, cli)?;

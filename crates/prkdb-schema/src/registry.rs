@@ -141,7 +141,7 @@ impl<S: SchemaStorage> SchemaRegistry<S> {
         let schema_id = storage.next_schema_id().await?;
 
         // Create schema record
-        let now = chrono::Utc::now().timestamp_millis() as u64;
+        let now = jiff::Timestamp::now().as_millisecond() as u64;
         let schema = Schema {
             schema_id,
             collection: collection.to_string(),

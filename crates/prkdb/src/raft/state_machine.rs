@@ -102,7 +102,7 @@ impl StateMachine for PrkDbStateMachine {
                     let metadata = serde_json::json!({
                         "num_partitions": num_partitions,
                         "replication_factor": replication_factor,
-                        "created_at": chrono::Utc::now().to_rfc3339()
+                        "created_at": prkdb_types::timestamp::now_rfc3339()
                     });
 
                     let metadata_value = metadata.to_string().into_bytes();

@@ -27,6 +27,7 @@ pub mod replication;
 pub mod schema;
 pub mod snapshot;
 pub mod storage;
+pub mod timestamp;
 
 // Re-exports for convenience
 pub use collection::{

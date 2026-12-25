@@ -38,6 +38,18 @@ pub struct DashboardState {
     networks: Arc<Mutex<Networks>>,
 }
 
+fn local_time(time: &jiff::Zoned) -> String {
+    time.strftime("%H:%M:%S%.3f").to_string()
+}
+
+#[test]
+fn dashboard_preserves_local_time_and_milliseconds() {
+    let timestamp = "2026-12-24T21:00:01.003123+05:30[Asia/Kolkata]"
+        .parse()
+        .unwrap();
+    assert_eq!(local_time(&timestamp), "21:00:01.003");
+}
+
 const PEER_TTL_SECS: u64 = 15;
 const MAX_LOG_HISTORY: usize = 100;
 const MAX_TRACE_HISTORY: usize = 100;
@@ -177,7 +189,7 @@ where
             event.record(&mut visitor);
 
             let entry = LogEntry {
-                timestamp: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+                timestamp: local_time(&jiff::Zoned::now()),
                 level: event.metadata().level().to_string(),
                 target: event.metadata().target().to_string(),
                 message: visitor.message,
@@ -255,7 +267,7 @@ where
                     traces.pop_front();
                 }
                 traces.push_back(TraceEntry {
-                    timestamp: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+                    timestamp: local_time(&jiff::Zoned::now()),
                     name: timing.name.clone(),
                     duration_ms: duration.as_millis() as u64,
                     fields: timing.fields.clone(),

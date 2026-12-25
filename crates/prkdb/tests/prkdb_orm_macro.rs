@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveDateTime, Utc};
+use jiff::{civil::DateTime, Timestamp};
 use prkdb_orm::{dialect::SqlDialect, types::SqlValue, Table, TableHelpers};
 use prkdb_orm_macros::Table;
 
@@ -9,15 +9,16 @@ pub struct Order {
     pub customer_id: i64,
     #[column(sql_type = "JSONB")]
     pub metadata: String,
-    pub created_at: NaiveDateTime,
-    pub processed_at: DateTime<Utc>,
+    pub created_at: DateTime,
+    pub processed_at: Timestamp,
 }
 
 fn sample_order() -> Order {
-    let created_at = DateTime::<Utc>::from_timestamp(1_650_000_000, 0)
+    let created_at = Timestamp::new(1_650_000_000, 0)
         .expect("valid timestamp")
-        .naive_utc();
-    let processed_at = DateTime::<Utc>::from_timestamp(1_650_100_000, 0).expect("valid timestamp");
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .datetime();
+    let processed_at = Timestamp::new(1_650_100_000, 0).expect("valid timestamp");
 
     Order {
         id: 100,
@@ -40,7 +41,7 @@ fn ddl_respects_column_override_and_datetime_mapping() {
     assert!(sql_pg.contains("JSONB"), "Expected override to be used");
     assert!(
         sql_pg.to_uppercase().contains("TIMESTAMP"),
-        "Expected NaiveDateTime mapped"
+        "Expected DateTime mapped"
     );
 
     let sql_sqlite = Order::create_table_sql(SqlDialect::Sqlite);

@@ -111,7 +111,7 @@ async fn show_health_status(cli: &Cli) -> Result<()> {
         partitioning: "Unknown".to_string(), // Would check partitioning status
         replication: "Unknown".to_string(), // Would check replication status
         metrics: "Unknown".to_string(), // Would check metrics system status
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: prkdb_types::timestamp::now_rfc3339(),
     };
 
     let json_value = serde_json::to_value(&health)?;

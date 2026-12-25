@@ -64,7 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 id: i,
                 event_type: "user.signup".to_string(),
                 payload: format!("{{\"user_id\": {}}}", i),
-                timestamp: chrono::Utc::now().timestamp_millis(),
+                timestamp: jiff::Timestamp::now().as_millisecond(),
             })
             .await?;
         events_produced += 1;

@@ -71,14 +71,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Address::drop_table_sql(SqlDialect::Sqlite),
         Person::drop_table_sql(SqlDialect::Sqlite),
     ] {
-        let _ = sqlx::query(&ddl).execute(&pool).await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(ddl.as_str()))
+            .execute(&pool)
+            .await;
     }
     for ddl in [
         Person::create_table_sql(SqlDialect::Sqlite),
         Address::create_table_sql(SqlDialect::Sqlite),
         Profile::create_table_sql(SqlDialect::Sqlite),
     ] {
-        sqlx::query(&ddl).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(ddl.as_str()))
+            .execute(&pool)
+            .await?;
     }
 
     // Insert parent

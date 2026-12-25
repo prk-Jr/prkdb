@@ -346,7 +346,8 @@ impl StorageAdapter for SqliteAdapter {
     }
 
     async fn migrate_table(&self, ddl: &str) -> Result<(), StorageError> {
-        sqlx::query(ddl)
+        // Migration SQL comes from application schema definitions. Never pass row data here.
+        sqlx::query(sqlx::AssertSqlSafe(ddl))
             .execute(&self.pool)
             .await
             .map_err(|e| StorageError::BackendError(e.to_string()))?;

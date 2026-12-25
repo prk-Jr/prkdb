@@ -111,27 +111,27 @@ impl From<&bool> for SqlValue {
     }
 }
 
-// Chrono NaiveDateTime -> stored as "YYYY-MM-DD HH:MM:SS" string by default
-impl From<chrono::NaiveDateTime> for SqlValue {
-    fn from(dt: chrono::NaiveDateTime) -> Self {
-        SqlValue::DateTime(dt.format("%Y-%m-%d %H:%M:%S").to_string())
+// Civil datetime -> stored as "YYYY-MM-DD HH:MM:SS" string by default
+impl From<jiff::civil::DateTime> for SqlValue {
+    fn from(dt: jiff::civil::DateTime) -> Self {
+        SqlValue::DateTime(dt.strftime("%Y-%m-%d %H:%M:%S").to_string())
     }
 }
-impl From<&chrono::NaiveDateTime> for SqlValue {
-    fn from(dt: &chrono::NaiveDateTime) -> Self {
-        SqlValue::DateTime(dt.format("%Y-%m-%d %H:%M:%S").to_string())
+impl From<&jiff::civil::DateTime> for SqlValue {
+    fn from(dt: &jiff::civil::DateTime) -> Self {
+        SqlValue::DateTime(dt.strftime("%Y-%m-%d %H:%M:%S").to_string())
     }
 }
 
-// Chrono DateTime<Utc> -> RFC3339 string
-impl From<chrono::DateTime<chrono::Utc>> for SqlValue {
-    fn from(dt: chrono::DateTime<chrono::Utc>) -> Self {
-        SqlValue::DateTime(dt.to_rfc3339())
+// UTC timestamp -> RFC3339 string
+impl From<jiff::Timestamp> for SqlValue {
+    fn from(dt: jiff::Timestamp) -> Self {
+        SqlValue::DateTime(prkdb_types::timestamp::rfc3339(dt))
     }
 }
-impl From<&chrono::DateTime<chrono::Utc>> for SqlValue {
-    fn from(dt: &chrono::DateTime<chrono::Utc>) -> Self {
-        SqlValue::DateTime(dt.to_rfc3339())
+impl From<&jiff::Timestamp> for SqlValue {
+    fn from(dt: &jiff::Timestamp) -> Self {
+        SqlValue::DateTime(prkdb_types::timestamp::rfc3339(*dt))
     }
 }
 
@@ -260,11 +260,11 @@ impl FromSqlValue for serde_json::Value {
     }
 }
 
-impl FromSqlValue for chrono::NaiveDateTime {
+impl FromSqlValue for jiff::civil::DateTime {
     fn from_sql_value(v: &SqlValue) -> Result<Self, String> {
         match v {
             SqlValue::DateTime(s) | SqlValue::Text(s) => {
-                chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+                jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S", s)
                     .map_err(|e| format!("naive datetime parse error: {e}"))
             }
             other => Err(format!("expected DateTime/Text, got {:?}", other)),
@@ -272,11 +272,11 @@ impl FromSqlValue for chrono::NaiveDateTime {
     }
 }
 
-impl FromSqlValue for chrono::DateTime<chrono::Utc> {
+impl FromSqlValue for jiff::Timestamp {
     fn from_sql_value(v: &SqlValue) -> Result<Self, String> {
         match v {
-            SqlValue::DateTime(s) | SqlValue::Text(s) => chrono::DateTime::parse_from_rfc3339(s)
-                .map(|dt| dt.with_timezone(&chrono::Utc))
+            SqlValue::DateTime(s) | SqlValue::Text(s) => s
+                .parse::<jiff::Timestamp>()
                 .map_err(|e| format!("datetime parse error: {e}")),
             other => Err(format!("expected DateTime/Text, got {:?}", other)),
         }
@@ -360,8 +360,8 @@ where
     }
 }
 
-// NaiveDateTime mapping
-impl OrmType for chrono::NaiveDateTime {
+// Civil datetime mapping
+impl OrmType for jiff::civil::DateTime {
     fn sql_type_name(dialect: SqlDialect) -> &'static str {
         match dialect {
             SqlDialect::Postgres => "TIMESTAMP",
@@ -371,8 +371,8 @@ impl OrmType for chrono::NaiveDateTime {
     }
 }
 
-// DateTime<Utc> mapping
-impl OrmType for chrono::DateTime<chrono::Utc> {
+// UTC timestamp mapping
+impl OrmType for jiff::Timestamp {
     fn sql_type_name(dialect: SqlDialect) -> &'static str {
         match dialect {
             SqlDialect::Postgres => "TIMESTAMPTZ",

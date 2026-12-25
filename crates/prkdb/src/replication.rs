@@ -219,7 +219,7 @@ impl ReplicationManager {
     /// Get replication health status
     pub async fn get_health(&self) -> ReplicationHealth {
         let state = self.state.read().await;
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let lag_seconds = if state.last_sync_ts > 0 {
             (now - state.last_sync_ts) as f64 / 1000.0
         } else {
@@ -338,7 +338,7 @@ impl ReplicationManager {
 
                             prkdb_metrics::exporter::REPLICATION_LAST_SYNC_TIMESTAMP
                                 .with_label_values(&[node_id])
-                                .set(chrono::Utc::now().timestamp() as f64);
+                                .set(jiff::Timestamp::now().as_second() as f64);
 
                             if changes_count > 0 {
                                 prkdb_metrics::exporter::REPLICATION_BATCH_SIZE
@@ -462,11 +462,11 @@ impl ReplicationManager {
             state.last_change_id = Some(last_change.id.clone());
         }
         state.changes_applied += changes_count as u64;
-        state.last_sync_ts = chrono::Utc::now().timestamp_millis();
+        state.last_sync_ts = jiff::Timestamp::now().as_millisecond();
 
         #[cfg(feature = "metrics")]
         {
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = jiff::Timestamp::now().as_millisecond();
             let lag_ms = now - state.last_sync_ts;
             let lag_seconds = lag_ms as f64 / 1000.0;
 
@@ -603,7 +603,7 @@ impl ReplicationManager {
                 id: id.clone(),
                 collection,
                 data,
-                timestamp: chrono::Utc::now().timestamp_millis(),
+                timestamp: jiff::Timestamp::now().as_millisecond(),
             });
 
             if changes.len() >= limit {

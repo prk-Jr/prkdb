@@ -202,7 +202,7 @@ impl WsConsumer {
                                                 yield WsEvent::Update {
                                                     collection: self.config.collection.clone(),
                                                     data,
-                                                    timestamp: chrono::Utc::now().to_rfc3339(),
+                                                    timestamp: prkdb_types::timestamp::now_rfc3339(),
                                                 };
                                             }
                                         }
