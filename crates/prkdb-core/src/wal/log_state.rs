@@ -529,3 +529,120 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+    use crate::vfs::{LockGuard, StdVfs, VfsFile};
+    use std::{io, path::PathBuf, sync::Arc};
+
+    #[test]
+    fn sessions_use_the_first_boundary_after_their_own_restart() {
+        let mut state = StateFile::clean(LogState::default());
+        state.boundary_base = 3;
+        state.boundaries = vec![10, 17];
+        state.clean_close_lsn = 17;
+        let state = StateFile::decode(&state.encode()).unwrap();
+        assert!(state.diverged(1, 2));
+        assert!(state.diverged(1, 6));
+        assert!(!state.diverged(17, 5));
+        for (session, first) in [(3, 10), (4, 17)] {
+            assert!(!state.diverged(first - 1, session));
+            assert!(state.diverged(first, session));
+        }
+    }
+
+    #[test]
+    fn version_length_is_checked_before_checksum_and_count() {
+        let mut bytes = LogState::default().encode();
+        for (version, size) in [(1u32, PREFIX_LEN), (1, V2_LEN), (2, V1_LEN)] {
+            bytes[8..12].copy_from_slice(&version.to_le_bytes());
+            assert_eq!(
+                StateFile::decode(&bytes[..size]).unwrap_err(),
+                format!("invalid version-{version} length {size}")
+            );
+        }
+        // A valid CRC cannot make a record with a missing boundary valid.
+        bytes[48..52].copy_from_slice(&1u32.to_le_bytes());
+        let crc = crc32fast::hash(&bytes[..V2_LEN - 4]);
+        bytes[V2_LEN - 4..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            StateFile::decode(&bytes).unwrap_err(),
+            "invalid boundary count"
+        );
+    }
+
+    #[test]
+    fn restart_capacity_fills_one_page_exactly() {
+        let mut state = StateFile::clean(LogState::default());
+        state.boundaries = vec![1; MAX_BOUNDARIES];
+        assert_eq!(state.encode().len(), 4096);
+    }
+
+    // Simulate a VFS that returns short reads and fails directory sync.
+    struct StrictFs;
+    struct ShortReader(Arc<dyn VfsFile>);
+    impl VfsFile for ShortReader {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(!buf.is_empty(), "read after declared length");
+            let count = buf.len().min(7);
+            self.0.read_at(offset, &mut buf[..count])
+        }
+        fn len(&self) -> io::Result<u64> {
+            self.0.len()
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+            self.0.write_at(offset, buf)
+        }
+        fn set_len(&self, n: u64) -> io::Result<()> {
+            self.0.set_len(n)
+        }
+        fn sync_data(&self) -> io::Result<()> {
+            self.0.sync_data()
+        }
+    }
+    impl Vfs for StrictFs {
+        fn open(&self, p: &Path, m: OpenMode) -> io::Result<Arc<dyn VfsFile>> {
+            Ok(Arc::new(ShortReader(StdVfs.open(p, m)?)))
+        }
+        fn create(&self, p: &Path) -> io::Result<Arc<dyn VfsFile>> {
+            StdVfs.create(p)
+        }
+        fn rename(&self, a: &Path, b: &Path) -> io::Result<()> {
+            StdVfs.rename(a, b)
+        }
+        fn remove(&self, p: &Path) -> io::Result<()> {
+            StdVfs.remove(p)
+        }
+        fn create_dir_all(&self, p: &Path) -> io::Result<()> {
+            StdVfs.create_dir_all(p)
+        }
+        fn read_dir(&self, p: &Path) -> io::Result<Vec<PathBuf>> {
+            StdVfs.read_dir(p)
+        }
+        fn exists(&self, p: &Path) -> io::Result<bool> {
+            StdVfs.exists(p)
+        }
+        fn lock_exclusive(&self, p: &Path) -> io::Result<Box<dyn LockGuard>> {
+            StdVfs.lock_exclusive(p)
+        }
+        fn sync_dir(&self, _: &Path) -> io::Result<()> {
+            Err(io::Error::other("injected directory sync failure"))
+        }
+    }
+
+    #[test]
+    fn clean_durable_reopen_syncs_existing_restart_history_before_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = StateFile::clean(LogState::default());
+        state.begin(&StrictFs, dir.path(), 1, false).unwrap();
+        state.boundaries.push(1);
+        state.write(&StdVfs, dir.path()).unwrap();
+        let mut recovered = StateFile::read(&StrictFs, dir.path()).unwrap();
+        assert_eq!(recovered, state);
+        let err = recovered
+            .begin(&StrictFs, dir.path(), 1, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("injected directory sync failure"));
+    }
+}

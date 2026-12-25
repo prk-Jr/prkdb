@@ -459,3 +459,139 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use crate::wal::frame::encode_frame;
+    use std::sync::Mutex;
+
+    // The read budget is observable even for a scan that stops after one record.
+    #[derive(Default)]
+    struct ReadTrace {
+        bytes: Vec<u8>,
+        requests: Mutex<Vec<(u64, usize)>>,
+    }
+
+    impl VfsFile for ReadTrace {
+        fn read_at(&self, offset: u64, dest: &mut [u8]) -> io::Result<usize> {
+            let mut requests = self.requests.lock().unwrap();
+            assert!(requests.len() < 16, "unexpected repeated reads");
+            requests.push((offset, dest.len()));
+            let src = &self.bytes[offset as usize..];
+            let n = src.len().min(dest.len());
+            dest[..n].copy_from_slice(&src[..n]);
+            Ok(n)
+        }
+        fn len(&self) -> io::Result<u64> {
+            Ok(self.bytes.len() as u64)
+        }
+        fn write_at(&self, _: u64, _: &[u8]) -> io::Result<()> {
+            unreachable!()
+        }
+        fn set_len(&self, _: u64) -> io::Result<()> {
+            unreachable!()
+        }
+        fn sync_data(&self) -> io::Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn read_more_never_requests_bytes_past_the_frozen_file_length() {
+        let file = ReadTrace {
+            bytes: vec![9; 40],
+            ..Default::default()
+        };
+        let mut buf = vec![7; 3];
+        assert!(read_more(&file, &mut buf, 10, 20).unwrap());
+        assert_eq!(buf, [7, 7, 7, 9, 9, 9, 9, 9, 9, 9]);
+        assert!(!read_more(&file, &mut buf, 10, 20).unwrap());
+        assert_eq!(*file.requests.lock().unwrap(), [(13, 7)]);
+    }
+
+    #[test]
+    fn exact_chunk_and_header_boundaries_do_not_prefetch_another_frame() {
+        const CHUNK: usize = 1024 * 1024;
+        for remaining in [0, FRAME_HEADER_LEN] {
+            let mut file = ReadTrace::default();
+            encode_frame(
+                &mut file.bytes,
+                1,
+                FrameKind::Batch,
+                &vec![3; CHUNK - FRAME_HEADER_LEN - remaining],
+            );
+            encode_frame(&mut file.bytes, 2, FrameKind::Batch, &[4; 1]);
+            let mut seen = Vec::new();
+            let result = scan_frames(
+                &file,
+                Path::new("test.wal"),
+                file.len().unwrap(),
+                (1, 0),
+                1,
+                &mut |loc, _, _| {
+                    seen.push(loc.lsn);
+                    Ok(if remaining == 0 {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    })
+                },
+            )
+            .unwrap();
+            assert!(result.stopped.is_none());
+            let requests = file.requests.lock().unwrap();
+            if remaining == 0 {
+                assert_eq!(seen, [1]);
+                assert_eq!(*requests, [(0, CHUNK)]);
+            } else {
+                assert_eq!(seen, [1, 2]);
+                assert_eq!(*requests, [(0, CHUNK), (CHUNK as u64, 1)]);
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_header_is_reported_before_decoding_the_length() {
+        let file = ReadTrace {
+            bytes: vec![1; 4],
+            ..Default::default()
+        };
+        let loc = RecordLoc {
+            lsn: 1,
+            segment: 1,
+            offset: 0,
+            payload_len: 1,
+        };
+        assert!(matches!(read_frame(&file,Path::new("test.wal"),loc),
+            Err(WalError::CorruptSegment{reason,..}) if reason.contains("only 4 bytes of frame header")));
+    }
+
+    #[test]
+    fn invalid_length_at_end_of_chunk_stops_before_reading_its_body() {
+        const CHUNK: usize = 1024 * 1024;
+        let mut file = ReadTrace::default();
+        encode_frame(
+            &mut file.bytes,
+            1,
+            FrameKind::Batch,
+            &vec![3; CHUNK - 2 * FRAME_HEADER_LEN],
+        );
+        file.bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        file.bytes.resize(CHUNK + 100, 0);
+        let scan = scan_frames(
+            &file,
+            Path::new("test.wal"),
+            file.len().unwrap(),
+            (1, 0),
+            1,
+            &mut |_, _, _| Ok(ControlFlow::Continue(())),
+        )
+        .unwrap();
+        assert!(matches!(
+            scan.stopped,
+            Some((_, FrameFault::BadLength(u32::MAX)))
+        ));
+        assert_eq!(*file.requests.lock().unwrap(), [(0, CHUNK)]);
+    }
+}

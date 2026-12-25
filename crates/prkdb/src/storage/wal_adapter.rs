@@ -3361,3 +3361,327 @@ mod tests {
         assert_eq!(reopened.write_path_health().publishes_total, 1);
     }
 }
+
+#[cfg(test)]
+mod adapter_boundary_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn adapter(dir: &tempfile::TempDir) -> WalStorageAdapter {
+        WalStorageAdapter::builder(dir.path().to_path_buf())
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn raft_keys_use_independent_binary_uuids() {
+        let a = raft_key();
+        let b = raft_key();
+        assert_ne!(a, b);
+        for key in [a, b] {
+            let suffix = key.strip_prefix(b"__raft_log/").unwrap();
+            assert_eq!(uuid::Uuid::from_slice(suffix).unwrap().get_version_num(), 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn deletes_shadow_earlier_values_and_evict_cached_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        let key = b"key".to_vec();
+        let put = BatchOp::Put {
+            key: key.clone(),
+            value: vec![7],
+        };
+        let del = BatchOp::Delete { key: key.clone() };
+        assert_eq!(value_in_batch(vec![put.clone(), del.clone()], &key), None);
+        db.write(vec![put]).await.unwrap();
+        assert!(db.inner.cache.get(&key).await.is_some());
+        db.write(vec![del]).await.unwrap();
+        assert!(db.inner.cache.get(&key).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn event_and_outbox_metrics_charge_only_the_record_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        let before = db.metrics().write_bytes_total;
+        db.put_with_event(b"abc", b"12345", "stream", b"payload")
+            .await
+            .unwrap();
+        assert_eq!(db.metrics().write_bytes_total - before, 8);
+        db.put_with_outbox(b"def", b"67589", "message", b"payload")
+            .await
+            .unwrap();
+        assert_eq!(db.metrics().write_bytes_total - before, 16);
+        let (rows, cursor) = db
+            .changes_in_collection_checked("items", ChangeCursor::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.key()).collect::<Vec<_>>(),
+            [b"abc".as_slice(), b"def".as_slice()]
+        );
+        assert_eq!(cursor.lsn, db.inner.wal.acked_lsn());
+    }
+
+    #[tokio::test]
+    async fn snapshot_resolves_each_id_independently_and_rejects_a_removed_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        let loc = db
+            .write(vec![
+                BatchOp::OutboxPut {
+                    id: "a".into(),
+                    payload: vec![1],
+                },
+                BatchOp::OutboxPut {
+                    id: "b".into(),
+                    payload: vec![2],
+                },
+                BatchOp::OutboxPut {
+                    id: "c".into(),
+                    payload: vec![3],
+                },
+                BatchOp::OutboxRemove { id: "c".into() },
+                BatchOp::Event {
+                    idx: 0,
+                    stream: "updates".into(),
+                    payload: vec![4],
+                },
+            ])
+            .await
+            .unwrap();
+        let messages = db.outbox_list().await.unwrap();
+        assert_eq!(messages.len(), 3);
+        assert!(messages.contains(&("a".to_owned(), vec![1])));
+        assert!(messages.contains(&("b".to_owned(), vec![2])));
+        // Model a corrupt index pointing to a frame where the final operation removed c.
+        db.inner.outbox.pin().insert("c".to_owned(), loc);
+        assert!(
+            matches!(db.outbox_list().await,Err(StorageError::Corruption(message)) if message.contains("missing outbox entry"))
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_refuses_coverage_beyond_the_synced_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        db.put(b"k", b"v").await.unwrap();
+        db.inner
+            .applied_lsn
+            .store(db.inner.wal.acked_lsn() + 1, Ordering::Release);
+        assert!(
+            matches!(db.save_checkpoint(),Err(StorageError::Internal(message)) if message.contains("snapshot references LSN"))
+        );
+    }
+
+    #[tokio::test]
+    async fn disabling_either_background_limit_leaves_the_gate_unclaimed() {
+        for (min_interval, min_wal_size_bytes) in
+            [(Duration::ZERO, 1), (Duration::from_secs(1), u64::MAX)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db = WalStorageAdapter::builder(dir.path().to_path_buf())
+                .with_compaction_config(crate::storage::CompactionConfig {
+                    min_interval,
+                    min_wal_size_bytes,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap();
+            let gate = Arc::new(BackgroundGate::default());
+            db.spawn_background_compaction(gate.clone());
+            assert_eq!(Arc::strong_count(&gate), 1);
+        }
+    }
+
+    async fn obsolete_segment(db: &WalStorageAdapter) {
+        db.put(b"k", b"old").await.unwrap();
+        db.inner.wal.roll().await.unwrap();
+        db.put(b"k", b"new").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocking_compaction_reclaims_an_obsolete_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        obsolete_segment(&db).await;
+        let report = db.compact_blocking().unwrap();
+        assert_eq!(report.segments_removed, 1);
+        assert!(report.bytes_after < report.bytes_before);
+        assert_eq!(db.get(b"k").await.unwrap(), Some(b"new".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn background_limits_are_inclusive_and_both_must_be_met() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = adapter(&dir);
+        obsolete_segment(&reference).await;
+        let size = reference.inner.wal.log_bytes().unwrap();
+        for (min_wal_size_bytes, min_dead_ratio, ready) in [
+            (size + 1, 1.0, false),
+            (size, 1.0, true),
+            (size - 1, 0.5, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = WalStorageAdapter::builder(dir.path().to_path_buf())
+                .with_compaction_config(crate::storage::CompactionConfig {
+                    min_interval: Duration::ZERO,
+                    min_wal_size_bytes,
+                    min_dead_ratio,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap();
+            assert!(db.background_compaction_pass(&|| false).unwrap().is_none());
+            obsolete_segment(&db).await;
+            assert_eq!(db.inner.wal.log_bytes().unwrap(), size);
+            assert_eq!(
+                db.background_compaction_pass(&|| false).unwrap().is_some(),
+                ready
+            );
+        }
+    }
+    #[tokio::test]
+    async fn change_scan_refuses_a_missing_acknowledged_frame() {
+        use prkdb_core::wal::segment::segment_file_name;
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        let loc = db
+            .write(vec![BatchOp::Put {
+                key: b"k".to_vec(),
+                value: vec![1],
+            }])
+            .await
+            .unwrap();
+        db.flush().await.unwrap();
+        assert_eq!(db.inner.wal.log_state().log_start, loc.lsn);
+        let path = db
+            .inner
+            .config
+            .wal
+            .log_dir
+            .join(segment_file_name(loc.segment));
+        // Simulate losing the entire acknowledged frame while the writer is idle.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(loc.offset)
+            .unwrap();
+        assert!(
+            matches!(db.scan_changes(0),Err(StorageError::Corruption(message)) if message.contains("before acknowledged LSN"))
+        );
+    }
+
+    #[tokio::test]
+    async fn background_pass_skips_a_small_fraction_of_dead_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WalStorageAdapter::builder(dir.path().to_path_buf())
+            .with_compaction_config(crate::storage::CompactionConfig {
+                min_interval: Duration::ZERO,
+                min_wal_size_bytes: 0,
+                min_dead_ratio: 0.9,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        assert!(db.background_compaction_pass(&|| false).unwrap().is_none());
+        db.put(b"keep", &[7; 128]).await.unwrap();
+        db.put(b"other", b"old").await.unwrap();
+        db.inner.wal.roll().await.unwrap();
+        db.put(b"other", b"new").await.unwrap();
+        let (sealed, dead) = compaction::reclaimable(&db.compaction_ctx(&|| false)).unwrap();
+        assert!(dead > 0 && dead * 10 < sealed * 9);
+        assert!(db.background_compaction_pass(&|| false).unwrap().is_none());
+    }
+
+    use prkdb_core::vfs::{OpenMode, VfsFile};
+    type ReadHook = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+    #[derive(Default)]
+    struct MovingFs(ReadHook);
+    struct MovingFile(Arc<dyn VfsFile>, ReadHook);
+    impl VfsFile for MovingFile {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let callback = self.1.lock().unwrap().take();
+            if let Some(callback) = callback {
+                callback();
+            }
+            self.0.read_at(offset, buf)
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            self.0.write_at(offset, buf)
+        }
+        fn len(&self) -> std::io::Result<u64> {
+            self.0.len()
+        }
+        fn set_len(&self, len: u64) -> std::io::Result<()> {
+            self.0.set_len(len)
+        }
+        fn sync_data(&self) -> std::io::Result<()> {
+            self.0.sync_data()
+        }
+    }
+    impl Vfs for MovingFs {
+        fn open(&self, p: &Path, m: OpenMode) -> std::io::Result<Arc<dyn VfsFile>> {
+            Ok(Arc::new(MovingFile(StdVfs.open(p, m)?, self.0.clone())))
+        }
+        fn create(&self, p: &Path) -> std::io::Result<Arc<dyn VfsFile>> {
+            Ok(Arc::new(MovingFile(StdVfs.create(p)?, self.0.clone())))
+        }
+        fn rename(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            StdVfs.rename(a, b)
+        }
+        fn remove(&self, p: &Path) -> std::io::Result<()> {
+            StdVfs.remove(p)
+        }
+        fn create_dir_all(&self, p: &Path) -> std::io::Result<()> {
+            StdVfs.create_dir_all(p)
+        }
+        fn read_dir(&self, p: &Path) -> std::io::Result<Vec<PathBuf>> {
+            StdVfs.read_dir(p)
+        }
+        fn exists(&self, p: &Path) -> std::io::Result<bool> {
+            StdVfs.exists(p)
+        }
+        fn sync_dir(&self, d: &Path) -> std::io::Result<()> {
+            StdVfs.sync_dir(d)
+        }
+        fn lock_exclusive(&self, p: &Path) -> std::io::Result<Box<dyn LockGuard>> {
+            StdVfs.lock_exclusive(p)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changed_outbox_location_is_resolved_again_before_reporting_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = Arc::new(MovingFs::default());
+        let db =
+            WalStorageAdapter::open_with_vfs(StorageConfig::new(dir.path().to_owned()), fs.clone())
+                .unwrap();
+        let stale = db
+            .write(vec![BatchOp::Put {
+                key: b"k".to_vec(),
+                value: vec![2],
+            }])
+            .await
+            .unwrap();
+        let current = db
+            .write(vec![BatchOp::OutboxPut {
+                id: "a".into(),
+                payload: vec![8],
+            }])
+            .await
+            .unwrap();
+        let index = db.inner.outbox.clone();
+        // Model a snapshot whose old offset no longer contains this message.
+        // Publish the corrected mapping exactly between snapshot and read.
+        index.pin().insert("a".into(), stale);
+        *fs.0.lock().unwrap() = Some(Box::new(move || {
+            index.pin().insert("a".into(), current);
+        }));
+        assert_eq!(db.outbox_list().await.unwrap(), [("a".into(), vec![8])]);
+        assert!(fs.0.lock().unwrap().is_none());
+    }
+}
