@@ -569,15 +569,16 @@ mod window_tests {
 
     #[test]
     fn invalid_length_at_end_of_chunk_stops_before_reading_its_body() {
+        const CHUNK: usize = 1024 * 1024;
         let mut file = ReadTrace::default();
         encode_frame(
             &mut file.bytes,
             1,
             FrameKind::Batch,
-            &vec![3; SCAN_CHUNK - 2 * FRAME_HEADER_LEN],
+            &vec![3; CHUNK - 2 * FRAME_HEADER_LEN],
         );
         file.bytes.extend_from_slice(&u32::MAX.to_le_bytes());
-        file.bytes.resize(SCAN_CHUNK + 100, 0);
+        file.bytes.resize(CHUNK + 100, 0);
         let scan = scan_frames(
             &file,
             Path::new("test.wal"),
@@ -591,6 +592,6 @@ mod window_tests {
             scan.stopped,
             Some((_, FrameFault::BadLength(u32::MAX)))
         ));
-        assert_eq!(*file.requests.lock().unwrap(), [(0, SCAN_CHUNK)]);
+        assert_eq!(*file.requests.lock().unwrap(), [(0, CHUNK)]);
     }
 }

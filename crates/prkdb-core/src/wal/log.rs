@@ -3064,4 +3064,113 @@ mod boundary_tests {
         assert_eq!(shared.admission.available_permits(), permits);
         assert_eq!(shared.queued_bytes.load(Ordering::Acquire), 0);
     }
+    // Observe the optional read-only preflight separately from read-write recovery.
+    struct ProbeFile {
+        inner: Arc<dyn VfsFile>,
+        reads: Arc<AtomicU64>,
+    }
+    impl VfsFile for ProbeFile {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            assert!(!buf.is_empty(), "empty writer batch");
+            self.inner.write_at(offset, buf)
+        }
+        fn len(&self) -> std::io::Result<u64> {
+            self.inner.len()
+        }
+        fn set_len(&self, len: u64) -> std::io::Result<()> {
+            self.inner.set_len(len)
+        }
+        fn sync_data(&self) -> std::io::Result<()> {
+            self.inner.sync_data()
+        }
+    }
+    #[derive(Default)]
+    struct ProbeFs(Arc<AtomicU64>);
+    impl Vfs for ProbeFs {
+        fn open(&self, p: &Path, m: OpenMode) -> std::io::Result<Arc<dyn VfsFile>> {
+            if matches!(m, OpenMode::Read) && p.extension().is_some_and(|ext| ext == "wal") {
+                Ok(Arc::new(ProbeFile {
+                    inner: StdVfs.open(p, m)?,
+                    reads: self.0.clone(),
+                }))
+            } else {
+                StdVfs.open(p, m)
+            }
+        }
+        fn create(&self, p: &Path) -> std::io::Result<Arc<dyn VfsFile>> {
+            Ok(Arc::new(ProbeFile {
+                inner: StdVfs.create(p)?,
+                reads: Default::default(),
+            }))
+        }
+        fn rename(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            StdVfs.rename(a, b)
+        }
+        fn remove(&self, p: &Path) -> std::io::Result<()> {
+            StdVfs.remove(p)
+        }
+        fn create_dir_all(&self, p: &Path) -> std::io::Result<()> {
+            StdVfs.create_dir_all(p)
+        }
+        fn read_dir(&self, p: &Path) -> std::io::Result<Vec<PathBuf>> {
+            StdVfs.read_dir(p)
+        }
+        fn exists(&self, p: &Path) -> std::io::Result<bool> {
+            StdVfs.exists(p)
+        }
+        fn sync_dir(&self, d: &Path) -> std::io::Result<()> {
+            StdVfs.sync_dir(d)
+        }
+        fn lock_exclusive(&self, p: &Path) -> std::io::Result<Box<dyn crate::vfs::LockGuard>> {
+            StdVfs.lock_exclusive(p)
+        }
+    }
+
+    #[test]
+    fn preflight_reads_only_when_the_tail_could_exceed_the_remaining_lsns() {
+        use crate::wal::frame::FRAME_HEADER_LEN;
+        for overflow in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let fs = Arc::new(ProbeFs::default());
+            let (wal, _) =
+                Wal::open(fs.clone(), dir.path(), options(), 1, &mut |_, _, _| Ok(())).unwrap();
+            let loc = wal.append_blocking(vec![1], None).unwrap();
+            if overflow {
+                // Two frames occupy exactly three headers' worth of bytes.
+                wal.append_blocking(vec![2; FRAME_HEADER_LEN - 1], None)
+                    .unwrap();
+            }
+            wal.close().unwrap();
+            fs.0.store(0, Ordering::Relaxed);
+            let mut opts = options();
+            opts.lsn_limit = Some(loc.lsn + 1);
+            let result = Wal::open(fs.clone(), dir.path(), opts, 1, &mut |_, _, _| Ok(()));
+            if overflow {
+                assert!(matches!(result, Err(WalError::InvalidRecords(_))));
+                assert!(fs.0.load(Ordering::Relaxed) > 0);
+            } else {
+                let (wal, _) = result.unwrap();
+                assert_eq!(fs.0.load(Ordering::Relaxed), 0);
+                wal.close().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn closing_an_idle_writer_never_issues_an_empty_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wal, _) = Wal::open(
+            Arc::new(ProbeFs::default()),
+            dir.path(),
+            options(),
+            1,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap();
+        wal.close().unwrap();
+    }
 }
