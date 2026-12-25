@@ -2010,6 +2010,10 @@ fn writer_body(
                             // an appender's own `compare_exchange(0, now)` in
                             // `append_reserved` could otherwise be undone by a writer that
                             // last checked `queued_bytes` a moment too early.
+                            #[cfg(test)]
+                            if let Some(enqueue) = boundary_tests::BEFORE_CLEAR.take() {
+                                enqueue();
+                            }
                             let current = shared.oldest_enqueued_ms.load(Ordering::Acquire);
                             let cleared = current == 0
                                 || shared
@@ -3172,5 +3176,71 @@ mod boundary_tests {
         )
         .unwrap();
         wal.close().unwrap();
+    }
+    thread_local! {
+        pub(super) static BEFORE_CLEAR: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn an_append_racing_the_empty_queue_check_retains_a_stall_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options();
+        opts.sync_mode = SyncMode::Durable;
+        let (mut wal, _) = open(dir.path(), opts.clone()).unwrap();
+        wal.close_internal().unwrap();
+        let shared = &wal.shared;
+        *shared.health.write().unwrap() = InternalHealth::Running;
+        let mut active = ActiveSegment {
+            first_lsn: 1,
+            write_pos: SEGMENT_HEADER_LEN,
+            file: shared.segments.read().unwrap()[&1].file.clone(),
+        };
+        let (tx, rx) = mpsc::channel();
+        let append = |hook: Option<CommitHook>| {
+            let (reply, recv) = oneshot::channel();
+            (
+                Request::Append {
+                    event: false,
+                    payload: vec![1],
+                    hook,
+                    reply: Reply(Some(reply)),
+                    enqueued_at_ms: 11,
+                    _permit: shared.admission.clone().try_acquire_many_owned(1).unwrap(),
+                },
+                recv,
+            )
+        };
+        let (first, first_reply) = append(None);
+        shared.queued_bytes.store(1, Ordering::Release);
+        shared.oldest_enqueued_ms.store(11, Ordering::Release);
+        tx.send(first).unwrap();
+        let observer = shared.clone();
+        let (second, second_reply) = append(Some(Box::new(move |_| {
+            assert_ne!(observer.oldest_enqueued_ms.load(Ordering::Acquire), 0);
+        })));
+        let producer = shared.clone();
+        let (reply, closed) = oneshot::channel();
+        BEFORE_CLEAR.set(Some(Box::new(move || {
+            // Enqueue after the writer observed zero bytes, while the old timestamp
+            // still prevents the producer from installing its own.
+            assert_eq!(producer.queued_bytes.fetch_add(1, Ordering::AcqRel), 0);
+            assert_eq!(
+                producer.oldest_enqueued_ms.compare_exchange(
+                    0,
+                    12,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed
+                ),
+                Err(11)
+            );
+            tx.send(second).unwrap();
+            tx.send(Request::Close { reply }).unwrap();
+        })));
+        writer_body(shared, &rx, &mut active, &opts, dir.path(), &shared.vfs);
+        assert_eq!(first_reply.blocking_recv().unwrap().unwrap().lsn, 1);
+        assert_eq!(second_reply.blocking_recv().unwrap().unwrap().lsn, 2);
+        closed.blocking_recv().unwrap().unwrap();
+        assert_eq!(shared.queued_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(shared.oldest_enqueued_ms.load(Ordering::Acquire), 0);
     }
 }

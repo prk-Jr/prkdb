@@ -51,4 +51,21 @@ exclude_re = [
 
     # The two `get_many` exclusions that stood here were deleted in the Task 2.8
     # follow-up: the code they named went with the mmap read path in Task 2.8a.
+
+    # Category 1, run 51627987817. The two comparisons differ only for one
+    # operation. With zero or one event, check_event_indices returns Ok before
+    # the duplicate-detection loop can inspect a second index.
+    '^crates/prkdb-core/src/wal/batch\.rs:217:18: replace > with >= in decode_ops$',
+    '^crates/prkdb-core/src/wal/batch\.rs:225:27: replace > with >= in Batch::encode$',
+
+    # Category 1. All callers supply a nonempty batch. After any LSN cap
+    # removes the whole batch, commit_batch returns before this guard.
+    # At equality, n > 0 and start + n = event_limit. The additional scan
+    # sees only positions start through event_limit - 1, so it extracts
+    # nothing and leaves the batch, replies and allocation order unchanged.
+    '^crates/prkdb-core/src/wal/log\.rs:2123:46: replace < with <= in commit_batch$',
+
+    # Category 1. balanced() consists solely of Self::default(). The return
+    # type resolves Default::default() to that very same implementation.
+    '^crates/prkdb-core/src/wal/compression\.rs:99:9: replace CompressionConfig::balanced -> Self with Default::default\(\)$',
 ]
