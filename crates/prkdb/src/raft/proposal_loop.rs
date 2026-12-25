@@ -1,3 +1,4 @@
+#![allow(clippy::let_underscore_must_use, clippy::let_underscore_future, reason = "not yet audited for spec §8: phase 4 Raft")]
 use lazy_static::lazy_static;
 use prometheus::{register_histogram, register_int_counter, Histogram, IntCounter};
 

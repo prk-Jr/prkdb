@@ -3,13 +3,17 @@
 //! in Fast mode the SUT's whole snapshot must equal ONE prefix of the
 //! acknowledged mutations no shorter than the last known sync (spec §7).
 //!
+//! The event stream (Task 2.21) is checked against an [`EventHistory`] the harness keeps
+//! itself: around every emit ([`emit_and_check`]) and after every restart, power loss,
+//! checkpoint and compaction ([`check_event_stream`]), identically in both modes.
+//!
 //! A SUT error while checking (e.g. `get` failing after reopen) is itself a
 //! finding, not a harness error: it means the implementation under test is
 //! broken, not that the harness is.
 
-use crate::model::{Key, Mode, Model, Value};
+use crate::model::{stream_rows, EventFault, EventHistory, Key, Mode, Model, Value};
 use crate::ops::{key, KEY_SPACE};
-use crate::sut::Sut;
+use crate::sut::{Sut, EVENT_STREAM};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,5 +183,154 @@ pub async fn check_after_power_loss(
             key: k,
             acceptable,
         },
+    }
+}
+
+/// The result of an event-stream check.
+#[derive(Debug)]
+pub enum EventCheck {
+    Ok,
+    /// The stream disagrees with the history, or an emit broke a rule.
+    Fault(EventFault),
+    /// The SUT errored while being observed.
+    SutError(String),
+}
+
+/// The rows of [`EVENT_STREAM`] the SUT lists now. `Ok(None)`: it has no outbox.
+async fn observe(sut: &mut dyn Sut) -> Result<Option<Vec<(u64, Vec<u8>)>>, EventCheck> {
+    match sut.outbox_rows().await {
+        Err(e) => Err(EventCheck::SutError(e.to_string())),
+        Ok(None) => Ok(None),
+        Ok(Some(rows)) => stream_rows(&rows, EVENT_STREAM)
+            .map(Some)
+            .map_err(EventCheck::Fault),
+    }
+}
+
+/// The stream must equal `history` (published minus drained, first bytes). A SUT without
+/// an outbox passes only while nothing was ever published.
+pub async fn check_event_stream(history: &EventHistory, sut: &mut dyn Sut) -> EventCheck {
+    match observe(sut).await {
+        Err(check) => check,
+        Ok(None) if history.published() == 0 => EventCheck::Ok,
+        Ok(None) => EventCheck::Fault(EventFault::Unobservable),
+        Ok(Some(rows)) => match history.check(&rows) {
+            Ok(()) => EventCheck::Ok,
+            Err(fault) => EventCheck::Fault(fault),
+        },
+    }
+}
+
+/// What [`emit_and_check`] found.
+#[derive(Debug)]
+pub enum EmitOutcome {
+    /// Acknowledged and every rule held; the event is in `history`.
+    Acked,
+    /// The emit call itself failed (including [`crate::sut::Unsupported`]).
+    Failed(anyhow::Error),
+    Fault(EventFault),
+    SutError(String),
+}
+
+/// Emits `k` = `v` and checks it (Task 2.21), recording the new event in `history`:
+///
+/// 1. the stream before the emit equals the history;
+/// 2. after it, exactly one new row, and every earlier row unchanged;
+/// 3. the new row's bytes are [`Sut::event_payload`];
+/// 4. a sequence the write API returned is the new row's;
+/// 5. the new sequence is above every sequence ever published;
+/// 6. the record reads back;
+/// 7. the record's put is in the event's WAL frame, when the SUT can tell.
+pub async fn emit_and_check(
+    history: &mut EventHistory,
+    sut: &mut dyn Sut,
+    k: &Key,
+    v: &Value,
+) -> EmitOutcome {
+    let before = match observe(sut).await {
+        Ok(Some(rows)) => rows,
+        Ok(None) => return EmitOutcome::Fault(EventFault::Unobservable),
+        Err(check) => return check.into(),
+    };
+    if let Err(fault) = history.check(&before) {
+        return EmitOutcome::Fault(fault);
+    }
+    let returned = match sut.emit(k, v).await {
+        Ok(returned) => returned,
+        Err(e) => return EmitOutcome::Failed(e),
+    };
+    let after = match observe(sut).await {
+        Ok(Some(rows)) => rows,
+        Ok(None) => return EmitOutcome::Fault(EventFault::Unobservable),
+        Err(check) => return check.into(),
+    };
+    let earlier: BTreeSet<u64> = before.iter().map(|(seq, _)| *seq).collect();
+    let new: Vec<&(u64, Vec<u8>)> = after
+        .iter()
+        .filter(|(seq, _)| !earlier.contains(seq))
+        .collect();
+    let expected = match sut.event_payload(k, v) {
+        Ok(expected) => expected,
+        Err(e) => return EmitOutcome::Failed(e),
+    };
+    let [(seq, actual)] = new.as_slice() else {
+        // No new row, but a published one now holds this emit's bytes: its id was reused.
+        let reused = after.iter().find(|(seq, bytes)| {
+            *bytes == expected
+                && history
+                    .live_payload(*seq)
+                    .is_some_and(|first| *first != expected)
+        });
+        return EmitOutcome::Fault(match reused {
+            Some((seq, _)) if new.is_empty() => EventFault::Reused { seq: *seq },
+            _ => EventFault::NewRows { count: new.len() },
+        });
+    };
+    let (seq, actual) = (*seq, actual.clone());
+    if actual != expected {
+        return EmitOutcome::Fault(EventFault::WrongPayload {
+            seq,
+            expected,
+            actual,
+        });
+    }
+    if let Some(returned) = returned.filter(|&r| r != seq) {
+        return EmitOutcome::Fault(EventFault::AckMismatch {
+            returned,
+            observed: seq,
+        });
+    }
+    if let Err(fault) = history.publish(seq, actual) {
+        return EmitOutcome::Fault(fault);
+    }
+    // Earlier rows unchanged (and nothing else appeared).
+    if let Err(fault) = history.check(&after) {
+        return EmitOutcome::Fault(fault);
+    }
+    match sut.get(k).await {
+        Ok(actual) if actual.as_ref() == Some(v) => {}
+        Ok(actual) => {
+            return EmitOutcome::Fault(EventFault::DataMissing {
+                key: k.clone(),
+                expected: v.clone(),
+                actual,
+            })
+        }
+        Err(e) => return EmitOutcome::SutError(e.to_string()),
+    }
+    match sut.shares_frame(k, v, seq).await {
+        Ok(Some(false)) => EmitOutcome::Fault(EventFault::SplitFrame { seq }),
+        Ok(_) => EmitOutcome::Acked,
+        Err(e) => EmitOutcome::SutError(e.to_string()),
+    }
+}
+
+impl From<EventCheck> for EmitOutcome {
+    fn from(check: EventCheck) -> Self {
+        match check {
+            EventCheck::Ok => EmitOutcome::Acked,
+            EventCheck::Fault(fault) => EmitOutcome::Fault(fault),
+            EventCheck::SutError(error) => EmitOutcome::SutError(error),
+        }
     }
 }

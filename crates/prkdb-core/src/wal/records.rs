@@ -1130,6 +1130,7 @@ mod tests {
                 let again = batch.encode(&none()).unwrap();
                 prop_assert_eq!(RecordBatch::decode(&again).unwrap(), batch);
             }
+            #[allow(clippy::let_underscore_must_use, reason = "This test probes malformed headers for panics")]
             let _ = RecordBatch::peek_header(&bytes);
         }
     }

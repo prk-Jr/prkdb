@@ -26,7 +26,7 @@ evidence = [
   "crates/prkdb/src/storage/wal_adapter.rs:1077-1085",
   "crates/prkdb/src/storage/checkpoint.rs:1-6",
 ]
-regression_tests = ["test:crates/prkdb/tests/tripwires.rs::sto01_checkpoint_keeps_pre_checkpoint_keys", "test:crates/prkdb-verify/tests/harness.rs::discovery_profile_checkpoint_keeps_every_key", "test:crates/prkdb-verify/tests/checkpoint.rs::recovery_from_a_checkpoint_equals_full_replay"]
+regression_tests = ["test:crates/prkdb/tests/tripwires.rs::sto01_checkpoint_keeps_pre_checkpoint_keys", "test:crates/prkdb-verify/tests/harness.rs::discovery_profile_checkpoint_keeps_every_key", "test:crates/prkdb-verify/tests/checkpoint.rs::recovery_from_a_checkpoint_equals_full_replay", "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code"]
 changes = ["b7a45cb", "28896a3"]
 
 [[finding]]
@@ -53,7 +53,7 @@ phase = 2
 status = "fixed"
 sources = ["audit-2026-09-23#17"]
 evidence = ["crates/prkdb/src/storage/wal_adapter.rs:478-509"]
-regression_tests = ["test:crates/prkdb/tests/durability.rs::concurrent_same_key_live_equals_recovered", "test:crates/prkdb-core/tests/wal_log.rs::commit_hooks_run_in_lsn_order"]
+regression_tests = ["test:crates/prkdb/tests/durability.rs::concurrent_same_key_live_equals_recovered", "test:crates/prkdb-core/tests/wal_log.rs::commit_hooks_run_in_lsn_order", "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code"]
 changes = ["b7a45cb", "4f1783e"]
 
 [[finding]]
@@ -106,7 +106,7 @@ evidence = [
   "crates/prkdb/src/batch_accumulator.rs:49,81,92,131-135",
   "crates/prkdb/src/collection_handle.rs:177-187",
 ]
-regression_tests = ["test:crates/prkdb/src/batch_accumulator.rs::flush_stays_pending_while_the_executor_is_blocked", "test:crates/prkdb/src/batch_accumulator.rs::flush_returns_the_executor_error", "test:crates/prkdb/tests/batch_accumulator_flush.rs::a_batched_handle_flush_reports_failed_writes"]
+regression_tests = ["test:crates/prkdb/src/batch_accumulator.rs::flush_stays_pending_while_the_executor_is_blocked", "test:crates/prkdb/src/batch_accumulator.rs::flush_returns_the_executor_error", "test:crates/prkdb/tests/batch_accumulator_flush.rs::a_batched_handle_flush_reports_failed_writes", "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code"]
 changes = ["e41a32d", "c0dfa84"]
 
 # ---------------------------------------------------------------------------
@@ -122,7 +122,7 @@ phase = 2
 status = "fixed"
 sources = ["audit-2026-09-23#13", "review-2026-09-07#R01"]
 evidence = ["crates/prkdb/src/indexed_storage.rs:4280-4287,5273-5276"]
-regression_tests = ["test:crates/prkdb/tests/tripwires.rs::key01_collections_with_same_id_are_independent", "test:crates/prkdb/tests/key_codec.rs::catalog_ids_survive_restart", "test:crates/prkdb/tests/key_codec.rs::concurrent_first_use_from_two_catalogs_allocates_each_name_once", "test:crates/prkdb/tests/key_codec.rs::a_second_type_for_a_pinned_name_is_refused", "test:crates/prkdb/tests/key_codec.rs::generic_instantiations_sharing_a_default_name_are_refused", "test:crates/prkdb/tests/key_codec.rs::a_record_written_by_name_is_read_by_type_and_vice_versa", "test:crates/prkdb/tests/key_codec.rs::a_range_scan_returns_exactly_the_id_range_in_order"]
+regression_tests = ["test:crates/prkdb/tests/tripwires.rs::key01_collections_with_same_id_are_independent", "test:crates/prkdb/tests/key_codec.rs::catalog_ids_survive_restart", "test:crates/prkdb/tests/key_codec.rs::concurrent_first_use_from_two_catalogs_allocates_each_name_once", "test:crates/prkdb/tests/key_codec.rs::a_second_type_for_a_pinned_name_is_refused", "test:crates/prkdb/tests/key_codec.rs::generic_instantiations_sharing_a_default_name_are_refused", "test:crates/prkdb/tests/key_codec.rs::a_record_written_by_name_is_read_by_type_and_vice_versa", "test:crates/prkdb/tests/key_codec.rs::a_range_scan_returns_exactly_the_id_range_in_order", "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code"]
 changes = ["3c47a77", "35c9c39", "608e9bf", "d362199"]
 
 [[finding]]
@@ -180,6 +180,8 @@ regression_tests = [
   "test:crates/prkdb-verify/tests/power_loss.rs::fast_event_sequence_is_durable_before_ack",
   "test:crates/prkdb-core/src/wal/log.rs::fast_write_ahead_of_event_does_not_inherit_its_sync_failure",
   "test:crates/prkdb-core/src/wal/batch.rs::event_idx_is_stored_not_positional",
+  "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code",
+  "test:crates/prkdb-verify/tests/power_loss.rs::event_ids_never_repeat_after_drain_compact_and_power_loss",
 ]
 changes = ["f875b1ca884cc0acdad418dd439b5a24d8352c75"]
 
@@ -203,6 +205,7 @@ regression_tests = [
   "test:crates/prkdb-verify/tests/power_loss.rs::put_with_outbox_is_atomic_under_power_loss",
   "test:crates/prkdb-verify/tests/power_loss.rs::outbox_replacement_is_durable_before_compaction_swap",
   "test:crates/prkdb/tests/compaction_test.rs::compaction_keeps_live_outbox_entries",
+  "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code",
 ]
 changes = ["acd3e84bfc74d276082e4682e85a35ee04f38cc3"]
 
@@ -363,10 +366,11 @@ title = "Commit index computed by ascending sort()/indices[len/2]; wrong majorit
 area = "raft"
 severity = "critical"
 phase = 4
-status = "open"
+status = "fixed"
 sources = ["audit-2026-09-23#4"]
 evidence = ["crates/prkdb/src/raft/node.rs:144", "crates/prkdb/src/raft/node.rs:833"]
-tripwire = "test:crates/prkdb/src/raft/node.rs::rft03_even_cluster_commits_without_majority_tripwire"
+regression_tests = ["test:crates/prkdb/src/raft/node.rs::rft03_even_cluster_requires_a_strict_majority", "test:crates/prkdb/src/raft/node.rs::quorum_boundary_matches_distinct_vote_count", "test:crates/prkdb/src/raft/node.rs::absent_voters_and_outsiders_cannot_supply_a_majority"]
+changes = ["be071c6"]
 
 [[finding]]
 id = "RFT-04"

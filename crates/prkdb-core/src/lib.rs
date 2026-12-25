@@ -1,3 +1,6 @@
+// Spec §8. Discarded results on durability and commit paths must be justified.
+#![deny(clippy::let_underscore_must_use, clippy::let_underscore_future)]
+
 //! # prkdb-core
 //!
 //! Core implementation crate for PrkDB.

@@ -193,20 +193,18 @@ impl StateMachine for PrkDbStateMachine {
         // Iterate over all keys in the storage
         let keys = self.storage.get_all_keys();
         for key in keys {
-            // Read the value from storage
-            if let Ok(Some(value)) = self.storage.get(&key).await {
-                // Write key length and key
-                let key_len = key.len() as u64;
-                snapshot_data.extend_from_slice(&key_len.to_le_bytes());
-                snapshot_data.extend_from_slice(&key);
-
-                // Write value length and value
-                let value_len = value.len() as u64;
-                snapshot_data.extend_from_slice(&value_len.to_le_bytes());
-                snapshot_data.extend_from_slice(&value);
-
-                count += 1;
-            }
+            // Missing or unreadable data cannot be represented by silently
+            // omitting a key: the snapshot authorizes prefix removal.
+            let value = self.storage.get(&key).await?.ok_or_else(|| {
+                StateMachineError::Serialization(
+                    "Key disappeared while capturing the Raft snapshot".into(),
+                )
+            })?;
+            snapshot_data.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            snapshot_data.extend_from_slice(&key);
+            snapshot_data.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            snapshot_data.extend_from_slice(&value);
+            count += 1;
         }
 
         // Write the count at the beginning

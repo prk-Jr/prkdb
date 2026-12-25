@@ -472,6 +472,7 @@ pub(crate) fn read_indexes(
 }
 
 #[cfg(test)]
+#[allow(clippy::let_underscore_must_use, reason = "test scaffolding")]
 mod tests {
     use super::*;
     use prkdb_core::vfs::StdVfs;

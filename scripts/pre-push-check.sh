@@ -9,6 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 step() { printf '\n==> %s\n' "$*"; }
 step fmt;          cargo fmt --all -- --check
+step let-underscore; bash scripts/check_let_underscore.sh
 step clippy;       cargo clippy --workspace --all-targets -- -D warnings
 step tests
 if command -v cargo-nextest >/dev/null; then
