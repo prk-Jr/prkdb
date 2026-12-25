@@ -120,14 +120,14 @@ pub fn raw_event_payload(k: &Key, v: &Value) -> Vec<u8> {
     [b"event:".as_slice(), k, b"=", v].concat()
 }
 
-/// Raw values do not include the id, so require their exact storage key too.
-/// Typed values already encode the requested record id alongside its value.
+/// Check the storage key even for typed values. A serialized id does not prove
+/// which slot was written, and a previous put could satisfy the read-back.
 /// Scan from just below the frame at LSN `seq >> 16`. A higher compaction floor refuses it
 /// (`CompactedCursor`); then the scan starts at 0, which no floor refuses. The frame was
 /// just written, so it is its key's last write and compaction cannot have dropped it.
 async fn put_in_event_frame(
     db: &WalStorageAdapter,
-    raw_key: Option<&[u8]>,
+    expected_key: &[u8],
     value: &[u8],
     seq: u64,
 ) -> anyhow::Result<bool> {
@@ -141,7 +141,7 @@ async fn put_in_event_frame(
             key,
             value: stored,
             version,
-        } => *version == lsn && stored == value && raw_key.is_none_or(|expected| key == expected),
+        } => *version == lsn && stored == value && key == expected_key,
         Change::Delete { .. } => false,
     }))
 }
@@ -225,7 +225,7 @@ impl Sut for WalSut {
         Ok(Some(self.db().outbox_list().await?))
     }
     async fn shares_frame(&mut self, k: &Key, v: &Value, seq: u64) -> anyhow::Result<Option<bool>> {
-        Ok(Some(put_in_event_frame(self.db(), Some(k), v, seq).await?))
+        Ok(Some(put_in_event_frame(self.db(), k, v, seq).await?))
     }
 }
 
@@ -404,7 +404,7 @@ impl Sut for FaultSut {
         Ok(Some(self.db().outbox_list().await?))
     }
     async fn shares_frame(&mut self, k: &Key, v: &Value, seq: u64) -> anyhow::Result<Option<bool>> {
-        Ok(Some(put_in_event_frame(self.db(), Some(k), v, seq).await?))
+        Ok(Some(put_in_event_frame(self.db(), k, v, seq).await?))
     }
     fn unsynced_acked(&self) -> Option<u64> {
         // Read durable first: it only grows, so a sync landing between the two
@@ -720,10 +720,18 @@ impl Sut for TypedSut {
         Ok(Some(self.handles().adapter.outbox_list().await?))
     }
     async fn shares_frame(&mut self, k: &Key, v: &Value, seq: u64) -> anyhow::Result<Option<bool>> {
-        let stored =
-            bincode::serde::encode_to_vec(event_record(k, v)?, bincode::config::standard())?;
+        let record = event_record(k, v)?;
+        let db = self.handles();
+        // Observe the persisted catalog in the harness's default namespace.
+        // A check must never allocate a missing collection.
+        let catalog = prkdb::catalog::Catalog::new(db.db.storage().clone(), vec![]);
+        let Some(coll) = catalog.lookup_for::<HarnessEvents>().await? else {
+            return Ok(Some(false));
+        };
+        let key = prkdb::keys::encode_record_key(&[], coll, &record.id)?;
+        let stored = bincode::serde::encode_to_vec(record, bincode::config::standard())?;
         Ok(Some(
-            put_in_event_frame(&self.handles().adapter, None, &stored, seq).await?,
+            put_in_event_frame(&db.adapter, &key, &stored, seq).await?,
         ))
     }
     fn publishes_event(&self, k: &Key) -> bool {
@@ -820,6 +828,44 @@ async fn check_change_feed_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn typed_event_rejects_the_wrong_storage_key_for_identical_bytes() -> anyhow::Result<()> {
+        for mode in [Mode::Durable, Mode::Fast] {
+            let requested = crate::ops::event_key(0);
+            let value = b"same".to_vec();
+            let mut sut = TypedSut::new(mode).await?;
+            sut.emit(&requested, &value).await?;
+            let rows = sut.outbox_rows().await?.unwrap();
+            assert_eq!(rows.len(), 1);
+            let original = rows[0].0.rsplit_once(':').unwrap().1.parse()?;
+            assert_eq!(
+                sut.shares_frame(&requested, &value, original).await?,
+                Some(true)
+            );
+
+            // Same event and serialized record, but the new frame writes id 1's slot.
+            let db = &sut.handles().adapter;
+            let catalog = prkdb::catalog::Catalog::new(Arc::new(db.clone()), vec![]);
+            let coll = catalog.lookup_for::<HarnessEvents>().await?.unwrap();
+            let other = prkdb::keys::encode_record_key(&[], coll, &1_u64)?;
+            let stored = bincode::serde::encode_to_vec(
+                event_record(&requested, &value)?,
+                bincode::config::standard(),
+            )?;
+            let seq = db
+                .put_with_event(&other, &stored, EVENT_STREAM, &rows[0].1)
+                .await?
+                .raw();
+            assert!(seq > original);
+            assert_eq!(sut.get(&requested).await?, Some(value.clone()));
+            assert_eq!(
+                sut.shares_frame(&requested, &value, seq).await?,
+                Some(false)
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn event_frame_requires_the_requested_key_even_for_equal_values() -> anyhow::Result<()> {
