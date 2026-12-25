@@ -96,7 +96,7 @@ struct FollowerState {
 impl FollowerState {
     fn new(log_len: u64) -> Self {
         Self {
-            next_index: log_len + 1,
+            next_index: log_len.saturating_add(1),
             match_index: 0,
             in_flight: VecDeque::new(),
             max_in_flight: 50, // MAXIMUM pipelining - absolute limit
@@ -129,7 +129,7 @@ impl FollowerState {
 
         if found {
             self.match_index = self.match_index.max(match_index);
-            self.next_index = match_index + 1;
+            self.next_index = self.match_index.saturating_add(1);
         }
         found
     }
@@ -143,12 +143,18 @@ impl FollowerState {
 
 use super::state_machine::StateMachine;
 
-/// Intended: highest index held by a majority. BUG (RFT-03): ascending sort +
-/// `[len/2]` over-reports on even cluster sizes. Panics if empty (the leader's
-/// own index is always present).
+/// The highest index reached by strictly more than half the voters.
+/// The leader always contributes one index.
 fn majority_match_index(indices: &mut [u64]) -> u64 {
     indices.sort_unstable();
-    indices[indices.len() / 2]
+    indices[(indices.len() - 1) / 2]
+}
+
+type Reply = oneshot::Sender<Result<u64, RaftError>>;
+struct Proposal {
+    term: u64,
+    data: Vec<u8>,
+    reply: Reply,
 }
 
 /// Core Raft node structure
@@ -201,14 +207,10 @@ pub struct RaftNode {
     replication_trigger: Arc<Notify>,
 
     /// Channel for sending proposals to the batching loop
-    proposal_tx: mpsc::Sender<(Vec<u8>, oneshot::Sender<Result<u64, RaftError>>)>,
+    proposal_tx: mpsc::Sender<Proposal>,
 
     /// Receiver for proposals (moved out during start)
-    proposal_rx: Arc<
-        tokio::sync::Mutex<
-            Option<mpsc::Receiver<(Vec<u8>, oneshot::Sender<Result<u64, RaftError>>)>>,
-        >,
-    >,
+    proposal_rx: Arc<tokio::sync::Mutex<Option<mpsc::Receiver<Proposal>>>>,
 
     /// Notify to reset election timer
     heartbeat_notify: Arc<Notify>,
@@ -216,9 +218,9 @@ pub struct RaftNode {
     /// Notify when commit_index advances (for event-driven apply loop)
     commit_notify: Arc<Notify>,
 
-    /// Track commit waiters for async proposals (lock-free!)
-    /// Maps log index → list of waiters to notify when that index commits
-    commit_waiters: Arc<DashMap<u64, Vec<oneshot::Sender<Result<u64, RaftError>>>>>,
+    /// Indexed by log position, scoped to one leadership term.
+    commit_waiters: Arc<DashMap<u64, Vec<Reply>>>,
+    apply_failed: std::sync::atomic::AtomicBool,
 
     // Snapshot state
     /// Index of last entry included in snapshot
@@ -305,6 +307,7 @@ impl RaftNode {
             heartbeat_notify: Arc::new(Notify::new()),
             commit_notify: Arc::new(Notify::new()),
             commit_waiters: Arc::new(DashMap::new()),
+            apply_failed: Default::default(),
             snapshot_index: Arc::new(RwLock::new(snapshot_index_val)),
             snapshot_term: Arc::new(RwLock::new(snapshot_term_val)),
             snapshot_data: Arc::new(RwLock::new(snapshot_data_val)),
@@ -332,18 +335,28 @@ impl RaftNode {
     /// Propose a new command to the cluster (async, non-blocking)
     /// Returns a ProposeHandle that can be awaited for commit
     pub async fn propose(&self, data: Vec<u8>) -> Result<ProposeHandle, RaftError> {
-        // 1. Check if Leader
+        self.ensure_applying()?;
+        let term_guard = self.current_term.read().await;
         if *self.state.read().await != RaftState::Leader {
             return Err(RaftError::NotLeader(self.get_leader().await));
         }
 
+        let term = *term_guard;
+        drop(term_guard);
         // 2. Append to local log (via batching channel)
         let (tx, rx) = oneshot::channel();
-        self.proposal_tx.send((data, tx)).await.map_err(|_| {
-            RaftError::Storage(prkdb_types::error::StorageError::Internal(
-                "Proposal channel closed".into(),
-            ))
-        })?;
+        self.proposal_tx
+            .send(Proposal {
+                term,
+                data,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| {
+                RaftError::Storage(prkdb_types::error::StorageError::Internal(
+                    "Proposal channel closed".into(),
+                ))
+            })?;
 
         let index = rx.await.map_err(|_| {
             RaftError::Storage(prkdb_types::error::StorageError::Internal(
@@ -355,43 +368,58 @@ impl RaftNode {
         let (commit_tx, commit_rx) = oneshot::channel();
 
         // 4. Register for commit notification
-        self.register_commit_waiter(index, commit_tx).await;
+        self.register_commit_waiter(term, index, commit_tx).await;
 
         // 5. Return handle immediately (non-blocking!)
         Ok(ProposeHandle { commit_rx, index })
     }
 
-    /// Register a waiter for commit notification at a specific index
-    async fn register_commit_waiter(
-        &self,
-        index: u64,
-        tx: oneshot::Sender<Result<u64, RaftError>>,
-    ) {
-        // FAST PATH: Check if already committed!
-        // This avoids the race condition where the proposal commits before we register
-        if *self.commit_index.read().await >= index {
-            let _ = tx.send(Ok(index));
-            return;
+    fn ensure_applying(&self) -> Result<(), RaftError> {
+        if self.apply_failed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(prkdb_types::error::StorageError::Replication(
+                "Raft state machine halted at a missing or failed entry".into(),
+            )
+            .into());
         }
+        Ok(())
+    }
 
-        // Slow path: Register waiter
-        self.commit_waiters.entry(index).or_default().push(tx);
+    fn unconfirmed() -> RaftError {
+        RaftError::Storage(prkdb_types::error::StorageError::WriteNotConfirmed(
+            "Leadership changed or application stopped before confirmation".into(),
+        ))
+    }
 
-        // Double check to avoid race (commit happened while we were registering)
-        if *self.commit_index.read().await >= index {
-            // Remove the waiter we just added and notify immediately
-            if let Some((_, senders)) = self.commit_waiters.remove(&index) {
-                // We might have removed other waiters too, so notify all of them
-                for sender in senders {
-                    let _ = sender.send(Ok(index));
-                }
+    // Called under the state or application write lock. Registration holds
+    // both read locks until insertion, so it cannot miss this drain.
+    fn fail_commit_waiters(&self) {
+        self.commit_waiters.retain(|_, senders| {
+            for tx in senders.drain(..) {
+                let _ = tx.send(Err(Self::unconfirmed()));
             }
-            // Note: if someone else removed it, they handled the notification
+            false
+        });
+    }
+
+    async fn register_commit_waiter(&self, term: u64, index: u64, tx: Reply) {
+        let current = self.current_term.read().await;
+        let state = self.state.read().await;
+        let applied = self.last_applied.read().await;
+        if *current != term || *state != RaftState::Leader || self.ensure_applying().is_err() {
+            let _ = tx.send(Err(Self::unconfirmed()));
+        } else if *applied >= index {
+            let _ = tx.send(Ok(index));
+        } else {
+            self.commit_waiters.entry(index).or_default().push(tx);
         }
     }
 
     /// Notify all waiters for indices up to commit_index
     async fn notify_commit_waiters(&self, commit_index: u64) {
+        let state = self.state.read().await;
+        if *state != RaftState::Leader {
+            return;
+        }
         // Collect all indices that are now committed
         let committed_indices: Vec<u64> = self
             .commit_waiters
@@ -505,6 +533,7 @@ impl RaftNode {
         if *current != term || *self.state.read().await != RaftState::Leader {
             return Err(RaftError::NotLeader(None));
         }
+        self.ensure_applying()?;
         Ok(index)
     }
 
@@ -614,6 +643,7 @@ impl RaftNode {
         while let Some(result) = round.next().await {
             match result {
                 Ok((peer_term, _)) if peer_term > term => {
+                    self.observe_term(peer_term).await;
                     // Someone has moved on; this node is not the leader any more, whatever
                     // its local state still says.
                     return Err(RaftError::NotLeader(None));
@@ -642,6 +672,7 @@ impl RaftNode {
 
         while start.elapsed() < TIMEOUT {
             let last_applied = *self.last_applied.read().await;
+            self.ensure_applying()?;
             if last_applied >= index {
                 return Ok(());
             }
@@ -863,44 +894,49 @@ impl RaftNode {
 
     /// Update commit index based on match_index (called by leader)
     async fn update_commit_index(&self) {
-        let followers_map = self.followers.read().await;
-        let mut indices: Vec<u64> = followers_map.values().map(|f| f.match_index).collect();
-
-        // Add leader's own index
-        let log = self.log.read().await;
-        indices.push(log.len() as u64);
-
-        let new_commit_index = majority_match_index(&mut indices);
-
-        // Only update if the new commit index is for current term
-        let mut commit_index = self.commit_index.write().await;
-        if new_commit_index > *commit_index {
-            // Check term of the entry
-            if new_commit_index as usize <= log.len() {
-                let entry = &log[(new_commit_index - 1) as usize];
-                let current_term = *self.current_term.read().await;
-                if entry.term == current_term {
-                    let old_commit = *commit_index;
-                    *commit_index = new_commit_index;
-                    tracing::debug!(
-                        "Advancing commit_index from {} to {}",
-                        old_commit,
-                        new_commit_index
-                    );
-
-                    // Update Prometheus metrics
-                    crate::prometheus_metrics::RAFT_COMMIT_INDEX
-                        .with_label_values(&[&self.config.local_node_id.to_string(), "0"])
-                        .set(new_commit_index as f64);
-
-                    // Notify apply loop (event-driven!)
-                    if new_commit_index > old_commit {
-                        drop(commit_index); // Release lock before notify
-                        self.commit_notify.notify_waiters();
-                    }
-                }
-            }
+        let term = self.current_term.read().await;
+        let state = self.state.read().await;
+        if *state != RaftState::Leader {
+            return;
         }
+        let mut commit = self.commit_index.write().await;
+        let followers = self.followers.read().await;
+        let log = self.log.read().await;
+        let mut indices = Vec::with_capacity(self.config.nodes.len());
+        for (i, (id, _)) in self.config.nodes.iter().enumerate() {
+            if self.config.nodes[..i].iter().any(|(other, _)| other == id) {
+                return;
+            }
+            indices.push(if *id == self.config.local_node_id {
+                log.last().map_or(0, |e| e.index)
+            } else {
+                followers.get(id).map_or(0, |peer| peer.match_index)
+            });
+        }
+        if !self
+            .config
+            .nodes
+            .iter()
+            .any(|(id, _)| *id == self.config.local_node_id)
+        {
+            return;
+        }
+        let candidate = majority_match_index(&mut indices);
+        if candidate <= *commit {
+            return;
+        }
+        let Ok(pos) = log.binary_search_by_key(&candidate, |entry| entry.index) else {
+            return;
+        };
+        if log[pos].term != *term {
+            return;
+        }
+        *commit = candidate;
+        crate::prometheus_metrics::RAFT_COMMIT_INDEX
+            .with_label_values(&[&self.config.local_node_id.to_string(), "0"])
+            .set(candidate as f64);
+        drop(commit);
+        self.commit_notify.notify_waiters();
     }
 
     /// Handle RequestVote RPC
@@ -925,6 +961,7 @@ impl RaftNode {
         if term > *current_term {
             *current_term = term;
             *state = RaftState::Follower;
+            self.fail_commit_waiters();
             *voted_for = None;
         }
 
@@ -1054,6 +1091,15 @@ impl RaftNode {
             return (*current_term, false);
         }
 
+        // Two leaders in one term violate election safety. Revoke local
+        // authority and reject this RPC before it can replace a proposal.
+        if term == *current_term && *state == RaftState::Leader {
+            *state = RaftState::Follower;
+            self.fail_commit_waiters();
+            *self.leader_id.write().await = None;
+            return (*current_term, false);
+        }
+
         // The log restarts at `last_included_index + 1`, which must exist (RFT-11: the
         // index is peer-supplied).
         let Some(next_log_index) = last_included_index.checked_add(1) else {
@@ -1068,6 +1114,7 @@ impl RaftNode {
         if term > *current_term {
             *current_term = term;
             *state = RaftState::Follower;
+            self.fail_commit_waiters();
             *voted_for = None;
             *self.leader_id.write().await = Some(leader_id);
         }
@@ -1075,6 +1122,7 @@ impl RaftNode {
         // If we receive InstallSnapshot from current leader, we are a follower
         if *state == RaftState::Candidate {
             *state = RaftState::Follower;
+            self.fail_commit_waiters();
             *self.leader_id.write().await = Some(leader_id);
         }
 
@@ -1206,11 +1254,24 @@ impl RaftNode {
             };
         }
 
-        // If RPC request or response contains term > currentTerm:
-        // set currentTerm        // Check if we need to step down
+        // Two leaders in one term violate election safety. Revoke local
+        // authority and reject this RPC before it can replace a proposal.
+        if term == *current_term && *state == RaftState::Leader {
+            *state = RaftState::Follower;
+            self.fail_commit_waiters();
+            *self.leader_id.write().await = None;
+            return AppendEntriesResult {
+                term: *current_term,
+                success: false,
+                conflict_index: 0,
+                conflict_term: 0,
+            };
+        }
+
         if term > *current_term {
             *current_term = term;
             *state = RaftState::Follower;
+            self.fail_commit_waiters();
             *voted_for = None;
 
             // Update Prometheus metrics
@@ -1225,6 +1286,7 @@ impl RaftNode {
         // If we receive AppendEntries from current leader, we are a follower
         if *state == RaftState::Candidate {
             *state = RaftState::Follower;
+            self.fail_commit_waiters();
 
             // Update Prometheus metrics
             crate::prometheus_metrics::RAFT_STATE
@@ -1307,7 +1369,18 @@ impl RaftNode {
         // a match. Validate the whole range before modifying the local log.
         let mut matched = prev_log_index;
         for entry in &entries {
-            if matched.checked_add(1) != Some(entry.index) {
+            let conflict = entry
+                .index
+                .checked_sub(log_start)
+                .and_then(|offset| log.get(offset as usize))
+                .is_some_and(|old| {
+                    if old.term == entry.term {
+                        old.data != entry.data
+                    } else {
+                        entry.index <= *commit_index
+                    }
+                });
+            if conflict || matched.checked_add(1) != Some(entry.index) {
                 return AppendEntriesResult {
                     term: *current_term,
                     success: false,
@@ -1505,25 +1578,30 @@ impl RaftNode {
                 // Apply entries from last_applied + 1 to commit_index
                 for idx in (*last_applied + 1)..=commit_index {
                     let log = self.log.read().await;
-                    let entry_data = log.get((idx - 1) as usize).map(|entry| entry.data.clone());
-                    drop(log); // Release lock before async call
-
-                    if let Some(data) = entry_data {
-                        // Apply to state machine
-                        if let Err(e) = self.state_machine.apply(&data).await {
-                            tracing::error!(
-                                "Failed to apply entry {} to state machine: {}",
-                                idx,
-                                e
-                            );
-                        } else {
-                            tracing::debug!("Applied entry {} to state machine", idx);
+                    let start = *self.log_start_index.read().await;
+                    let data = idx
+                        .checked_sub(start)
+                        .and_then(|offset| log.get(offset as usize))
+                        .filter(|entry| entry.index == idx)
+                        .map(|entry| entry.data.clone());
+                    drop(log);
+                    if let Some(data) = data {
+                        match self.state_machine.apply(&data).await {
+                            Ok(()) => {
+                                *last_applied = idx;
+                                continue;
+                            }
+                            Err(error) => tracing::error!("Apply halted at entry {idx}: {error}"),
                         }
                     } else {
-                        tracing::warn!("Missing log entry at index {}", idx);
+                        tracing::error!("Apply halted at missing entry {idx}");
                     }
+                    self.apply_failed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    self.fail_commit_waiters();
+                    self.commit_notify.notify_waiters();
+                    return;
                 }
-                *last_applied = commit_index;
 
                 // Notify any waiting proposals that their indices are now committed
                 drop(last_applied);
@@ -1697,6 +1775,7 @@ impl RaftNode {
             return false;
         }
 
+        self.followers.write().await.clear();
         *state = RaftState::Leader;
 
         crate::prometheus_metrics::RAFT_STATE
@@ -1722,6 +1801,7 @@ impl RaftNode {
         // Transition to Candidate
         {
             let mut state = self.state.write().await;
+            self.fail_commit_waiters();
             *state = RaftState::Candidate;
             // Update Prometheus metrics
             crate::prometheus_metrics::RAFT_STATE
@@ -1782,7 +1862,11 @@ impl RaftNode {
         let mut votes = 1;
         for task in vote_tasks {
             if let Ok(Ok(response)) = task.await {
-                if response.vote_granted {
+                if response.term > current_term {
+                    self.observe_term(response.term).await;
+                    return;
+                }
+                if response.term == current_term && response.vote_granted {
                     votes += 1;
                 }
             }
@@ -1804,10 +1888,7 @@ impl RaftNode {
     }
 
     /// Run heartbeat loop (only when leader)
-    async fn run_proposal_loop(
-        self: Arc<Self>,
-        mut rx: mpsc::Receiver<(Vec<u8>, oneshot::Sender<Result<u64, RaftError>>)>,
-    ) {
+    async fn run_proposal_loop(self: Arc<Self>, mut rx: mpsc::Receiver<Proposal>) {
         let max_batch_size = 10000; // MAXIMUM batch size
         let linger_time = std::time::Duration::from_micros(100); // Near-zero linger
 
@@ -1854,15 +1935,33 @@ impl RaftNode {
             let batch_size = current_batch.len();
 
             // 1. Append to log (holding lock once)
-            let term = *self.current_term.read().await;
+            let current = self.current_term.read().await;
+            let term = *current;
+            let state = self.state.read().await;
             let mut log = self.log.write().await;
-            let start_index = log.len() as u64 + 1;
-
+            let start = *self.log_start_index.read().await;
             let mut handles = Vec::with_capacity(batch_size);
             let mut senders = Vec::with_capacity(batch_size);
-
-            for (i, (data, tx)) in current_batch.into_iter().enumerate() {
-                let index = start_index + i as u64;
+            for Proposal {
+                term: submitted,
+                data,
+                reply: tx,
+            } in current_batch
+            {
+                if submitted != term || *state != RaftState::Leader {
+                    let _ = tx.send(Err(RaftError::NotLeader(None)));
+                    continue;
+                }
+                if let Err(e) = self.ensure_applying() {
+                    let _ = tx.send(Err(e));
+                    continue;
+                }
+                let Some(index) = start.checked_add(log.len() as u64) else {
+                    let _ = tx.send(Err(RaftError::Storage(
+                        prkdb_types::error::StorageError::Internal("Log index exhausted".into()),
+                    )));
+                    continue;
+                };
                 let entry = LogEntry {
                     term,
                     index,
@@ -1878,16 +1977,16 @@ impl RaftNode {
                 senders.push((tx, index));
             }
             drop(log);
-
-            tracing::debug!(
-                "Appended batch of {} entries starting at index {}",
-                batch_size,
-                start_index
-            );
+            drop(state);
+            drop(current);
+            if handles.is_empty() {
+                continue;
+            }
 
             // 2. Trigger replication immediately (Pipeline)
             self.replication_trigger.notify_waiters();
 
+            let mut persisted = true;
             // 3. Wait for WAL persistence
             for (handle, (tx, index)) in handles.into_iter().zip(senders) {
                 match handle.await {
@@ -1895,6 +1994,7 @@ impl RaftNode {
                         let _ = tx.send(Ok(index));
                     }
                     Ok(Err(e)) => {
+                        persisted = false;
                         // Propagated whole, variant intact. `RaftError::Storage` carries
                         // the `StorageError`, so a `WriteNotConfirmed` reaches the client
                         // still saying the proposal may yet commit — which is the only
@@ -1902,6 +2002,7 @@ impl RaftNode {
                         let _ = tx.send(Err(RaftError::Storage(e)));
                     }
                     Err(_) => {
+                        persisted = false;
                         let _ = tx.send(Err(RaftError::Storage(
                             prkdb_types::error::StorageError::Internal("Task join error".into()),
                         )));
@@ -1909,16 +2010,33 @@ impl RaftNode {
                 }
             }
 
-            // If single node cluster, commit immediately after persistence
-            if self.config.nodes.len() == 1 {
-                let mut commit_index = self.commit_index.write().await;
-                let last_index = start_index + batch_size as u64 - 1;
-                if last_index > *commit_index {
-                    *commit_index = last_index;
-                    tracing::debug!("Single node: Updated commit_index to {}", last_index);
-                }
+            if self.config.nodes.len() == 1 && persisted {
+                self.update_commit_index().await;
             }
         }
+    }
+
+    // Observe a higher term even for a delayed reply. Never roll back
+    // a newer election or let old progress enter its follower map.
+    async fn observe_term(&self, received: u64) {
+        let mut term = self.current_term.write().await;
+        if received > *term {
+            let mut state = self.state.write().await;
+            *term = received;
+            *state = RaftState::Follower;
+            self.fail_commit_waiters();
+            *self.voted_for.write().await = None;
+            *self.leader_id.write().await = None;
+        }
+    }
+
+    async fn replication_guard(
+        &self,
+        sent: u64,
+    ) -> Option<tokio::sync::RwLockReadGuard<'_, RaftState>> {
+        let term = self.current_term.read().await;
+        let state = self.state.read().await;
+        (*term == sent && *state == RaftState::Leader).then_some(state)
     }
 
     async fn run_heartbeat_loop(self: Arc<Self>, rpc_pool: Arc<super::rpc_client::RpcClientPool>) {
@@ -1948,7 +2066,7 @@ impl RaftNode {
             // Initialize next_index for new peers
             {
                 let mut followers_map = self.followers.write().await;
-                let log_len = self.log.read().await.len() as u64;
+                let log_len = self.log.read().await.last().map_or(0, |e| e.index);
 
                 for (node_id, _) in &self.config.nodes {
                     if *node_id == self.config.local_node_id {
@@ -2058,25 +2176,21 @@ impl RaftNode {
                                 .await
                             {
                                 Ok(response) => {
-                                    if response.term > current_term {
-                                        // Leader is stale, step down
-                                        tracing::warn!("Stepping down, follower has higher term");
-                                        let mut term = self_clone.current_term.write().await;
-                                        *term = response.term;
-                                        let mut state = self_clone.state.write().await;
-                                        *state = RaftState::Follower;
-                                    } else {
-                                        // Update next_index to after snapshot
-                                        let mut followers_map = self_clone.followers.write().await;
-                                        if let Some(state) = followers_map.get_mut(&follower_id) {
-                                            state.next_index = snapshot_index + 1;
-                                            state.match_index = snapshot_index;
-                                            tracing::info!(
-                                                "Installed snapshot on follower {}, updated next_index to {}",
-                                                follower_id,
-                                                state.next_index
-                                            );
-                                        }
+                                    if response.term != current_term {
+                                        self_clone.observe_term(response.term).await;
+                                        return;
+                                    }
+                                    let Some(_guard) =
+                                        self_clone.replication_guard(current_term).await
+                                    else {
+                                        return;
+                                    };
+                                    // A term-only response cannot prove installation.
+                                    // Probe the prefix with the next AppendEntries.
+                                    if let Some(peer) =
+                                        self_clone.followers.write().await.get_mut(&follower_id)
+                                    {
+                                        peer.next_index = snapshot_index.saturating_add(1);
                                     }
                                 }
                                 Err(e) => {
@@ -2133,6 +2247,9 @@ impl RaftNode {
                     };
 
                     {
+                        let Some(_guard) = self_clone.replication_guard(current_term).await else {
+                            return;
+                        };
                         let mut followers_map = self_clone.followers.write().await;
                         if let Some(state) = followers_map.get_mut(&follower_id) {
                             state.add_in_flight(next_idx, end_index);
@@ -2155,6 +2272,14 @@ impl RaftNode {
                         .await
                     {
                         Ok(response) => {
+                            if response.term != current_term {
+                                self_clone.observe_term(response.term).await;
+                                return;
+                            }
+                            let Some(guard) = self_clone.replication_guard(current_term).await
+                            else {
+                                return;
+                            };
                             // Update Prometheus metrics - heartbeat sent successfully
                             crate::prometheus_metrics::RAFT_HEARTBEATS_SENT_TOTAL
                                 .with_label_values(&[
@@ -2187,6 +2312,7 @@ impl RaftNode {
                                     }
                                 }
 
+                                drop(guard);
                                 // Recalculate commit_index
                                 self_clone.update_commit_index().await;
                             } else {
@@ -2240,6 +2366,10 @@ impl RaftNode {
                                 ])
                                 .inc();
 
+                            let Some(_guard) = self_clone.replication_guard(current_term).await
+                            else {
+                                return;
+                            };
                             // Remove this specific RPC from in-flight tracking
                             {
                                 let mut followers_map = self_clone.followers.write().await;
@@ -2310,6 +2440,383 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn absent_voters_and_outsiders_cannot_supply_a_majority() {
+        let mut config = ClusterConfig::default();
+        config.nodes = (1..=4).map(|id| (id, config.listen_addr)).collect();
+        let (storage, _temp) = create_test_storage();
+        let node = RaftNode::new(config, storage, Arc::new(MockStateMachine));
+        *node.current_term.write().await = 3;
+        *node.state.write().await = RaftState::Leader;
+        node.log.write().await.push(LogEntry {
+            term: 3,
+            index: 1,
+            data: vec![1],
+        });
+        for id in [2, 99, 3] {
+            let mut peer = FollowerState::new(1);
+            peer.match_index = 1;
+            node.followers.write().await.insert(id, peer);
+            node.update_commit_index().await;
+            assert_eq!(
+                node.commit_index().await,
+                u64::from(id == 3),
+                "added peer {id}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn commit_uses_absolute_index_after_a_prefix_is_purged() {
+        let (storage, _temp) = create_test_storage();
+        let node = RaftNode::new(
+            ClusterConfig::default(),
+            storage,
+            Arc::new(MockStateMachine),
+        );
+        *node.current_term.write().await = 4;
+        *node.state.write().await = RaftState::Leader;
+        *node.log_start_index.write().await = 21;
+        *node.commit_index.write().await = 20;
+        node.log.write().await.push(LogEntry {
+            term: 3,
+            index: 21,
+            data: vec![1],
+        });
+        node.update_commit_index().await;
+        assert_eq!(node.commit_index().await, 20);
+        node.log.write().await.push(LogEntry {
+            term: 4,
+            index: 22,
+            data: vec![2],
+        });
+        node.update_commit_index().await;
+        assert_eq!(node.commit_index().await, 22);
+    }
+
+    #[tokio::test]
+    async fn new_leader_must_relearn_each_followers_match() {
+        let (storage, _temp) = create_test_storage();
+        let node = RaftNode::new(two_voter_config(), storage, Arc::new(MockStateMachine));
+        let mut old = FollowerState::new(2);
+        old.match_index = 2;
+        old.add_in_flight(3, 3);
+        node.followers.write().await.insert(2, old);
+        *node.current_term.write().await = 3;
+        *node.state.write().await = RaftState::Candidate;
+        assert!(node.claim_leadership(3, 2).await);
+        assert!(node.followers.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn demoted_node_cannot_advance_leader_commit() {
+        let (storage, _temp) = create_test_storage();
+        let node = RaftNode::new(
+            ClusterConfig::default(),
+            storage,
+            Arc::new(MockStateMachine),
+        );
+        assert!(
+            node.handle_append_entries(
+                1,
+                2,
+                0,
+                0,
+                0,
+                vec![crate::raft::rpc::LogEntry {
+                    term: 1,
+                    index: 1,
+                    data: vec![1]
+                }]
+            )
+            .await
+            .1
+        );
+        node.update_commit_index().await;
+        assert_eq!(node.commit_index().await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn committed_entry_cannot_be_replaced() {
+        let (storage, _temp) = create_test_storage();
+        let node = RaftNode::new(two_voter_config(), storage, Arc::new(MockStateMachine));
+        let entry = |term| crate::raft::rpc::LogEntry {
+            index: 1,
+            term,
+            data: vec![term as u8],
+        };
+        assert!(
+            node.handle_append_entries(1, 2, 0, 0, 1, vec![entry(1)])
+                .await
+                .1
+        );
+        assert_eq!(node.commit_index().await, 1);
+        assert!(
+            !node
+                .handle_append_entries(2, 2, 0, 0, 1, vec![entry(2)])
+                .await
+                .1
+        );
+        assert_eq!(node.log.read().await[0].data, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn registration_after_commit_waits_for_application() {
+        let (storage, _temp) = create_test_storage();
+        let node = RaftNode::new(
+            ClusterConfig::default(),
+            storage,
+            Arc::new(MockStateMachine),
+        );
+        *node.state.write().await = RaftState::Leader;
+        *node.current_term.write().await = 1;
+        node.log.write().await.push(LogEntry {
+            index: 1,
+            term: 1,
+            data: vec![1],
+        });
+        *node.commit_index.write().await = 1;
+        let (tx, mut rx) = oneshot::channel();
+        node.register_commit_waiter(1, 1, tx).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        *node.last_applied.write().await = 1;
+        node.notify_commit_waiters(1).await;
+        assert_eq!(rx.try_recv().unwrap().unwrap(), 1);
+    }
+    #[tokio::test]
+    async fn delayed_replies_cannot_revive_old_progress_or_regress_the_term() {
+        let (storage, _temp) = create_test_storage();
+        let node = RaftNode::new(two_voter_config(), storage, Arc::new(MockStateMachine));
+        *node.current_term.write().await = 4;
+        *node.state.write().await = RaftState::Leader;
+        node.observe_term(3).await;
+        assert_eq!(node.current_term().await, 4);
+        assert!(node.replication_guard(3).await.is_none());
+        assert!(node.replication_guard(4).await.is_some());
+        let (tx, mut rx) = oneshot::channel();
+        node.register_commit_waiter(4, 1, tx).await;
+        node.observe_term(5).await;
+        assert!(node.replication_guard(4).await.is_none());
+        assert!(node.replication_guard(5).await.is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Err(RaftError::Storage(
+                prkdb_types::error::StorageError::WriteNotConfirmed(_)
+            )))
+        ));
+        // The old client may finish its local persistence after step-down.
+        *node.last_applied.write().await = 1;
+        let (tx, mut late) = oneshot::channel();
+        node.register_commit_waiter(4, 1, tx).await;
+        assert!(matches!(
+            late.try_recv(),
+            Ok(Err(RaftError::Storage(
+                prkdb_types::error::StorageError::WriteNotConfirmed(_)
+            )))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_term_competing_leader_cannot_confirm_a_replacement() {
+        let (storage, _temp) = create_test_storage();
+        let node = RaftNode::new(two_voter_config(), storage, Arc::new(MockStateMachine));
+        *node.state.write().await = RaftState::Leader;
+        *node.current_term.write().await = 4;
+        node.log.write().await.push(LogEntry {
+            index: 1,
+            term: 4,
+            data: vec![1],
+        });
+        let (tx, mut rx) = oneshot::channel();
+        node.register_commit_waiter(4, 1, tx).await;
+        let replacement = crate::raft::rpc::LogEntry {
+            index: 1,
+            term: 3,
+            data: vec![2],
+        };
+        let (_, accepted) = node
+            .handle_append_entries(4, 2, 0, 0, 1, vec![replacement])
+            .await;
+        node.notify_commit_waiters(1).await;
+        assert!(
+            !accepted,
+            "a competing leader in this term rewrote a pending client entry"
+        );
+        assert_eq!(node.log.read().await[0].data, vec![1]);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Err(RaftError::Storage(
+                prkdb_types::error::StorageError::WriteNotConfirmed(_)
+            )))
+        ));
+    }
+
+    fn two_voter_config() -> ClusterConfig {
+        let mut config = ClusterConfig::default();
+        config.nodes.push((2, "127.0.0.1:8081".parse().unwrap()));
+        config
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replaced_proposal_never_receives_the_successors_commit() {
+        let (storage, _temp) = create_test_storage();
+        let node = Arc::new(RaftNode::new(
+            two_voter_config(),
+            storage,
+            Arc::new(MockStateMachine),
+        ));
+        *node.current_term.write().await = 1;
+        *node.state.write().await = RaftState::Leader;
+        let rx = node.proposal_rx.lock().await.take().unwrap();
+        let writer = tokio::spawn(node.clone().run_proposal_loop(rx));
+        let pending = node.propose(b"first".to_vec()).await.unwrap();
+        assert_eq!(pending.index(), 1);
+        let replacement = crate::raft::rpc::LogEntry {
+            index: 1,
+            term: 2,
+            data: b"replacement".to_vec(),
+        };
+        assert!(
+            node.handle_append_entries(2, 2, 0, 0, 1, vec![replacement])
+                .await
+                .1
+        );
+        assert_eq!(node.log.read().await[0].data, b"replacement");
+        let detached = node.commit_waiters.is_empty();
+        node.notify_commit_waiters(1).await;
+        let outcome = pending.wait_commit().await;
+        writer.abort();
+        let _ = writer.await;
+        assert!(
+            matches!(
+                outcome,
+                Err(RaftError::Storage(
+                    prkdb_types::error::StorageError::WriteNotConfirmed(_)
+                ))
+            ),
+            "old proposal received {outcome:?}"
+        );
+        assert!(detached, "waiters must be discharged on step-down");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_queued_proposal_cannot_cross_terms() {
+        let (storage, _temp) = create_test_storage();
+        let node = Arc::new(RaftNode::new(
+            two_voter_config(),
+            storage,
+            Arc::new(MockStateMachine),
+        ));
+        *node.current_term.write().await = 1;
+        *node.state.write().await = RaftState::Leader;
+        let rx = node.proposal_rx.lock().await.take().unwrap();
+        let client = node.propose(b"old".to_vec());
+        tokio::pin!(client);
+        assert!(futures::poll!(&mut client).is_pending());
+        assert_eq!(rx.len(), 1);
+        assert!(node.handle_append_entries(2, 2, 0, 0, 0, vec![]).await.1);
+        *node.current_term.write().await = 3;
+        *node.state.write().await = RaftState::Candidate;
+        assert!(node.claim_leadership(3, 2).await);
+        let writer = tokio::spawn(node.clone().run_proposal_loop(rx));
+        let outcome = client.await;
+        writer.abort();
+        let _ = writer.await;
+        assert!(outcome.is_err());
+        assert!(node.log.read().await.is_empty());
+    }
+
+    struct ApplyRecorder(std::sync::Mutex<Vec<u8>>);
+    #[async_trait::async_trait]
+    impl StateMachine for ApplyRecorder {
+        async fn apply(
+            &self,
+            data: &[u8],
+        ) -> Result<(), super::super::state_machine::StateMachineError> {
+            self.0.lock().unwrap().push(data[0]);
+            if data[0] == 2 {
+                return Err(
+                    super::super::state_machine::StateMachineError::Serialization(
+                        "injected".into(),
+                    ),
+                );
+            }
+            Ok(())
+        }
+        async fn snapshot(
+            &self,
+        ) -> Result<Vec<u8>, super::super::state_machine::StateMachineError> {
+            unreachable!()
+        }
+        async fn restore(
+            &self,
+            _: &[u8],
+        ) -> Result<(), super::super::state_machine::StateMachineError> {
+            unreachable!()
+        }
+    }
+
+    async fn apply_prefix(
+        start: u64,
+        entries: &[(u64, u8)],
+        end: u64,
+        expected: u64,
+        calls: &[u8],
+    ) {
+        let (storage, _temp) = create_test_storage();
+        let recorder = Arc::new(ApplyRecorder(std::sync::Mutex::new(vec![])));
+        let node = Arc::new(RaftNode::new(
+            ClusterConfig::default(),
+            storage,
+            recorder.clone(),
+        ));
+        *node.log_start_index.write().await = start;
+        *node.last_applied.write().await = start - 1;
+        *node.commit_index.write().await = end;
+        *node.log.write().await = entries
+            .iter()
+            .map(|&(index, b)| LogEntry {
+                index,
+                term: 1,
+                data: vec![b],
+            })
+            .collect();
+        // With uncontended locks and a synchronous recorder the first poll
+        // drives the entire ready prefix, stopping at the wait or an error.
+        let apply = node.clone().run_apply_loop();
+        tokio::pin!(apply);
+        let stopped = futures::poll!(&mut apply).is_ready();
+        assert_eq!(node.last_applied().await, expected);
+        assert_eq!(*recorder.0.lock().unwrap(), calls);
+        if expected < end {
+            assert!(
+                stopped,
+                "a failed apply must stop rather than replay an uncertain operation"
+            );
+            assert!(node.wait_for_apply(end).await.is_err());
+        } else {
+            node.wait_for_apply(end).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_application_cannot_publish_the_tail() {
+        apply_prefix(1, &[(1, 1), (2, 2), (3, 3)], 3, 1, &[1, 2]).await;
+    }
+
+    #[tokio::test]
+    async fn missing_entry_blocks_application_of_later_entries() {
+        apply_prefix(1, &[(1, 1), (3, 3)], 3, 1, &[1]).await;
+    }
+
+    #[tokio::test]
+    async fn application_uses_absolute_indices_after_purge() {
+        apply_prefix(21, &[(21, 1), (22, 3)], 22, 22, &[1, 3]).await;
+    }
+
     // Two votes are a quorum. Drive the leadership change explicitly so the
     // result cannot depend on election timers or losing a packet by chance.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2365,6 +2872,18 @@ mod tests {
         assert!(node.claim_leadership(2, 2).await);
         let early = node.read_index().await;
         let remote = node.handle_read_index(2).await;
+        // Reproduce the read-only part of the chaos test. No later client
+        // proposal may be used to make these 100 reads appear safe.
+        for _ in 0..100 {
+            assert!(matches!(
+                node.read_index().await,
+                Err(RaftError::Storage(
+                    prkdb_types::error::StorageError::Replication(_)
+                ))
+            ));
+        }
+        assert_eq!(node.commit_index().await, 1);
+        assert_eq!(node.get_last_log_info().await, (2, 1));
 
         // After a current-term entry commits, the same quorum must serve reads.
         node.log.write().await.push(LogEntry {
@@ -2813,16 +3332,35 @@ mod tests {
 }
 
 #[cfg(test)]
-mod rft03_tripwire {
+mod quorum_tests {
     use super::majority_match_index;
 
-    /// RFT-03 tripwire: asserts the BUG. 4 nodes, only 2 hold index 5, yet 5 is
-    /// reported as majority-replicated (correct answer: 1). When this fails, the
-    /// bug is fixed: invert it into a regression test and update the ledger.
     #[test]
-    fn rft03_even_cluster_commits_without_majority_tripwire() {
-        assert_eq!(majority_match_index(&mut [1, 1, 5, 5]), 5);
-        // 2-node cluster: leader alone "commits".
-        assert_eq!(majority_match_index(&mut [0, 7]), 7);
+    fn rft03_even_cluster_requires_a_strict_majority() {
+        assert_eq!(majority_match_index(&mut [1, 1, 5, 5]), 1);
+        assert_eq!(majority_match_index(&mut [0, 7]), 0);
+        assert_eq!(majority_match_index(&mut [5, 1, 5, 5]), 5);
+        assert_eq!(majority_match_index(&mut [7, 7]), 7);
+    }
+
+    #[test]
+    fn quorum_boundary_matches_distinct_vote_count() {
+        for n in 1..=9 {
+            for mask in 0..(1usize << n) {
+                let mut matched: Vec<u64> = (0..n)
+                    .map(|i| if mask & (1 << i) != 0 { 9 } else { 2 })
+                    .collect();
+                let expected = if mask.count_ones() as usize > n / 2 {
+                    9
+                } else {
+                    2
+                };
+                assert_eq!(
+                    majority_match_index(&mut matched),
+                    expected,
+                    "n={n} mask={mask}"
+                );
+            }
+        }
     }
 }
