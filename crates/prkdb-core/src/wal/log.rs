@@ -2670,3 +2670,398 @@ mod tests {
         wal.close().unwrap();
     }
 }
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+    use crate::vfs::StdVfs;
+
+    fn open(dir: &Path, opts: WalOptions) -> Result<(Wal, RecoveryReport), WalError> {
+        Wal::open(Arc::new(StdVfs), dir, opts, 1, &mut |_, _, _| Ok(()))
+    }
+
+    fn options() -> WalOptions {
+        WalOptions::from_config(&WalConfig::test_config())
+    }
+
+    #[test]
+    fn recovery_counts_empty_repaired_and_replayed_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wal, report) = open(dir.path(), options()).unwrap();
+        assert_eq!((report.segments, report.frames, report.next_lsn), (1, 0, 1));
+        wal.append_blocking(vec![1], None).unwrap();
+        wal.append_blocking(vec![2], None).unwrap();
+        wal.close().unwrap();
+        let empty = dir.path().join(segment_file_name(3));
+        std::fs::write(&empty, []).unwrap();
+        let (wal, report) = open(dir.path(), options()).unwrap();
+        assert_eq!((report.segments, report.frames, report.next_lsn), (2, 2, 3));
+        assert_eq!(std::fs::metadata(empty).unwrap().len(), SEGMENT_HEADER_LEN);
+        wal.close().unwrap();
+    }
+
+    #[test]
+    fn missing_compacted_prefix_or_empty_interior_must_not_be_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join(segment_file_name(1));
+        std::fs::write(&first, []).unwrap();
+        std::fs::write(dir.path().join(segment_file_name(2)), []).unwrap();
+        assert!(
+            matches!(open(dir.path(), options()),Err(WalError::CorruptSegment{reason,..}) if reason.contains("zero-length segment"))
+        );
+        assert_eq!(std::fs::metadata(first).unwrap().len(), 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        LogState {
+            log_start: 4,
+            deletes_compacted_through: 2,
+        }
+        .write(&StdVfs, dir.path())
+        .unwrap();
+        assert!(matches!(
+            open(dir.path(), options()),
+            Err(WalError::CorruptSegment { .. })
+        ));
+        assert!(!dir.path().join(segment_file_name(4)).exists());
+    }
+
+    #[test]
+    fn recovery_accepts_the_last_legal_frame_but_no_later_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wal, _) = open(dir.path(), options()).unwrap();
+        let loc = wal.append_blocking(vec![1; 128], None).unwrap();
+        wal.close().unwrap();
+        let mut opts = options();
+        opts.lsn_limit = Some(loc.lsn + 1);
+        let (wal, report) = open(dir.path(), opts).unwrap();
+        assert_eq!(report.next_lsn, loc.lsn + 1);
+        wal.close().unwrap();
+        let mut opts = options();
+        opts.lsn_limit = Some(loc.lsn);
+        assert!(matches!(
+            open(dir.path(), opts),
+            Err(WalError::InvalidRecords(_))
+        ));
+    }
+
+    #[test]
+    fn exact_segment_fill_stays_on_disk_and_the_next_append_rolls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options();
+        opts.segment_bytes =
+            SEGMENT_HEADER_LEN + 2 * (crate::wal::frame::FRAME_HEADER_LEN as u64 + 8);
+        let (wal, _) = open(dir.path(), opts).unwrap();
+        let mut a = wal.append_blocking(vec![1; 8], None).unwrap();
+        let b = wal.append_blocking(vec![2; 8], None).unwrap();
+        let c = wal.append_blocking(vec![3; 8], None).unwrap();
+        assert_eq!(a.segment, b.segment);
+        assert_eq!(c.segment, c.lsn);
+        assert_ne!(a.segment, c.segment);
+        a.segment = wal.shared.removed_below.load(Ordering::Acquire);
+        assert!(matches!(wal.read(a), Err(WalError::CorruptSegment { .. })));
+        wal.close().unwrap();
+    }
+
+    #[test]
+    fn cursor_checks_both_session_and_acknowledged_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wal, _) = open(dir.path(), options()).unwrap();
+        let first = wal.append_blocking(vec![1], None).unwrap().lsn;
+        let last = wal.append_blocking(vec![2], None).unwrap().lsn;
+        assert_eq!(wal.session(), 0);
+        assert!(!wal.cursor_diverged(first, 0));
+        assert!(!wal.cursor_diverged(last, 0));
+        assert!(wal.cursor_diverged(last + 1, 0));
+        assert!(wal.cursor_diverged(first, 1));
+        wal.close().unwrap();
+        // Persist a dirty Fast session, as if the process stopped before close.
+        let mut state = super::super::log_state::StateFile::read(&StdVfs, dir.path()).unwrap();
+        state.begin(&StdVfs, dir.path(), last + 1, true).unwrap();
+        let (wal, _) = open(dir.path(), options()).unwrap();
+        assert_eq!(wal.session(), 1);
+        wal.append_blocking(vec![3], None).unwrap();
+        assert!(wal.cursor_diverged(last + 1, 0));
+        assert!(!wal.cursor_diverged(last + 1, 1));
+        wal.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn admission_includes_maximum_payload_and_refuses_a_closed_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wal, _) = open(dir.path(), options()).unwrap();
+        drop(wal.reserve(MAX_PAYLOAD_LEN).await.unwrap());
+        wal.close_internal().unwrap();
+        assert!(matches!(wal.reserve(1).await, Err(WalError::Closed)));
+    }
+
+    #[test]
+    fn drain_preserves_payloads_events_and_permits() {
+        let permits = Arc::new(tokio::sync::Semaphore::new(7));
+        let mut requests = Vec::new();
+        for n in [3, 4] {
+            let (tx, _rx) = oneshot::channel();
+            let request = Request::Append {
+                event: n == 4,
+                payload: vec![n; n as usize],
+                hook: None,
+                reply: Reply(Some(tx)),
+                enqueued_at_ms: 1,
+                _permit: permits.clone().try_acquire_many_owned(n.into()).unwrap(),
+            };
+            assert_eq!(request_payload_len(&request), n as usize);
+            requests.push(request);
+        }
+        let drained = drained_into(requests);
+        assert_eq!(drained.len(), 2);
+        assert_eq!(permits.available_permits(), 0);
+        for (item, n) in drained.iter().zip([3, 4]) {
+            assert_eq!(item.event, n == 4);
+            assert_eq!(item.payload, vec![n; n as usize]);
+            assert_eq!(item.permit_len, n as usize);
+        }
+        drop(drained);
+        assert_eq!(permits.available_permits(), 7);
+    }
+
+    #[test]
+    fn writer_panic_reason_retains_owned_and_static_messages() {
+        let owned: Box<dyn std::any::Any + Send> = Box::new(String::from("writer I/O"));
+        let literal: Box<dyn std::any::Any + Send> = Box::new("sync");
+        assert_eq!(panic_message(&owned), "writer I/O");
+        assert_eq!(panic_message(&literal), "sync");
+    }
+    #[test]
+    fn recovery_preflight_accepts_a_tail_strictly_shorter_than_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wal, _) = open(dir.path(), options()).unwrap();
+        wal.append_blocking(vec![1; 128], None).unwrap();
+        wal.close().unwrap();
+        let mut opts = options();
+        opts.lsn_limit = Some(3);
+        let (wal, report) = open(dir.path(), opts).unwrap();
+        assert_eq!(report.next_lsn, 2);
+        wal.close().unwrap();
+    }
+
+    #[test]
+    fn advancing_retention_preserves_the_compaction_floor_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options();
+        opts.front_release = FrontRelease::Retention;
+        opts.segment_bytes = SEGMENT_HEADER_LEN + crate::wal::frame::FRAME_HEADER_LEN as u64 + 1;
+        let (wal, _) = open(dir.path(), opts).unwrap();
+        let first = wal.append_blocking(vec![1], None).unwrap();
+        let second = wal.append_blocking(vec![2], None).unwrap();
+        wal.raise_deletes_compacted_through(first.lsn).unwrap();
+        wal.set_log_start(second.lsn).unwrap();
+        assert_eq!(
+            LogState::read(&StdVfs, dir.path()).unwrap(),
+            LogState {
+                log_start: second.lsn,
+                deletes_compacted_through: first.lsn
+            }
+        );
+        wal.close().unwrap();
+    }
+
+    #[test]
+    fn oversized_first_frame_does_not_replace_an_empty_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options();
+        opts.segment_bytes = SEGMENT_HEADER_LEN + crate::wal::frame::FRAME_HEADER_LEN as u64 + 1;
+        let (wal, _) = open(dir.path(), opts).unwrap();
+        let initial = wal.shared.segments.read().unwrap()[&1].file.clone();
+        wal.append_blocking(vec![1; 128], None).unwrap();
+        assert!(Arc::ptr_eq(
+            &initial,
+            &wal.shared.segments.read().unwrap()[&1].file
+        ));
+        wal.close().unwrap();
+    }
+
+    // Preload a complete queue before entering the writer loop. This makes the
+    // Close/Append ordering deterministic without relying on thread scheduling.
+    #[test]
+    fn normal_and_shutdown_drains_observe_exact_batch_boundaries() {
+        for (closing, lengths, tails, oldest) in [
+            (true, [2usize, 3, 4, 2], [3, 3, 4, 5], [11, 11, 11, 11]),
+            (false, [2, 3, 4, 2], [3, 3, 4, 5], [11, 11, 13, 14]),
+            (false, [1, 2, 3, 2], [3, 3, 5, 5], [11, 11, 13, 13]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut opts = options();
+            opts.max_batch_bytes = 5;
+            opts.sync_mode = SyncMode::Durable;
+            let (mut wal, _) = open(dir.path(), options()).unwrap();
+            wal.close_internal().unwrap();
+            let shared = &wal.shared;
+            *shared.health.write().unwrap() = InternalHealth::Running;
+            let mut active = ActiveSegment {
+                first_lsn: 1,
+                write_pos: SEGMENT_HEADER_LEN,
+                file: shared.segments.read().unwrap()[&1].file.clone(),
+            };
+            let (tx, rx) = mpsc::channel();
+            let (reply, closed) = oneshot::channel();
+            let mut requests = vec![];
+            let mut replies = vec![];
+            let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+            for (i, n) in lengths.into_iter().enumerate() {
+                let (reply, recv) = oneshot::channel();
+                let stats = observations.clone();
+                let s = shared.clone();
+                let hook = Box::new(move |_: RecordLoc| {
+                    stats.lock().unwrap().push((
+                        s.next_lsn.load(Ordering::Acquire),
+                        s.oldest_enqueued_ms.load(Ordering::Acquire),
+                    ))
+                });
+                requests.push(Request::Append {
+                    event: i == 1,
+                    payload: vec![1; n],
+                    hook: Some(hook),
+                    reply: Reply(Some(reply)),
+                    enqueued_at_ms: 11 + i as u64,
+                    _permit: shared
+                        .admission
+                        .clone()
+                        .try_acquire_many_owned(n as u32)
+                        .unwrap(),
+                });
+                replies.push(recv);
+            }
+            shared.oldest_enqueued_ms.store(11, Ordering::Release);
+            shared
+                .queued_bytes
+                .store(lengths.iter().sum(), Ordering::Release);
+            requests.insert(
+                if closing { 0 } else { requests.len() },
+                Request::Close { reply },
+            );
+            for req in requests {
+                tx.send(req).unwrap();
+            }
+            drop(tx);
+            writer_body(shared, &rx, &mut active, &opts, dir.path(), &shared.vfs);
+            closed.blocking_recv().unwrap().unwrap();
+            for (i, r) in replies.into_iter().enumerate() {
+                assert_eq!(r.blocking_recv().unwrap().unwrap().lsn, i as u64 + 1);
+            }
+            assert_eq!(shared.queued_bytes.load(Ordering::Acquire), 0);
+            let observations = observations.lock().unwrap();
+            assert_eq!(observations.iter().map(|x| x.0).collect::<Vec<_>>(), tails);
+            if !closing {
+                assert_eq!(observations.iter().map(|x| x.1).collect::<Vec<_>>(), oldest);
+                assert_eq!(shared.oldest_enqueued_ms.load(Ordering::Acquire), 0);
+            }
+        }
+    }
+    #[test]
+    fn exhausted_event_ids_skip_only_events_without_advancing_the_tail() {
+        let limit = prkdb_types::event::WAL_LSN_LIMIT;
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options();
+        opts.sync_mode = SyncMode::Durable;
+        let (mut wal, _) = open(dir.path(), options()).unwrap();
+        wal.close_internal().unwrap();
+        let shared = &wal.shared;
+        *shared.health.write().unwrap() = InternalHealth::Running;
+        shared.next_lsn.store(limit - 1, Ordering::Release);
+        shared.queued_bytes.store(5, Ordering::Release);
+        let mut active = ActiveSegment {
+            first_lsn: 1,
+            write_pos: SEGMENT_HEADER_LEN,
+            file: shared.segments.read().unwrap()[&1].file.clone(),
+        };
+        let mut items = Vec::new();
+        let mut replies = Vec::new();
+        for event in [true, true, false, true, false] {
+            let (tx, rx) = oneshot::channel();
+            items.push(DrainedAppend {
+                event,
+                payload: vec![1],
+                hook: None,
+                reply: Reply(Some(tx)),
+                permit_len: 1,
+                _permit: shared.admission.clone().try_acquire_owned().unwrap(),
+            });
+            replies.push(rx);
+        }
+        let mut last = limit - 2;
+        commit_batch(
+            shared,
+            &mut active,
+            &opts,
+            dir.path(),
+            &shared.vfs,
+            items,
+            &mut last,
+            &mut None,
+        );
+        for (rx, expected) in
+            replies
+                .into_iter()
+                .zip([Some(limit - 1), None, Some(limit), None, Some(limit + 1)])
+        {
+            let result = rx.blocking_recv().unwrap();
+            if let Some(lsn) = expected {
+                assert_eq!(result.unwrap().lsn, lsn);
+            } else {
+                assert!(matches!(result, Err(WalError::InvalidRecords(_))));
+            }
+        }
+        assert_eq!(shared.next_lsn.load(Ordering::Acquire), limit + 2);
+        assert_eq!(shared.queued_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn close_reports_failed_drain_and_releases_every_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options();
+        opts.max_batch_bytes = 1;
+        let (mut wal, _) = open(dir.path(), options()).unwrap();
+        wal.close_internal().unwrap();
+        let shared = &wal.shared;
+        *shared.health.write().unwrap() = InternalHealth::Running;
+        let file = StdVfs
+            .open(&dir.path().join(segment_file_name(1)), OpenMode::Read)
+            .unwrap();
+        let mut active = ActiveSegment {
+            first_lsn: 1,
+            write_pos: SEGMENT_HEADER_LEN,
+            file,
+        };
+        let (tx, rx) = mpsc::channel();
+        let (reply, closed) = oneshot::channel();
+        tx.send(Request::Close { reply }).unwrap();
+        let mut replies = Vec::new();
+        let permits = shared.admission.available_permits();
+        for _ in 0..3 {
+            let (reply, recv) = oneshot::channel();
+            tx.send(Request::Append {
+                event: false,
+                payload: vec![1],
+                hook: None,
+                reply: Reply(Some(reply)),
+                enqueued_at_ms: 1,
+                _permit: shared.admission.clone().try_acquire_owned().unwrap(),
+            })
+            .unwrap();
+            replies.push(recv);
+        }
+        shared.queued_bytes.store(3, Ordering::Release);
+        drop(tx);
+        writer_body(shared, &rx, &mut active, &opts, dir.path(), &shared.vfs);
+        assert!(
+            matches!(closed.blocking_recv().unwrap(),Err(WalError::Poisoned(reason)) if reason.contains("write_at"))
+        );
+        for r in replies {
+            assert!(matches!(
+                r.blocking_recv().unwrap(),
+                Err(WalError::Poisoned(_))
+            ));
+        }
+        assert_eq!(shared.admission.available_permits(), permits);
+        assert_eq!(shared.queued_bytes.load(Ordering::Acquire), 0);
+    }
+}
