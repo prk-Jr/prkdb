@@ -32,6 +32,17 @@ pub fn key(i: u8) -> Key {
     vec![b'a' + i / IDS_PER_COLLECTION, b'k', i % IDS_PER_COLLECTION]
 }
 
+/// The collection byte of event-carrying records ([`Op::Emit`], Task 2.21): a third
+/// collection, so neither `a` (`IndexedStorage`, which KEY-06 keeps away from handle
+/// writes) nor `b` (whose own puts and deletes publish events) carries them.
+pub const EVENT_COLLECTION: u8 = b'e';
+
+/// The key of event record `i % IDS_PER_COLLECTION`: `[b'e', b'k', id]`. Drawn from the
+/// same key draw as [`key`], so adding `Emit` changes no other op's key.
+pub fn event_key(i: u8) -> Key {
+    vec![EVENT_COLLECTION, b'k', i % IDS_PER_COLLECTION]
+}
+
 /// Distinct values of collection `a`'s indexed `tag` field.
 pub const TAGS: u8 = 4;
 
@@ -47,6 +58,9 @@ pub enum Op {
     Stream(crate::stream_sut::StreamOp),
     Put(Key, Value),
     Delete(Key),
+    /// Write an event record ([`event_key`]) and publish exactly one event for it, in one
+    /// atomic write (Task 2.21). Acknowledged, both are durable in either mode.
+    Emit(Key, Value),
     /// Clean close (flush) and reopen.
     Reopen,
     /// Drop the adapter without flushing, then reopen.
@@ -70,6 +84,7 @@ impl Op {
             Op::Stream(op) => op.name(),
             Op::Put(..) => Kind::Put.name(),
             Op::Delete(_) => Kind::Delete.name(),
+            Op::Emit(..) => Kind::Emit.name(),
             Op::Reopen => Kind::Reopen.name(),
             Op::Crash => Kind::Crash.name(),
             Op::Checkpoint => Kind::Checkpoint.name(),
@@ -83,6 +98,7 @@ impl Op {
 pub const OP_KIND_NAMES: &[&str] = &[
     "Put",
     "Delete",
+    "Emit",
     "Reopen",
     "Crash",
     "Checkpoint",
@@ -106,7 +122,8 @@ pub enum Profile {
     /// seeds and keep reproducing exactly, whatever `Blocking` later becomes.
     Core,
     /// The gating profile: keyed power loss, `Checkpoint` and `Compact` (Task 2.18a, spec
-    /// §7.1 "after 2d") plus a full independent stream sequence. Needs a SUT that can lose
+    /// §7.1 "after 2d"), `Emit` (Task 2.21, "after 2e") plus a full independent stream
+    /// sequence. Needs a SUT that can lose
     /// power (`TypedSut`, the default, or `FaultSut`).
     Blocking,
     /// Everything implemented so far; failures are findings, not gates.
@@ -163,6 +180,7 @@ impl Profile {
 enum Kind {
     Put,
     Delete,
+    Emit,
     Reopen,
     Crash,
     Checkpoint,
@@ -175,6 +193,7 @@ impl Kind {
         match self {
             Kind::Put => "Put",
             Kind::Delete => "Delete",
+            Kind::Emit => "Emit",
             Kind::Reopen => "Reopen",
             Kind::Crash => "Crash",
             Kind::Checkpoint => "Checkpoint",
@@ -195,16 +214,18 @@ const CORE_WEIGHTS: &[(Kind, u32)] = &[
     (Kind::Crash, 10),
 ];
 const BLOCKING_WEIGHTS: &[(Kind, u32)] = &[
-    (Kind::Put, 50),
-    (Kind::Delete, 18),
+    (Kind::Put, 45),
+    (Kind::Delete, 16),
+    (Kind::Emit, 10),
     (Kind::Reopen, 7),
     (Kind::Crash, 7),
-    (Kind::PowerLoss, 8),
-    (Kind::Checkpoint, 5),
-    (Kind::Compact, 5),
+    (Kind::PowerLoss, 7),
+    (Kind::Checkpoint, 4),
+    (Kind::Compact, 4),
 ];
 const DISCOVERY_WEIGHTS: &[(Kind, u32)] = &[
-    (Kind::Put, 51),
+    (Kind::Put, 43),
+    (Kind::Emit, 8),
     (Kind::Delete, 20),
     (Kind::Reopen, 8),
     (Kind::Checkpoint, 5),
@@ -239,7 +260,8 @@ pub fn generate(seed: u64, len: usize, profile: Profile) -> Vec<Op> {
     let total: u32 = table.iter().map(|(_, w)| w).sum();
     (0..len)
         .map(|i| {
-            let k = key(rng.gen_range(0..KEY_SPACE));
+            let drawn = rng.gen_range(0..KEY_SPACE);
+            let k = key(drawn);
             let mut roll = rng.gen_range(0..total);
             let mut kind = table[0].0;
             for (candidate, weight) in table {
@@ -252,6 +274,7 @@ pub fn generate(seed: u64, len: usize, profile: Profile) -> Vec<Op> {
             match kind {
                 Kind::Put => Op::Put(k, format!("v{seed}-{i}").into_bytes()),
                 Kind::Delete => Op::Delete(k),
+                Kind::Emit => Op::Emit(event_key(drawn), format!("e{seed}-{i}").into_bytes()),
                 Kind::Reopen => Op::Reopen,
                 Kind::Crash => Op::Crash,
                 Kind::Checkpoint => Op::Checkpoint,
@@ -369,6 +392,26 @@ mod tests {
         assert_eq!(key(KEY_SPACE - 1), vec![b'b', b'k', 7]);
         let all: std::collections::BTreeSet<Key> = (0..KEY_SPACE).map(key).collect();
         assert_eq!(all.len(), usize::from(KEY_SPACE), "keys are distinct");
+    }
+
+    #[test]
+    fn event_keys_are_their_own_collection() {
+        let events: std::collections::BTreeSet<Key> = (0..KEY_SPACE).map(event_key).collect();
+        assert_eq!(events.len(), usize::from(IDS_PER_COLLECTION));
+        assert!(events.iter().all(|k| k[0] == EVENT_COLLECTION));
+        assert!((0..KEY_SPACE).all(|i| !events.contains(&key(i))));
+    }
+
+    #[test]
+    fn blocking_and_discovery_emit_and_core_does_not() {
+        for profile in [Profile::Blocking, Profile::Discovery] {
+            assert!((0..20).any(|s| generate(s, 200, profile)
+                .iter()
+                .any(|o| matches!(o, Op::Emit(k, _) if k[0] == EVENT_COLLECTION))));
+        }
+        assert!((0..50).all(|s| !generate(s, 200, Profile::Core)
+            .iter()
+            .any(|o| matches!(o, Op::Emit(..)))));
     }
 
     #[test]

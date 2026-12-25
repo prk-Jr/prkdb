@@ -222,6 +222,10 @@ fn print_failure(args: &Args, report: &Report, f: &Failure) {
             eprintln!("  op:    {op:?}");
             eprintln!("  error: {error}");
         }
+        Outcome::EventMismatch { at, after, fault } => {
+            eprintln!("event stream mismatch at op {at} (after {after:?}):");
+            eprintln!("  fault: {fault:?}");
+        }
         Outcome::Pass { .. } => unreachable!("a Pass outcome is never a failure"),
     }
     eprintln!(

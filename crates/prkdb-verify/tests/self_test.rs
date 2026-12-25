@@ -11,11 +11,11 @@
 use prkdb_verify::checker::Mismatch;
 use prkdb_verify::faultfs::Tear;
 use prkdb_verify::model::{Key, Mode, Value};
-use prkdb_verify::ops::{generate, key, Op, Profile, KEY_SPACE};
+use prkdb_verify::ops::{event_key, generate, key, Op, Profile, KEY_SPACE};
 use prkdb_verify::runner::{
     run, run_ops, run_seeds, run_seeds_with, Outcome, RunConfig, FINAL_REOPEN,
 };
-use prkdb_verify::sut::{FaultSut, Sut, Unsupported, WalSut};
+use prkdb_verify::sut::{raw_event_payload, FaultSut, Sut, Unsupported, WalSut, EVENT_STREAM};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -693,7 +693,7 @@ async fn detects_reopen_failure() {
 
 /// Wraps a `FaultSut` whose `checkpoint` is not implemented — a SUT the
 /// discovery profile (which generates `Checkpoint`) asks too much of. It
-/// forwards `power_loss`, so `Checkpoint` is the only op it cannot do.
+/// forwards every other op, so `Checkpoint` is the only one it cannot do.
 struct NoCheckpoint {
     inner: FaultSut,
 }
@@ -718,8 +718,20 @@ impl Sut for NoCheckpoint {
     async fn checkpoint(&mut self) -> anyhow::Result<()> {
         Err(Unsupported("checkpoint").into())
     }
+    async fn compact(&mut self) -> anyhow::Result<()> {
+        self.inner.compact().await
+    }
     async fn power_loss(&mut self, tear: Tear, fault_seed: u64) -> anyhow::Result<()> {
         self.inner.power_loss(tear, fault_seed).await
+    }
+    async fn emit(&mut self, k: &Key, v: &Value) -> anyhow::Result<Option<u64>> {
+        self.inner.emit(k, v).await
+    }
+    fn event_payload(&self, k: &Key, v: &Value) -> anyhow::Result<Vec<u8>> {
+        self.inner.event_payload(k, v)
+    }
+    async fn outbox_rows(&mut self) -> anyhow::Result<Option<Vec<(String, Vec<u8>)>>> {
+        self.inner.outbox_rows().await
     }
 }
 
@@ -802,11 +814,16 @@ enum Loss {
 
 /// A tiny in-memory SUT with an explicit unsynced window, so the Fast-mode
 /// power-loss check can be tested against exact, hand-picked survivals.
-/// Restarts (`reopen`, `crash`) and `checkpoint` make everything durable.
+/// Restarts (`reopen`, `crash`) and `checkpoint` make everything durable. `emit`
+/// syncs the window, then stores its record and event durably, as one WAL does.
 struct MemSut {
     durable: BTreeMap<Key, Value>,
     unsynced: Vec<(Key, Option<Value>)>,
     loss: Loss,
+    events: Vec<(u64, Vec<u8>)>,
+    /// `false`: `emit` makes only its own record and event durable and leaves earlier
+    /// unsynced writes exposed, which no single ordered WAL can do.
+    emit_syncs_prefix: bool,
 }
 
 impl MemSut {
@@ -815,6 +832,8 @@ impl MemSut {
             durable: BTreeMap::new(),
             unsynced: Vec::new(),
             loss,
+            events: Vec::new(),
+            emit_syncs_prefix: true,
         }
     }
 
@@ -874,8 +893,62 @@ impl Sut for MemSut {
         Self::apply(&mut self.durable, &kept);
         Ok(())
     }
+    async fn emit(&mut self, k: &Key, v: &Value) -> anyhow::Result<Option<u64>> {
+        if self.emit_syncs_prefix {
+            self.sync();
+        }
+        self.durable.insert(k.clone(), v.clone());
+        let seq = self.events.last().map_or(1, |(seq, _)| seq + 1);
+        self.events.push((seq, raw_event_payload(k, v)));
+        Ok(Some(seq))
+    }
+    fn event_payload(&self, k: &Key, v: &Value) -> anyhow::Result<Vec<u8>> {
+        Ok(raw_event_payload(k, v))
+    }
+    async fn outbox_rows(&mut self) -> anyhow::Result<Option<Vec<(String, Vec<u8>)>>> {
+        Ok(Some(
+            self.events
+                .iter()
+                .map(|(seq, payload)| (format!("{EVENT_STREAM}:{seq:020}"), payload.clone()))
+                .collect(),
+        ))
+    }
     fn unsynced_acked(&self) -> Option<u64> {
         Some(self.unsynced.len() as u64)
+    }
+}
+
+/// Task 2.21: an acknowledged event commits every write acknowledged before it, in
+/// Fast mode too, and the model enforces that itself. A SUT that makes only the event's
+/// own frame durable, and even reports the earlier write as still unsynced, is caught
+/// when a power loss takes that earlier write.
+#[tokio::test(flavor = "multi_thread")]
+async fn event_barrier_catches_a_lost_earlier_fast_write() {
+    let ops = vec![
+        Op::Put(key(1), b"a1".to_vec()),
+        Op::Emit(event_key(0), b"e0".to_vec()),
+        power_loss_op(),
+    ];
+    let control = run_ops(&mut MemSut::new(Loss::KeepPrefix(0)), &ops, Mode::Fast)
+        .await
+        .expect("harness error");
+    assert!(control.is_pass(), "{control:?}");
+
+    let mut broken = MemSut::new(Loss::KeepPrefix(0));
+    broken.emit_syncs_prefix = false;
+    match run_ops(&mut broken, &ops, Mode::Fast)
+        .await
+        .expect("harness error")
+    {
+        Outcome::Mismatch {
+            after: Op::PowerLoss { .. },
+            mismatch,
+            ..
+        } => {
+            assert_eq!(mismatch.key, key(1));
+            assert_eq!(mismatch.actual, None);
+        }
+        other => panic!("a write lost under an acknowledged event must be caught: {other:?}"),
     }
 }
 

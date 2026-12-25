@@ -9,8 +9,11 @@
 //! returning [`Unsupported`], which means the profile asked for an op this SUT
 //! cannot do: a misconfigured run, not a bug in the SUT.
 
-use crate::checker::{check_after_power_loss, check_durable, CheckOutcome, Mismatch};
-use crate::model::{Mode, Model, Value};
+use crate::checker::{
+    check_after_power_loss, check_durable, check_event_stream, emit_and_check, CheckOutcome,
+    EmitOutcome, EventCheck, Mismatch,
+};
+use crate::model::{EventFault, EventHistory, Mode, Model, Value};
 use crate::ops::{generate, Op, Profile, OP_KIND_NAMES};
 use crate::sut::{Sut, Unsupported};
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,6 +43,16 @@ pub enum Outcome {
         /// The restart op that preceded (and triggered) this check.
         after: Op,
         mismatch: Mismatch,
+    },
+    /// The event stream broke a rule (Task 2.21): around an `Emit`, or in the check after a
+    /// restart, power loss, checkpoint or compaction.
+    EventMismatch {
+        /// Index into the op sequence of the op whose check found it, or `ops.len()`
+        /// for the implicit trailing reopen.
+        at: usize,
+        /// That op.
+        after: Op,
+        fault: EventFault,
     },
     /// A SUT call itself returned an error: a put/delete/checkpoint failed, a
     /// reopen/crash failed to bring the SUT back up, or a post-restart get
@@ -108,6 +121,10 @@ impl Outcome {
                 },
             ) => a.name() == b.name() && x.split(':').next() == y.split(':').next(),
             (Outcome::SutError { op: a, .. }, Outcome::SutError { op: b, .. }) => {
+                std::mem::discriminant(a) == std::mem::discriminant(b)
+            }
+            // The same rule broken: which sequence breaks it depends on the shrink.
+            (Outcome::EventMismatch { fault: a, .. }, Outcome::EventMismatch { fault: b, .. }) => {
                 std::mem::discriminant(a) == std::mem::discriminant(b)
             }
             _ => false,
@@ -229,8 +246,32 @@ fn sample_segments(sut: &dyn Sut, segments: &mut Option<BTreeSet<u64>>) {
     }
 }
 
+/// Checks the event stream against `history` after `op` at `idx`: `Ok(())` or the
+/// finding.
+async fn events_check(
+    sut: &mut dyn Sut,
+    history: &EventHistory,
+    op: &Op,
+    idx: usize,
+) -> Result<(), Box<Outcome>> {
+    match check_event_stream(history, sut).await {
+        EventCheck::Ok => Ok(()),
+        EventCheck::Fault(fault) => Err(Box::new(Outcome::EventMismatch {
+            at: idx,
+            after: op.clone(),
+            fault,
+        })),
+        EventCheck::SutError(error) => Err(Box::new(Outcome::SutError {
+            at: idx,
+            op: op.clone(),
+            error,
+        })),
+    }
+}
+
 /// Runs `restart` (a `Reopen` or `Crash` op) and, if it succeeds, checks the
-/// SUT against `model`. Returns `Ok(Ok(compared))` on success, `Ok(Err(..))`
+/// SUT against `model`, then its event stream against `history`. Returns
+/// `Ok(Ok(compared))` on success, `Ok(Err(..))`
 /// with the finding on failure, and `Err` for a harness error. `idx` is the
 /// op's index in the sequence (or `ops.len()` for the implicit trailing
 /// reopen), used to label findings.
@@ -238,6 +279,7 @@ async fn restart_and_check(
     sut: &mut dyn Sut,
     restart: &Op,
     model: &Model,
+    history: &EventHistory,
     idx: usize,
 ) -> anyhow::Result<Result<usize, Box<Outcome>>> {
     let result = match restart {
@@ -249,7 +291,9 @@ async fn restart_and_check(
         return Ok(Err(Box::new(sut_failure(e, idx, restart)?)));
     }
     Ok(match check_durable(model, sut).await {
-        CheckOutcome::Ok { compared } => Ok(compared),
+        CheckOutcome::Ok { compared } => events_check(sut, history, restart, idx)
+            .await
+            .map(|()| compared),
         CheckOutcome::Mismatch { mismatch, .. } => Err(Box::new(Outcome::Mismatch {
             at: idx,
             after: restart.clone(),
@@ -297,6 +341,7 @@ async fn run_ops_counted(
         return run_stream(ops, mode, counts).await;
     }
     let mut model = Model::default();
+    let mut history = EventHistory::default();
     let mut checks = 0;
     sample_segments(sut, segments);
 
@@ -306,23 +351,70 @@ async fn run_ops_counted(
             // In Durable mode every ack is durable, so the full state stays
             // the only candidate: acked mutations simply join `pending`.
             Op::Stream(_) => anyhow::bail!("mixed stream and keyed sequence"),
+            // A write that publishes an event through the synced event path makes every
+            // acknowledged write before it durable, in either mode (Task 2.21).
             Op::Put(k, v) => match sut.put(k, v).await {
-                Ok(()) => model.put(k.clone(), v.clone()),
+                Ok(()) => {
+                    model.put(k.clone(), v.clone());
+                    if sut.publishes_event(k) {
+                        model.mark_durable();
+                    }
+                }
                 Err(e) => return sut_failure(e, idx, op),
             },
-            Op::Delete(k) => match sut.delete(k).await {
-                Ok(()) => model.delete(k),
-                Err(e) => return sut_failure(e, idx, op),
+            Op::Delete(k) => {
+                // Deleting an absent record writes nothing, so publishes nothing.
+                let present = model.get(k).is_some();
+                match sut.delete(k).await {
+                    Ok(()) => {
+                        model.delete(k);
+                        if present && sut.publishes_event(k) {
+                            model.mark_durable();
+                        }
+                    }
+                    Err(e) => return sut_failure(e, idx, op),
+                }
+            }
+            // An acknowledged event is durable in both modes, and on one WAL so is
+            // everything acknowledged before it: the model enforces that itself.
+            Op::Emit(k, v) => match emit_and_check(&mut history, sut, k, v).await {
+                EmitOutcome::Acked => {
+                    model.put(k.clone(), v.clone());
+                    model.mark_durable();
+                }
+                EmitOutcome::Failed(e) => return sut_failure(e, idx, op),
+                EmitOutcome::Fault(fault) => {
+                    return Ok(Outcome::EventMismatch {
+                        at: idx,
+                        after: op.clone(),
+                        fault,
+                    })
+                }
+                EmitOutcome::SutError(error) => {
+                    return Ok(Outcome::SutError {
+                        at: idx,
+                        op: op.clone(),
+                        error,
+                    })
+                }
             },
             // Compaction changes no logical state; whatever it syncs is reported by
-            // `unsynced_acked` like any other sync.
+            // `unsynced_acked` like any other sync. It must not touch an event.
             Op::Compact => {
                 if let Err(e) = sut.compact().await {
                     return sut_failure(e, idx, op);
                 }
+                if let Err(outcome) = events_check(sut, &history, op, idx).await {
+                    return Ok(*outcome);
+                }
             }
             Op::Checkpoint => match sut.checkpoint().await {
-                Ok(()) => model.mark_durable(),
+                Ok(()) => {
+                    model.mark_durable();
+                    if let Err(outcome) = events_check(sut, &history, op, idx).await {
+                        return Ok(*outcome);
+                    }
+                }
                 Err(e) => return sut_failure(e, idx, op),
             },
             Op::PowerLoss { tear, fault_seed } => {
@@ -330,7 +422,12 @@ async fn run_ops_counted(
                     return sut_failure(e, idx, op);
                 }
                 match check_after_power_loss(&mut model, sut, mode).await {
-                    CheckOutcome::Ok { compared } => checks += compared,
+                    CheckOutcome::Ok { compared } => {
+                        checks += compared;
+                        if let Err(outcome) = events_check(sut, &history, op, idx).await {
+                            return Ok(*outcome);
+                        }
+                    }
                     CheckOutcome::Mismatch { mismatch, .. } => {
                         return Ok(Outcome::Mismatch {
                             at: idx,
@@ -347,18 +444,20 @@ async fn run_ops_counted(
                     }
                 }
             }
-            Op::Reopen | Op::Crash => match restart_and_check(sut, op, &model, idx).await? {
-                Ok(n) => {
-                    checks += n;
-                    // A clean reopen flushes everything. A process exit loses
-                    // nothing that was written, but in Fast mode unsynced
-                    // writes are still not durable against a later power loss.
-                    if matches!(op, Op::Reopen) || mode == Mode::Durable {
-                        model.mark_durable();
+            Op::Reopen | Op::Crash => {
+                match restart_and_check(sut, op, &model, &history, idx).await? {
+                    Ok(n) => {
+                        checks += n;
+                        // A clean reopen flushes everything. A process exit loses
+                        // nothing that was written, but in Fast mode unsynced
+                        // writes are still not durable against a later power loss.
+                        if matches!(op, Op::Reopen) || mode == Mode::Durable {
+                            model.mark_durable();
+                        }
                     }
+                    Err(outcome) => return Ok(*outcome),
                 }
-                Err(outcome) => return Ok(*outcome),
-            },
+            }
         }
         // The SUT's own sync points (a segment roll, the close in a crash, the
         // sync on open) raise the lower bound a later power loss may not go
@@ -372,7 +471,7 @@ async fn run_ops_counted(
     }
 
     *counts.entry(FINAL_REOPEN).or_default() += 1;
-    let outcome = restart_and_check(sut, &Op::Reopen, &model, ops.len()).await?;
+    let outcome = restart_and_check(sut, &Op::Reopen, &model, &history, ops.len()).await?;
     sample_segments(sut, segments);
     match outcome {
         Ok(n) => Ok(Outcome::Pass { checks: checks + n }),

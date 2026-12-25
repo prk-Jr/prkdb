@@ -6639,7 +6639,9 @@ and a unit test in `batch.rs`, `event_idx_is_stored_not_positional`: a batch who
     - `event_harness_catches_a_changed_payload`.
     - `event_harness_catches_same_payload_with_changed_id`.
     - `event_harness_catches_extra_and_missing_rows`.
-    - `event_harness_catches_the_non_atomic_fallback`.
+    - `event_harness_catches_a_split_frame`: correct bytes and ids, but the record and the event are in two frames.
+    - `event_harness_catches_a_non_atomic_typed_emit`: the typed record goes through the batch path.
+    - `typed_event_payload_matches_the_handle_serialization`.
     - `event_harness_ignores_unrelated_streams`: a negative control for `harness_b:0` and `harness_events:01` rows.
     - `event_barrier_catches_a_lost_earlier_fast_write`.
   - Focused tests in `power_loss.rs`, both modes:

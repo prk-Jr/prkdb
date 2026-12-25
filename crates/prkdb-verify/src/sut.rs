@@ -5,6 +5,7 @@ use crate::model::{Key, Mode, Value};
 use crate::ops::index_tag;
 use prkdb::collection_handle::CollectionHandle;
 use prkdb::indexed_storage::IndexedStorage;
+use prkdb::outbox::{event_stream, OutboxRecord};
 use prkdb::storage::config::StorageConfig;
 use prkdb::storage::WalStorageAdapter;
 use prkdb::PrkDb;
@@ -67,6 +68,41 @@ pub trait Sut: Send {
     fn unsynced_acked(&self) -> Option<u64> {
         None
     }
+    /// Writes record `k` = `v` ([`crate::ops::event_key`]) and publishes exactly one event
+    /// for it on [`EVENT_STREAM`], in one atomic write (Task 2.21). Returns the event's
+    /// sequence when the write API returns one, so the runner can check it against the
+    /// row that appeared.
+    async fn emit(&mut self, _k: &Key, _v: &Value) -> anyhow::Result<Option<u64>> {
+        Err(Unsupported("emit").into())
+    }
+    /// The exact bytes the event published by `emit(k, v)` must hold, computed from the
+    /// record, not read back.
+    fn event_payload(&self, _k: &Key, _v: &Value) -> anyhow::Result<Vec<u8>> {
+        Err(Unsupported("event_payload").into())
+    }
+    /// Every outbox row `(id, payload)` as the storage lists it, unfiltered: the runner
+    /// picks out [`EVENT_STREAM`] itself. `None` (the default): this SUT has no outbox.
+    async fn outbox_rows(&mut self) -> anyhow::Result<Option<Vec<(String, Vec<u8>)>>> {
+        Ok(None)
+    }
+    /// Whether the record `emit(k, v)` wrote is a put in the same WAL frame as event
+    /// `seq` (the frame at LSN `seq >> 16`), from the change feed. `None` (the default):
+    /// the SUT cannot tell.
+    async fn shares_frame(
+        &mut self,
+        _k: &Key,
+        _v: &Value,
+        _seq: u64,
+    ) -> anyhow::Result<Option<bool>> {
+        Ok(None)
+    }
+    /// Whether an acknowledged put of `k`, or delete of a present `k`, publishes an event
+    /// through the synced event path, and so makes every earlier acknowledged write durable
+    /// in either mode (`TypedSut`'s collection `b`). A static property of the API the SUT
+    /// writes `k` with, not a durability report.
+    fn publishes_event(&self, _k: &Key) -> bool {
+        false
+    }
     /// The first LSNs of the WAL segment files that exist now, if the SUT can tell.
     /// The runner samples it after every op and counts the distinct segments a run
     /// ever had, so a run proves it crossed segment boundaries even when compaction
@@ -74,6 +110,29 @@ pub trait Sut: Send {
     fn segment_first_lsns(&self) -> Option<Vec<u64>> {
         None
     }
+}
+
+/// The event stream every SUT emits on: `HarnessEvents`' partition 0.
+pub const EVENT_STREAM: &str = "harness_events:0";
+
+/// The event payload a raw SUT (`WalSut`, `FaultSut`) publishes for `emit(k, v)`.
+pub fn raw_event_payload(k: &Key, v: &Value) -> Vec<u8> {
+    [b"event:".as_slice(), k, b"=", v].concat()
+}
+
+/// Whether the change feed holds a put of `value` in the frame at LSN `seq >> 16`. Reads
+/// from offset 0, which no compaction floor refuses; the frame was just written, so it is
+/// its key's last write and compaction cannot have dropped it.
+async fn put_in_event_frame(
+    db: &WalStorageAdapter,
+    value: &[u8],
+    seq: u64,
+) -> anyhow::Result<bool> {
+    let lsn = seq >> 16;
+    let changes = db.get_changes_since(0).await?;
+    Ok(changes.iter().any(
+        |c| matches!(c, Change::Put { value: v, version, .. } if *version == lsn && v == value),
+    ))
 }
 
 pub struct WalSut {
@@ -140,6 +199,27 @@ impl Sut for WalSut {
     async fn compact(&mut self) -> anyhow::Result<()> {
         self.db().compact().await?;
         Ok(())
+    }
+    async fn emit(&mut self, k: &Key, v: &Value) -> anyhow::Result<Option<u64>> {
+        let seq = self
+            .db()
+            .put_with_event(k, v, EVENT_STREAM, &raw_event_payload(k, v))
+            .await?;
+        Ok(Some(seq.raw()))
+    }
+    fn event_payload(&self, k: &Key, v: &Value) -> anyhow::Result<Vec<u8>> {
+        Ok(raw_event_payload(k, v))
+    }
+    async fn outbox_rows(&mut self) -> anyhow::Result<Option<Vec<(String, Vec<u8>)>>> {
+        Ok(Some(self.db().outbox_list().await?))
+    }
+    async fn shares_frame(
+        &mut self,
+        _k: &Key,
+        v: &Value,
+        seq: u64,
+    ) -> anyhow::Result<Option<bool>> {
+        Ok(Some(put_in_event_frame(self.db(), v, seq).await?))
     }
 }
 
@@ -241,6 +321,11 @@ impl FaultSut {
         self.db.as_ref().expect("open")
     }
 
+    /// The open adapter, for test wrappers that inject faults through its public API.
+    pub fn adapter(&self) -> &WalStorageAdapter {
+        self.db()
+    }
+
     /// Fails unless the mutation just acknowledged wrote exactly one frame:
     /// [`Sut::unsynced_acked`] counts frames, and the model counts mutations.
     fn one_frame_since(&self, before: u64) -> anyhow::Result<()> {
@@ -297,6 +382,29 @@ impl Sut for FaultSut {
         self.db = None;
         self.open().await
     }
+    async fn emit(&mut self, k: &Key, v: &Value) -> anyhow::Result<Option<u64>> {
+        let before = self.db().max_offset();
+        let seq = self
+            .db()
+            .put_with_event(k, v, EVENT_STREAM, &raw_event_payload(k, v))
+            .await?;
+        self.one_frame_since(before)?;
+        Ok(Some(seq.raw()))
+    }
+    fn event_payload(&self, k: &Key, v: &Value) -> anyhow::Result<Vec<u8>> {
+        Ok(raw_event_payload(k, v))
+    }
+    async fn outbox_rows(&mut self) -> anyhow::Result<Option<Vec<(String, Vec<u8>)>>> {
+        Ok(Some(self.db().outbox_list().await?))
+    }
+    async fn shares_frame(
+        &mut self,
+        _k: &Key,
+        v: &Value,
+        seq: u64,
+    ) -> anyhow::Result<Option<bool>> {
+        Ok(Some(put_in_event_frame(self.db(), v, seq).await?))
+    }
     fn unsynced_acked(&self) -> Option<u64> {
         // Read durable first: it only grows, so a sync landing between the two
         // loads can only make the answer larger (conservative), never smaller.
@@ -332,6 +440,17 @@ pub struct HarnessB {
     pub tag: u8,
 }
 
+/// The event-carrying collection of [`TypedSut`] (Task 2.21): written only by
+/// [`Sut::emit`], with `CollectionHandle::put_sync`, which stores the record and its event
+/// (`OutboxRecord::Put`) on [`EVENT_STREAM`] in one frame.
+#[derive(Collection, Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[collection(name = "harness_events")]
+pub struct HarnessEvents {
+    #[id]
+    pub id: u64,
+    pub v: Vec<u8>,
+}
+
 /// The typed handles of one open of [`TypedSut`]'s database, all over one adapter.
 struct TypedDb {
     /// For checkpoints, compactions, flushes and the LSN watermarks.
@@ -342,6 +461,8 @@ struct TypedDb {
     db: PrkDb,
     /// Collection `b`'s batched handle: its worker's executor holds a clone of `db`.
     b: CollectionHandle<HarnessB>,
+    /// The unbatched handle [`Sut::emit`] writes `HarnessEvents` with.
+    events: CollectionHandle<HarnessEvents>,
 }
 
 /// The batching window for collection `b`: the linger timer never fires (an hour),
@@ -356,10 +477,24 @@ fn harness_batching() -> BatchConfig {
     }
 }
 
+/// The [`HarnessEvents`] record an event key `[b'e', b'k', id]` and value stand for.
+fn event_record(k: &Key, v: &Value) -> anyhow::Result<HarnessEvents> {
+    match split_key(k)? {
+        (b'e', id) => Ok(HarnessEvents { id, v: v.clone() }),
+        _ => anyhow::bail!("TypedSut: emit needs an event key, got {k:?}"),
+    }
+}
+
+/// The stream [`EVENT_STREAM`] names: what `CollectionHandle` publishes `HarnessEvents`
+/// on (no partitions).
+pub fn harness_events_stream() -> String {
+    event_stream::<HarnessEvents>(None)
+}
+
 /// A harness key's collection byte and id.
 fn split_key(k: &Key) -> anyhow::Result<(u8, u64)> {
     match k.as_slice() {
-        [coll @ (b'a' | b'b'), b'k', id] => Ok((*coll, u64::from(*id))),
+        [coll @ (b'a' | b'b' | b'e'), b'k', id] => Ok((*coll, u64::from(*id))),
         _ => anyhow::bail!("TypedSut: {k:?} is not a harness (collection, id) key"),
     }
 }
@@ -388,6 +523,10 @@ fn split_key(k: &Key) -> anyhow::Result<(u8, u64)> {
 /// lock. [`TypedSut::close`] checks that nothing still holds the database instead of
 /// waiting for it, and the reopen is attempted once: a lingering holder or lock is a
 /// finding.
+///
+/// Event keys `[b'e', b'k', id]` are [`HarnessEvents`] records, written only by
+/// [`Sut::emit`] (Task 2.21). `b`'s batched puts and its deletes of present records also
+/// publish events, on `harness_b:0` ([`Sut::publishes_event`]).
 ///
 /// Secondary-index queries are not checked here: that is Task 2.18b, after Task 2.17
 /// (KEY-02, KEY-04).
@@ -419,16 +558,19 @@ impl TypedSut {
         let db = PrkDb::builder()
             .with_storage(adapter.clone())
             .register_collection::<HarnessB>()
+            .register_collection::<HarnessEvents>()
             .build()?;
         let indexed = IndexedStorage::new(Arc::new(adapter.clone()));
         let b = db
             .collection::<HarnessB>()
             .with_batching(harness_batching());
+        let events = db.collection::<HarnessEvents>();
         self.open = Some(TypedDb {
             adapter,
             indexed,
             db,
             b,
+            events,
         });
         self.acked_ends.clear();
         Ok(())
@@ -442,11 +584,13 @@ impl TypedSut {
             indexed,
             db,
             b,
+            events,
         }) = self.open.take()
         else {
             return Ok(());
         };
         let storage = Arc::downgrade(db.storage());
+        drop(events);
         drop(b);
         drop(indexed);
         drop(db);
@@ -477,6 +621,11 @@ impl TypedSut {
         self.acked_ends.push_back(end);
     }
 
+    /// The open database, for test wrappers that write through other typed paths.
+    pub fn database(&self) -> &PrkDb {
+        &self.handles().db
+    }
+
     /// Opens a second adapter on the same simulated disk while this one is open, for
     /// tests of the data-directory lock: it must be refused.
     pub async fn open_second_instance(&self) -> anyhow::Result<WalStorageAdapter> {
@@ -490,7 +639,9 @@ impl Sut for TypedSut {
         let (coll, id) = split_key(k)?;
         let db = self.handles();
         let (v, tag) = (v.clone(), index_tag(v));
-        if coll == b'a' {
+        if coll == b'e' {
+            anyhow::bail!("TypedSut: event records are written only by emit, not put {k:?}");
+        } else if coll == b'a' {
             db.indexed.upsert(&HarnessA { id, v, tag }).await?;
         } else {
             db.b.put(HarnessB { id, v, tag }).await?;
@@ -502,7 +653,9 @@ impl Sut for TypedSut {
     async fn delete(&mut self, k: &Key) -> anyhow::Result<()> {
         let (coll, id) = split_key(k)?;
         let db = self.handles();
-        if coll == b'a' {
+        if coll == b'e' {
+            anyhow::bail!("TypedSut: event records are never deleted, got delete {k:?}");
+        } else if coll == b'a' {
             // `IndexedStorage::delete` takes the record, for its index values.
             if let Some(record) = db.indexed.get::<HarnessA>(&id).await? {
                 db.indexed.delete(&record).await?;
@@ -516,10 +669,10 @@ impl Sut for TypedSut {
     async fn get(&mut self, k: &Key) -> anyhow::Result<Option<Value>> {
         let (coll, id) = split_key(k)?;
         let db = self.handles();
-        Ok(if coll == b'a' {
-            db.indexed.get::<HarnessA>(&id).await?.map(|r| r.v)
-        } else {
-            db.b.get(&id).await?.map(|r| r.v)
+        Ok(match coll {
+            b'a' => db.indexed.get::<HarnessA>(&id).await?.map(|r| r.v),
+            b'b' => db.b.get(&id).await?.map(|r| r.v),
+            _ => db.events.get(&id).await?.map(|r| r.v),
         })
     }
     async fn reopen(&mut self) -> anyhow::Result<()> {
@@ -548,6 +701,32 @@ impl Sut for TypedSut {
             .power_loss(&mut ChaCha8Rng::seed_from_u64(fault_seed), tear);
         self.close().await?;
         self.open().await
+    }
+    async fn emit(&mut self, k: &Key, v: &Value) -> anyhow::Result<Option<u64>> {
+        let record = event_record(k, v)?;
+        self.handles().events.put_sync(record).await?;
+        self.acked();
+        // `put_sync` returns no sequence: the runner observes the stream instead.
+        Ok(None)
+    }
+    fn event_payload(&self, k: &Key, v: &Value) -> anyhow::Result<Vec<u8>> {
+        Ok(bincode::serde::encode_to_vec(
+            OutboxRecord::Put(event_record(k, v)?),
+            bincode::config::standard(),
+        )?)
+    }
+    async fn outbox_rows(&mut self) -> anyhow::Result<Option<Vec<(String, Vec<u8>)>>> {
+        Ok(Some(self.handles().adapter.outbox_list().await?))
+    }
+    async fn shares_frame(&mut self, k: &Key, v: &Value, seq: u64) -> anyhow::Result<Option<bool>> {
+        let stored =
+            bincode::serde::encode_to_vec(event_record(k, v)?, bincode::config::standard())?;
+        Ok(Some(
+            put_in_event_frame(&self.handles().adapter, &stored, seq).await?,
+        ))
+    }
+    fn publishes_event(&self, k: &Key) -> bool {
+        k.first() == Some(&b'b')
     }
     fn unsynced_acked(&self) -> Option<u64> {
         // Read durable first: it only grows, so a sync landing in between can only
