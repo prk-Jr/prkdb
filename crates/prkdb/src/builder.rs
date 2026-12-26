@@ -387,3 +387,59 @@ impl Builder {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prkdb_core::wal::SyncMode;
+
+    #[test]
+    fn sync_mode_changes_preserve_the_configured_database() {
+        let builder = Builder::default()
+            .with_data_dir("records")
+            .with_namespace(b"tenant");
+        assert_eq!(builder.sync_mode, SyncMode::Durable);
+        let fast = builder.with_sync_mode(SyncMode::Fast);
+        assert_eq!(fast.sync_mode, SyncMode::Fast);
+        let durable = fast.with_sync_mode(SyncMode::Durable);
+        assert_eq!(durable.sync_mode, SyncMode::Durable);
+        assert_eq!(
+            durable.data_dir.as_deref(),
+            Some(std::path::Path::new("records"))
+        );
+        assert_eq!(durable.namespace.as_deref(), Some(b"tenant".as_slice()));
+        assert!(matches!(
+            durable.optimized_storage_level,
+            Some(OptimizationLevel::Legendary)
+        ));
+    }
+
+    #[test]
+    fn wal_presets_preserve_the_selected_mode_and_byte_limits() {
+        let dir = std::path::PathBuf::from("records");
+        for mode in [SyncMode::Durable, SyncMode::Fast] {
+            let config = Builder::default_wal_config(dir.clone(), mode);
+            assert_eq!(config.log_dir, dir);
+            assert_eq!(config.sync_mode, mode);
+            assert_eq!(config.max_batch_bytes, 16 << 20);
+            assert_eq!(config.max_queued_bytes, 64 << 20);
+            for level in [
+                OptimizationLevel::Balanced,
+                OptimizationLevel::Throughput,
+                OptimizationLevel::Legendary,
+            ] {
+                let config = Builder::optimized_wal_config(dir.clone(), level, mode);
+                assert_eq!(config.log_dir, dir);
+                assert_eq!(config.sync_mode, mode);
+            }
+        }
+    }
+
+    #[test]
+    fn builder_accepts_the_longest_encodable_namespace() {
+        Builder::default()
+            .with_namespace([1; crate::keys::MAX_NAMESPACE_LEN])
+            .build()
+            .unwrap();
+    }
+}

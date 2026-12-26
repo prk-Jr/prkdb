@@ -169,6 +169,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn membership_checks_do_not_promote_or_create_entries() {
+        let cache = LruCache::new(2);
+        cache.put(1, "one");
+        cache.put(2, "two");
+        assert!(!cache.contains(&3));
+        assert!(cache.contains(&1));
+        cache.put(3, "three");
+        assert!(!cache.contains(&1));
+        assert!(cache.contains(&2));
+        assert!(cache.contains(&3));
+        cache.remove(&2);
+        assert!(!cache.contains(&2));
+        let stats = cache.stats();
+        assert_eq!((stats.size, stats.capacity), (1, 2));
+        assert_eq!(stats.utilization(), 50.0);
+        cache.clear();
+        assert!(!cache.contains(&3));
+        assert!(cache.is_empty());
+    }
+
+    #[test]
     fn test_lru_cache_basic() {
         let cache = LruCache::<u64, String>::new(3);
 
