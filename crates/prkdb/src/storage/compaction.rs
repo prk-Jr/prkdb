@@ -851,4 +851,89 @@ mod rewrite_contract_tests {
         assert!(is_stop(&WalError::CompactionRefused(STOPPED.into())));
         assert!(!is_stop(&WalError::CompactionRefused("busy".into())));
     }
+
+    #[test]
+    fn sink_flushes_at_the_chunk_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scratch");
+        let file = StdVfs.create(&path).unwrap();
+        let mut sink = Sink {
+            file: Some(&*file),
+            path: &path,
+            buf: Vec::new(),
+            flushed: 0,
+        };
+        sink.frame(1, FrameKind::Batch, b"a").unwrap();
+        assert_eq!(file.len().unwrap(), 0);
+        let remaining = WRITE_CHUNK - sink.buf.len() - FRAME_HEADER_LEN;
+        sink.frame(2, FrameKind::Batch, &vec![0; remaining])
+            .unwrap();
+        assert!(sink.buf.is_empty());
+        assert_eq!(file.len().unwrap(), WRITE_CHUNK as u64);
+    }
+
+    #[tokio::test]
+    async fn outbox_rewrite_keeps_only_current_records_and_charges_exact_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wal, _) = Wal::open(
+            std::sync::Arc::new(StdVfs),
+            dir.path(),
+            WalOptions::from_config(&WalConfig::default()),
+            1,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap();
+        let compression = CompressionConfig::default();
+        let put = |id: &str| BatchOp::OutboxPut {
+            id: id.to_owned(),
+            payload: vec![7; 18],
+        };
+        let remove = || BatchOp::OutboxRemove {
+            id: "removed".into(),
+        };
+        let encode = |ops| Batch { ops }.encode(&compression).unwrap();
+        let original = encode(vec![put("old"), put("live"), remove()]);
+        let first = wal.append(original.clone(), None).await.unwrap();
+        wal.roll().await.unwrap();
+        let newer = wal.append(encode(vec![put("old")]), None).await.unwrap();
+        let outbox = LockFreeHashMap::new();
+        outbox.pin().insert("live".into(), first);
+        outbox.pin().insert("old".into(), newer);
+        let ctx = Ctx {
+            wal: &wal,
+            index: &Index::new(),
+            outbox: &outbox,
+            vfs: &StdVfs,
+            log_dir: dir.path(),
+            compression: &compression,
+            tombstone_retention_lsns: 0,
+            max_bytes_per_sec: None,
+            stop: &|| false,
+        };
+        let seg = wal.sealed_segments().unwrap().remove(0);
+        for (horizon, expected) in [
+            (first.lsn, encode(vec![put("live"), remove()])),
+            (newer.lsn, encode(vec![put("live")])),
+        ] {
+            let path = dir.path().join(format!("{horizon}.compact"));
+            let file = StdVfs.create(&path).unwrap();
+            let mut throttle = Throttle::new(Some(u64::MAX));
+            let plan =
+                plan_segment(&ctx, &seg, Some((&*file, &path)), horizon, &mut throttle).unwrap();
+            assert!(plan.changed);
+            assert_eq!(plan.durable_needed, newer.lsn);
+            assert_eq!(plan.relocations.len(), 1);
+            assert_eq!(
+                throttle.bytes,
+                (2 * FRAME_HEADER_LEN + original.len() + expected.len()) as u64
+            );
+            let mut bytes = Vec::new();
+            encode_frame(&mut bytes, first.lsn, FrameKind::Batch, &expected);
+            assert_eq!(
+                &std::fs::read(path).unwrap()[SEGMENT_HEADER_LEN as usize..],
+                bytes
+            );
+        }
+        wal.close().unwrap();
+    }
 }
