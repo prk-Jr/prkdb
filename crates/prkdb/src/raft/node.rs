@@ -3922,6 +3922,29 @@ mod quorum_tests {
     use super::majority_match_index;
 
     #[test]
+    fn follower_accepts_only_outstanding_replies_and_never_regresses() {
+        let mut peer = super::FollowerState::new(0);
+        peer.add_in_flight(1, 3);
+        peer.add_in_flight(4, 6);
+        assert!(!peer.handle_success(5));
+        assert_eq!(
+            (peer.match_index, peer.next_index, peer.in_flight.len()),
+            (0, 1, 2)
+        );
+        assert!(peer.handle_success(6));
+        assert_eq!(
+            (peer.match_index, peer.next_index, peer.in_flight.len()),
+            (6, 7, 1)
+        );
+        assert!(!peer.handle_success(6));
+        assert!(peer.handle_success(3));
+        assert_eq!(
+            (peer.match_index, peer.next_index, peer.in_flight.len()),
+            (6, 7, 0)
+        );
+    }
+
+    #[test]
     fn rft03_even_cluster_requires_a_strict_majority() {
         assert_eq!(majority_match_index(&mut [1, 1, 5, 5]), 1);
         assert_eq!(majority_match_index(&mut [0, 7]), 0);
