@@ -452,6 +452,11 @@ pub(crate) fn read_indexes(
     let mut buf = vec![0u8; len];
     let mut read = 0;
     while read < len {
+        #[cfg(test)]
+        let start = {
+            assert!(!buf[read..].is_empty(), "checkpoint read after EOF");
+            read
+        };
         let n = file
             .read_at(read as u64, &mut buf[read..])
             .map_err(|e| io_err(path, e))?;
@@ -459,6 +464,8 @@ pub(crate) fn read_indexes(
             break;
         }
         read += n;
+        #[cfg(test)]
+        assert!(read > start, "checkpoint read made no progress");
     }
     buf.truncate(read);
     let decoded = decode_indexes(&buf)?;
@@ -739,6 +746,22 @@ mod tests {
         );
         // LSN 2 is held by a segment starting at 2, not by segment 1.
         assert!(validate_against_log(11, &locs, 12, &[1, 2, 10]).is_err());
+    }
+
+    #[test]
+    fn cleanup_keeps_the_current_lsn_even_when_paths_are_spelled_differently() {
+        let log = tempfile::tempdir().unwrap();
+        let path = write_checkpoint(&StdVfs, log.path(), 9, &sample()).unwrap();
+        let dir = checkpoint_dir(log.path());
+        // A VFS can list the same file under a normalized path.
+        let alias = dir
+            .join("..")
+            .join(CHECKPOINT_DIR)
+            .join(checkpoint_file_name(9));
+        assert_ne!(path, alias);
+        assert!(alias.exists());
+        remove_older(&StdVfs, &dir, &alias, 9);
+        assert_eq!(read_checkpoint(&StdVfs, &path, 9).unwrap(), (9, sample()));
     }
 
     #[test]
