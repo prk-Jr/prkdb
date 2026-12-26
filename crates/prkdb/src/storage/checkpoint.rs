@@ -117,7 +117,14 @@ fn encode_indexes(covered: Lsn, entries: &[Entry], outbox: &[Entry]) -> Vec<u8> 
         .chain(outbox)
         .map(|(key, _)| MIN_ENTRY_LEN + key.len())
         .sum();
-    let mut out = Vec::with_capacity(HEADER_LEN + body + CRC_LEN);
+    // HEADER_LEN includes the primary count. Only a nonempty outbox
+    // writes a second count before its entries.
+    let outbox_count_len = if outbox.is_empty() {
+        0
+    } else {
+        size_of::<u64>()
+    };
+    let mut out = Vec::with_capacity(HEADER_LEN + body + outbox_count_len + CRC_LEN);
     out.extend_from_slice(&CHECKPOINT_MAGIC);
     out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     let flags = if outbox.is_empty() { 0 } else { OUTBOX };
@@ -493,6 +500,22 @@ mod tests {
             (b"b".to_vec(), loc(9)),
             (b"c".to_vec(), loc(4)),
         ]
+    }
+
+    #[test]
+    fn pending_outbox_count_fits_in_the_checkpoint_reservation() {
+        let rows = vec![(b"key".to_vec(), loc(1))];
+        let events = vec![(b"event".to_vec(), loc(2))];
+        let bytes = encode_indexes(2, &rows, &events);
+
+        // Extend an ordinary checkpoint with the optional section by hand.
+        let mut expected = encode_checkpoint(2, &rows);
+        expected.truncate(expected.len() - CRC_LEN);
+        expected[12..16].copy_from_slice(&OUTBOX.to_le_bytes());
+        append_entries(&mut expected, &events);
+        expected.extend_from_slice(&crc32fast::hash(&expected).to_le_bytes());
+        assert_eq!(bytes, expected);
+        assert_eq!(bytes.capacity(), bytes.len());
     }
 
     #[test]
