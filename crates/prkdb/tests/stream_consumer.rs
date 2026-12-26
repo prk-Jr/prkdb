@@ -538,3 +538,27 @@ async fn poll_shares_key_value_and_header_bytes_across_partitions() {
         assert!(c.poll(Duration::ZERO).await.unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn zero_timeout_poll_on_an_empty_stream_needs_no_timer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("events");
+    let stream = Arc::new(
+        PartitionedStream::open(&root, 1, StreamConfig::new(&root))
+            .await
+            .unwrap(),
+    );
+    let mut c = consumer(&stream, config()).await;
+    // Isolate just the poll from the timer-enabled runtime used to open the WAL.
+    // An empty nonblocking poll must return after scanning the assigned partition.
+    let records = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(c.poll(Duration::ZERO))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(records.is_empty());
+}
