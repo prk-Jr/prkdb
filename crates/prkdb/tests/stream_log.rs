@@ -1511,3 +1511,30 @@ async fn one_record_limit_stops_before_the_next_segment() {
     );
     log.close().unwrap();
 }
+
+#[test]
+fn manifest_length_includes_the_checksum_even_for_an_empty_creator() {
+    use prkdb::stream_log::manifest::StreamManifestError;
+    let manifest = StreamManifest {
+        partitions: 1,
+        created_by: String::new(),
+    };
+    let bytes = manifest.encode().unwrap();
+    assert_eq!(bytes.len(), 24);
+    assert_eq!(StreamManifest::decode(&bytes).unwrap(), manifest);
+
+    // An ordinary truncation also breaks the CRC. Recompute it so only
+    // the minimum length check protects the incomplete header.
+    for header_len in 12..20 {
+        let mut short = bytes[..header_len].to_vec();
+        let crc = crc32fast::hash(&short);
+        short.extend_from_slice(&crc.to_le_bytes());
+        assert!(
+            matches!(
+                StreamManifest::decode(&short),
+                Err(StreamManifestError::Invalid(message)) if message.contains("length")
+            ),
+            "accepted or misclassified a {header_len}-byte header"
+        );
+    }
+}
