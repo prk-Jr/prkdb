@@ -628,6 +628,8 @@ pub(crate) fn run(
     };
 
     while next < sealed.len() {
+        #[cfg(test)]
+        let batch_start = next;
         // 1. Plan and write a batch of rewrites.
         let mut pending = Pending {
             vfs: ctx.vfs,
@@ -676,6 +678,9 @@ pub(crate) fn run(
                 },
             )?;
         }
+        // Even a dry pass with no rewrites must consume at least one segment.
+        #[cfg(test)]
+        assert!(next > batch_start, "compaction batch made no progress");
         if pending.rewrites.is_empty() {
             continue;
         }

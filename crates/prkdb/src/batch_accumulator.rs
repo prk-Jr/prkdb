@@ -660,3 +660,103 @@ mod tests {
         assert_eq!(acc.retained_failures(), 0);
     }
 }
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_ready_queue_respects_linger_and_shutdown_drains_pending_items() {
+        for linger in [Duration::ZERO, Duration::from_secs(3600)] {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (sent, mut batches) = mpsc::unbounded_channel();
+            let pending = Arc::new(AtomicU64::new(2));
+            let flushes = Arc::new(Flushes::default());
+            let worker = Worker {
+                executor: Arc::new(parking_lot::Mutex::new(Some(move |batch: Vec<u8>| {
+                    sent.send(batch).unwrap();
+                    std::future::ready(Ok(()))
+                }))),
+                unexecuted: pending.clone(),
+                linger,
+                max_batch_size: 2,
+                batch: vec![],
+                received: 0,
+                flushes: flushes.clone(),
+            };
+            // The flush occupies slot one. The first item ends the receive
+            // chunk while the second keeps the biased receive branch ready.
+            let (answer, receipt) = oneshot::channel();
+            tx.send(Msg::Flush {
+                low: flushes.register(),
+                answer,
+            })
+            .unwrap();
+            let permits = Arc::new(Semaphore::new(2));
+            for id in 1..=2 {
+                tx.send(Msg::Item(id, permits.clone().try_acquire_owned().unwrap()))
+                    .unwrap();
+            }
+            let run = worker.run(rx);
+            tokio::pin!(run);
+            assert!(futures::poll!(&mut run).is_pending());
+            receipt.await.unwrap().unwrap();
+            if linger.is_zero() {
+                assert_eq!(batches.try_recv().unwrap(), vec![1]);
+                assert_eq!(batches.try_recv().unwrap(), vec![2]);
+            } else {
+                assert_eq!(batches.try_recv().unwrap(), vec![1, 2]);
+            }
+            pending.fetch_add(1, Ordering::Relaxed);
+            tx.send(Msg::Item(3, permits.try_acquire_owned().unwrap()))
+                .unwrap();
+            drop(tx);
+            run.await;
+            assert_eq!(batches.try_recv().unwrap(), vec![3]);
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_logs_only_failures_after_the_last_answer() {
+        use tracing_subscriber::prelude::*;
+        struct Count(Arc<AtomicU64>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Count {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().level() == &tracing::Level::ERROR {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let errors = Arc::new(AtomicU64::new(0));
+        let subscriber = tracing_subscriber::registry().with(Count(errors.clone()));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        for (end, expected) in [(1, 0), (2, 0), (3, 1)] {
+            let mut worker = Worker {
+                executor: Arc::new(parking_lot::Mutex::new(Some(|_: Vec<u8>| {
+                    std::future::ready(Ok(()))
+                }))),
+                unexecuted: Arc::new(AtomicU64::new(0)),
+                linger: Duration::ZERO,
+                max_batch_size: 2,
+                batch: vec![],
+                received: 3,
+                flushes: Arc::new(Flushes::default()),
+            };
+            {
+                let mut state = worker.flushes.lock();
+                state.answered = 2;
+                state.failures.push_back((end, stopped()));
+            }
+            worker.shut_down().await;
+            assert_eq!(
+                errors.swap(0, Ordering::Relaxed),
+                expected,
+                "failure at {end}"
+            );
+        }
+    }
+}

@@ -67,8 +67,11 @@ async fn a_completed_backup_survives_power_loss_after_source_removal() {
     );
 }
 
-struct FailSync(Arc<FaultFs>, PathBuf);
+struct FailSync(Arc<dyn Vfs>, PathBuf);
 impl Vfs for FailSync {
+    fn directory_identity(&self, path: &Path) -> io::Result<PathBuf> {
+        self.0.directory_identity(path)
+    }
     fn open(&self, p: &Path, m: OpenMode) -> io::Result<Arc<dyn VfsFile>> {
         self.0.open(p, m)
     }
@@ -196,4 +199,61 @@ async fn backup_refuses_a_compaction_between_sync_and_publication() {
     task.await.unwrap().unwrap();
     assert!(matches!(result, Err(StorageError::Locked(_))));
     assert!(!fs.exists(&dest).unwrap());
+}
+
+#[tokio::test]
+async fn backup_requires_segments_even_with_a_valid_format() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("source");
+    let dest = tmp.path().join("backup");
+    let fs = Arc::new(FaultFs::new());
+    drop(open(fs.clone(), &src));
+    for file in fs.read_dir(&src).unwrap() {
+        if file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(prkdb_core::wal::segment::parse_segment_file_name)
+            .is_some()
+        {
+            fs.remove(&file).unwrap();
+        }
+    }
+    let err = RecoveryManager::new(fs.clone(), src)
+        .create_backup(dest.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::Validation(ref msg) if msg.contains("formatted single WAL")),
+        "{err}"
+    );
+    assert!(!fs.exists(&dest).unwrap());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_syncs_the_real_parent_behind_an_alias() {
+    use prkdb_core::vfs::StdVfs;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let src = root.join("source");
+    drop(
+        WalStorageAdapter::open_with_vfs(StorageConfig::new(src.clone()), Arc::new(StdVfs))
+            .unwrap(),
+    );
+    let archive = root.join("archive");
+    let target = archive.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    // Only the resolved path visits archive. A sync through alias misses it.
+    let broken = Arc::new(FailSync(Arc::new(StdVfs), archive));
+    let err = RecoveryManager::new(broken, src)
+        .create_backup(alias.join("backup"))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("injected backup barrier failure"),
+        "{err}"
+    );
+    assert!(!target.join("backup/FORMAT").exists());
 }

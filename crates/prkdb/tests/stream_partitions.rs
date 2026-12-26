@@ -799,3 +799,28 @@ async fn numeric_partition_aliases_are_refused_without_recovery_or_data_loss() {
         assert_eq!(root.join("partition_0").exists(), published);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partition_boundaries_distinguish_counts_indices_and_directory_names() {
+    use prkdb::stream_log::manifest::MAX_STREAM_PARTITIONS;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("orders");
+    open(&root, 1).await.unwrap().close().unwrap();
+
+    // The maximum is a valid count. Use a manifest mismatch to exercise
+    // validation without starting hundreds of partition writers.
+    assert!(matches!(
+        open(&root, MAX_STREAM_PARTITIONS).await,
+        Err(StorageError::Validation(msg)) if msg.contains("repartitioning is unsupported")
+    ));
+
+    // Only numeric suffixes identify partition numbers.
+    std::fs::create_dir(root.join("partition_notes")).unwrap();
+    let stream = open(&root, 1).await.unwrap();
+    assert!(matches!(
+        stream.append(Route::Partition(1), rec()).await,
+        Err(StorageError::Validation(_))
+    ));
+    stream.append(Route::Partition(0), rec()).await.unwrap();
+    stream.close().unwrap();
+}
