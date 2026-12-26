@@ -2672,7 +2672,7 @@ mod tests {
                 data: vec![1],
             })
             .collect();
-        for index in [1, 2] {
+        for index in [1, 2, 3] {
             assert!(
                 !node
                     .handle_install_snapshot(3, 2, index, 1, vec![1])
@@ -2682,6 +2682,39 @@ mod tests {
             assert_eq!(node.last_applied().await, 2);
             assert_eq!(node.get_last_log_info().await, (3, 1));
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_admission_checks_leader_conflicts_and_future_history() {
+        let (storage, temp) = create_test_storage();
+        let node = RaftNode::new(two_voter_config(), storage, Arc::new(MockStateMachine));
+        *node.current_term.write().await = 3;
+        *node.state.write().await = RaftState::Leader;
+        *node.leader_id.write().await = Some(1);
+
+        // A rival at the same term must revoke our authority without
+        // replacing state, even when the proposed snapshot is newer.
+        assert_eq!(
+            node.handle_install_snapshot(3, 2, 4, 3, vec![1]).await,
+            (3, false)
+        );
+        assert_eq!(*node.state.read().await, RaftState::Follower);
+        assert_eq!(*node.leader_id.read().await, None);
+        assert_eq!(node.last_applied().await, 0);
+
+        // An included term cannot be newer than the sender's term.
+        assert_eq!(
+            node.handle_install_snapshot(3, 2, 4, 4, vec![1]).await,
+            (3, false)
+        );
+        assert!(!temp.path().join("snapshot.bin").try_exists().unwrap());
+        assert_eq!(node.commit_index().await, 0);
+        // A follower may install the same boundary with a valid term.
+        assert_eq!(
+            node.handle_install_snapshot(3, 2, 4, 3, vec![1]).await,
+            (3, true)
+        );
+        assert_eq!(node.last_applied().await, 4);
     }
 
     #[tokio::test]
@@ -2738,6 +2771,25 @@ mod tests {
             let log = node.log.read().await;
             assert!(log.iter().map(|entry| entry.index).eq(first..=10100));
         }
+    }
+
+    #[tokio::test]
+    async fn compaction_above_threshold_preserves_the_unapplied_suffix() {
+        let (node, _temp) = compactable_node().await;
+        node.log.write().await.push(LogEntry {
+            index: 10101,
+            term: 8,
+            data: vec![2],
+        });
+        node.compact_log().await.unwrap();
+        assert_eq!(*node.snapshot_index.read().await, 10100);
+        assert_eq!(*node.snapshot_term.read().await, 7);
+        assert_eq!(*node.log_start_index.read().await, 10001);
+        let log = node.log.read().await;
+        assert!(log.iter().map(|entry| entry.index).eq(10001..=10101));
+        let last = log.last().unwrap();
+        assert_eq!(last.term, 8);
+        assert_eq!(last.data, [2]);
     }
 
     #[tokio::test]
