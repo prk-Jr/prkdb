@@ -485,3 +485,56 @@ async fn seek_validates_inclusive_bounds_and_preserves_state_on_error() {
     assert_eq!(c.position(0), Some(end));
     assert_eq!(c.committed(0).await.unwrap(), Some(batch.last()));
 }
+
+#[tokio::test]
+async fn poll_shares_key_value_and_header_bytes_across_partitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("events");
+    let stream = Arc::new(
+        PartitionedStream::open(&root, 2, StreamConfig::new(&root))
+            .await
+            .unwrap(),
+    );
+    // Each record costs 31 bytes including the header name and contents.
+    for p in 0..2 {
+        let record = Record {
+            key: Some(vec![1; 3]),
+            value: vec![2; 17],
+            headers: vec![("source".to_string(), vec![3; 5])],
+        };
+        stream
+            .partition(p)
+            .unwrap()
+            .append(vec![record])
+            .await
+            .unwrap();
+    }
+    for (budget, expected) in [(62, vec![0, 1]), (61, vec![0]), (30, vec![0])] {
+        let mut c = StreamConsumer::new(
+            stream.clone(),
+            "events",
+            vec![0, 1],
+            stream.default_offset_store().await.unwrap(),
+            StreamConsumerConfig {
+                max_poll_records: 2,
+                max_poll_bytes: budget,
+                ..config()
+            },
+        )
+        .await
+        .unwrap();
+        let first = c.poll(Duration::ZERO).await.unwrap();
+        assert_eq!(
+            first.iter().map(|r| r.0).collect::<Vec<_>>(),
+            expected,
+            "budget {budget}"
+        );
+        if first.len() == 1 {
+            assert_eq!(c.position(1), None);
+            let second = c.poll(Duration::ZERO).await.unwrap();
+            assert_eq!(second.len(), 1);
+            assert_eq!(second[0].0, 1);
+        }
+        assert!(c.poll(Duration::ZERO).await.unwrap().is_empty());
+    }
+}
