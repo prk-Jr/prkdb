@@ -591,6 +591,14 @@ mod tests {
             listed.recorded("orders").await.unwrap().as_ref(),
             Some(&expected)
         );
+        // Allocation, reopen and listing all learn the reverse mapping.
+        // None should need another storage lookup to resolve that id.
+        for catalog in [&cat, &reopened, &listed] {
+            assert_eq!(
+                catalog.name_for(id).await.unwrap().as_deref(),
+                Some("orders")
+            );
+        }
         assert_eq!(store.reads.load(Ordering::Relaxed), 0);
     }
 
@@ -636,6 +644,76 @@ mod tests {
             assert_eq!(reopened.id_for_type(ty, name).await.unwrap(), id);
             assert_eq!(warnings.swap(0, Ordering::Relaxed), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn registries_live_only_as_long_as_their_storage_owner() {
+        let owner = AllocationLock::default();
+        let registry = registry_for(&owner);
+        let weak = Arc::downgrade(&registry);
+        drop(registry);
+        let next = registry_for(&owner);
+        assert!(weak.ptr_eq(&Arc::downgrade(&next)));
+        drop(next);
+        drop(owner);
+
+        // A subsequent registration prunes the expired owner, even when
+        // no address is reused. Other live owners keep their registries.
+        let other = AllocationLock::default();
+        let live = registry_for(&other);
+        assert!(weak.upgrade().is_none());
+        assert!(Arc::ptr_eq(&live, &registry_for(&other)));
+    }
+
+    #[test]
+    fn forward_entry_requires_an_id_encoding_and_valid_utf8() {
+        let bare = [0, 0, 1, 2, 1];
+        for end in 0..bare.len() {
+            assert!(matches!(
+                decode_forward(&bare[..end]),
+                Err(StorageError::Corruption(_))
+            ));
+        }
+        assert_eq!(
+            decode_forward(&bare).unwrap(),
+            CollectionRecord {
+                id: CollectionId(258),
+                encoding: ValueEncoding::Json,
+                type_name: String::new(),
+            }
+        );
+        for bad in [&[0, 0, 1, 2, 3][..], &[0, 0, 1, 2, 1, 255]] {
+            assert!(matches!(
+                decode_forward(bad),
+                Err(StorageError::Corruption(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn reverse_lookup_requires_a_matching_forward_id_after_reopen() {
+        let storage = Arc::new(InMemoryAdapter::new());
+        let original = Catalog::new(storage.clone(), vec![]);
+        let id = original
+            .allocate("orders", "app::Orders", ValueEncoding::Json)
+            .await
+            .unwrap();
+        let wrong = CollectionId(id.0 + 1);
+        storage
+            .put(&original.reverse_key(wrong).unwrap(), b"orders")
+            .await
+            .unwrap();
+        let reopened = Catalog::new(storage, vec![]);
+        assert_eq!(reopened.name_for(wrong).await.unwrap(), None);
+        assert_eq!(
+            reopened.name_for(id).await.unwrap().as_deref(),
+            Some("orders")
+        );
+        assert_eq!(
+            reopened.recorded_type("orders").await.unwrap().as_deref(),
+            Some("app::Orders")
+        );
+        assert_eq!(reopened.recorded_type("missing").await.unwrap(), None);
     }
 
     #[test]
