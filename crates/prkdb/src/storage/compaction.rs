@@ -240,6 +240,10 @@ impl Throttle {
         }
     }
 
+    fn below_sleep_threshold(ahead: Duration) -> bool {
+        ahead < Duration::from_millis(2)
+    }
+
     /// Accounts for `bytes` and sleeps while the run is ahead of its rate, in slices of
     /// at most 10 ms so that a stop request is noticed promptly.
     fn charge(&mut self, bytes: u64, stop: &dyn Fn() -> bool) {
@@ -248,11 +252,28 @@ impl Throttle {
         let due = Duration::from_secs_f64(self.bytes as f64 / rate as f64);
         loop {
             let ahead = due.saturating_sub(self.started.elapsed());
-            if ahead < Duration::from_millis(2) || stop() {
+            if Self::below_sleep_threshold(ahead) || stop() {
                 return;
             }
             std::thread::sleep(ahead.min(Duration::from_millis(10)));
         }
+    }
+}
+
+/// Scratch bytes already queued for rename. The last segment may cross
+/// the limit, but another segment may only start strictly below it.
+#[derive(Default)]
+struct RewriteBudget {
+    queued: u64,
+}
+
+impl RewriteBudget {
+    fn has_room(&self) -> bool {
+        self.queued < BATCH_BYTES
+    }
+
+    fn record(&mut self, bytes: u64) {
+        self.queued += bytes;
     }
 }
 
@@ -635,11 +656,8 @@ pub(crate) fn run(
             vfs: ctx.vfs,
             rewrites: Vec::new(),
         };
-        let mut batch_bytes = 0u64;
-        while next < sealed.len()
-            && pending.rewrites.len() < BATCH_SEGMENTS
-            && batch_bytes < BATCH_BYTES
-        {
+        let mut budget = RewriteBudget::default();
+        while next < sealed.len() && pending.rewrites.len() < BATCH_SEGMENTS && budget.has_room() {
             let (i, seg) = (next, &sealed[next]);
             next += 1;
             let dry = match plan_segment(ctx, seg, None, horizon, &mut throttle) {
@@ -666,7 +684,7 @@ pub(crate) fn run(
                     };
                 }
             };
-            batch_bytes += plan.new_len;
+            budget.record(plan.new_len);
             pending.rewrites.push((i, plan, path.clone()));
             // Cancellation may arrive while the last frame is throttled or
             // written. Pending will unlink this unpublished scratch file.
@@ -935,5 +953,29 @@ mod rewrite_contract_tests {
             );
         }
         wal.close().unwrap();
+    }
+
+    #[test]
+    fn throttle_skips_only_delays_shorter_than_two_milliseconds() {
+        assert!(Throttle::below_sleep_threshold(Duration::ZERO));
+        assert!(Throttle::below_sleep_threshold(Duration::from_micros(1999)));
+        assert!(!Throttle::below_sleep_threshold(Duration::from_millis(2)));
+        assert!(!Throttle::below_sleep_threshold(Duration::from_micros(
+            2001
+        )));
+    }
+
+    #[test]
+    fn rewrite_budget_stops_at_the_exact_cumulative_limit() {
+        let mut budget = RewriteBudget::default();
+        assert!(budget.has_room());
+        budget.record(100 * 1024 * 1024);
+        budget.record(156 * 1024 * 1024 - 1);
+        assert!(budget.has_room());
+        budget.record(1);
+        assert!(!budget.has_room());
+        let mut oversized = RewriteBudget::default();
+        oversized.record(BATCH_BYTES + 1);
+        assert!(!oversized.has_room());
     }
 }

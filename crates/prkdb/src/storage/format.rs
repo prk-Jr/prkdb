@@ -105,6 +105,8 @@ fn split_checksum(text: &str) -> Result<Option<(&str, &str)>, MarkerParseError> 
         let end = text[start..]
             .find('\n')
             .map_or(text.len(), |i| start + i + 1);
+        #[cfg(test)]
+        assert!(end > start, "FORMAT checksum scanner made no progress");
         if let Some((key, value)) = text[start..end].split_once('=') {
             if key.trim() == CHECKSUM_KEY {
                 if end != text.len() {
@@ -245,10 +247,15 @@ impl FormatMarker {
 /// The refusal for a directory at format `found` (spec 2b wording). Format 1 had no
 /// marker, so "no `FORMAT` file on a non-empty directory" is reported as format 1.
 pub fn unsupported_format(dir: &Path, found: u32) -> StorageError {
-    let age = if found < FORMAT_VERSION {
-        "older"
-    } else {
-        "newer"
+    let age = match found.cmp(&FORMAT_VERSION) {
+        std::cmp::Ordering::Less => "older",
+        std::cmp::Ordering::Greater => "newer",
+        std::cmp::Ordering::Equal => {
+            return StorageError::UnsupportedFormat(format!(
+                "data directory {} already uses the current format ({found})",
+                dir.display()
+            ));
+        }
     };
     StorageError::UnsupportedFormat(format!(
         "data directory {} was created by an {age} PrkDB (format {found}); this version \
@@ -314,6 +321,11 @@ pub fn read_format_with(vfs: &dyn Vfs, dir: &Path) -> Result<Option<FormatMarker
     let mut buf = vec![0u8; len as usize];
     let mut read = 0;
     while read < buf.len() {
+        #[cfg(test)]
+        let start = {
+            assert!(read < buf.len(), "FORMAT read after EOF");
+            read
+        };
         let n = file
             .read_at(read as u64, &mut buf[read..])
             .map_err(|e| io_err(&path, e))?;
@@ -321,6 +333,8 @@ pub fn read_format_with(vfs: &dyn Vfs, dir: &Path) -> Result<Option<FormatMarker
             break;
         }
         read += n;
+        #[cfg(test)]
+        assert!(read > start, "FORMAT read made no progress");
     }
     buf.truncate(read);
     let unreadable = || {
@@ -771,6 +785,26 @@ mod tests {
             ensure_format(&StdVfs, dir.path(), Kind::Kv).unwrap(),
             FormatMarker::current()
         );
+    }
+
+    #[test]
+    fn obsolete_format_takes_precedence_over_unknown_kind() {
+        let err = read_marker_bytes(b"format = 1\nkind = \"unknown\"\n").unwrap_err();
+        assert!(err.to_string().contains("older PrkDB (format 1)"), "{err}");
+    }
+
+    #[test]
+    fn current_version_diagnostic_does_not_invent_a_version_mismatch() {
+        let error = unsupported_format(Path::new("/data"), FORMAT_VERSION).to_string();
+        assert!(error.contains("already uses the current format"), "{error}");
+        assert!(!error.contains("newer") && !error.contains("older"));
+    }
+
+    #[test]
+    fn checksum_scan_handles_blank_lines_and_final_newlines() {
+        for text in ["", "\n", "x\n", "header\n\nend\n"] {
+            assert!(matches!(split_checksum(text), Ok(None)));
+        }
     }
 
     #[test]
