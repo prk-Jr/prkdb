@@ -1435,3 +1435,79 @@ async fn future_records_version_is_unsupported_on_live_read() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
     log.close().unwrap();
 }
+
+#[test]
+fn queued_stream_read_reports_updated_bounds_after_retention() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = cfg(dir.path());
+            config.wal.segment_bytes = 4096;
+            config.wal.compression = CompressionConfig::none();
+            config.retention.max_bytes = Some(1);
+            config.retention_interval = Duration::ZERO;
+            let log = StreamLog::open(config).await.unwrap();
+            let first = log
+                .append(vec![rec(&"x".repeat(3000))])
+                .await
+                .unwrap()
+                .first();
+            let second = log
+                .append(vec![rec(&"y".repeat(3000))])
+                .await
+                .unwrap()
+                .first();
+
+            // Occupy the only blocking worker while the scan is submitted.
+            // Dropping the sender also releases it on an assertion failure.
+            let (release, gate) = tokio::sync::oneshot::channel::<()>();
+            let blocked = tokio::task::spawn_blocking(move || gate.blocking_recv());
+            let mut read = std::pin::pin!(log.read_from(StartAt::Offset(first), all()));
+            assert!(futures::poll!(&mut read).is_pending());
+            assert_eq!(log.apply_retention().unwrap().earliest_after, second);
+            let current_end = log.next_offset();
+            release.send(()).unwrap();
+            blocked.await.unwrap().unwrap();
+            assert!(matches!(
+                read.await,
+                Err(StorageError::OffsetOutOfRange {requested, floor, end})
+                    if (requested, floor, end) == (first.raw(), second.raw(), current_end.raw())
+            ));
+        });
+}
+
+#[tokio::test]
+async fn one_record_limit_stops_before_the_next_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let counters = Arc::new(ReadCounters::default());
+    let mut c = cfg(dir.path());
+    c.wal.segment_bytes = 4096;
+    c.wal.compression = CompressionConfig::none();
+    let log = StreamLog::open_with_vfs(Arc::new(CountingVfs(counters.clone())), c)
+        .await
+        .unwrap();
+    let first = log.append(vec![rec(&"x".repeat(3000))]).await.unwrap();
+    let second = log.append(vec![rec(&"y".repeat(3000))]).await.unwrap();
+    assert!(segment_path(dir.path(), second.lsn).exists());
+    counters.reset();
+    let batch = log
+        .read_from(
+            StartAt::Earliest,
+            ReadLimits {
+                max_records: 1,
+                max_bytes: usize::MAX,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(offsets(&batch), vec![first.first().raw()]);
+    assert_eq!(
+        *counters.segments.lock(),
+        std::collections::BTreeSet::from([segment_path(dir.path(), first.lsn)])
+    );
+    log.close().unwrap();
+}
