@@ -1360,6 +1360,17 @@ mod forwarding_tests {
     }
 
     #[tokio::test]
+    async fn partitioned_adapter_shares_allocation_and_health_with_its_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(dir.path());
+        let inner_lock = db.inner.allocation_lock().unwrap();
+        assert!(Arc::ptr_eq(&db.allocation_lock().unwrap(), &inner_lock));
+        let before = db.write_path_health().publishes_total;
+        db.put(b"a", b"value").await.unwrap();
+        assert_eq!(db.write_path_health().publishes_total, before + 1);
+    }
+
+    #[tokio::test]
     async fn partitioned_range_feeds_and_snapshot_report_the_same_writes() {
         let dir = tempfile::tempdir().unwrap();
         let db = adapter(dir.path());

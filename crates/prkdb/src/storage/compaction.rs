@@ -815,3 +815,40 @@ pub(crate) fn run(
     );
     Ok(report)
 }
+
+#[cfg(test)]
+mod rewrite_contract_tests {
+    use super::*;
+    use prkdb_core::vfs::StdVfs;
+    use prkdb_core::wal::{WalConfig, WalOptions};
+
+    #[test]
+    fn rewrite_limits_and_throttle_account_for_each_chunk() {
+        assert_eq!(WRITE_CHUNK, 1_048_576);
+        assert_eq!(BATCH_BYTES, 268_435_456);
+        let mut throttle = Throttle::new(Some(1));
+        // Cancellation ends pacing immediately, but cannot erase work.
+        throttle.charge(23, &|| true);
+        throttle.charge(42, &|| true);
+        assert_eq!(throttle.bytes, 65);
+    }
+
+    #[test]
+    fn rewrite_path_and_stop_marker_are_distinct_from_live_data_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = WalOptions::from_config(&WalConfig::default());
+        let (wal, _) = Wal::open(
+            std::sync::Arc::new(StdVfs),
+            dir.path(),
+            opts,
+            1,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap();
+        let live = wal.segment_path(1);
+        assert_eq!(compact_path(&wal, 1), live.with_extension("wal.compact"));
+        wal.close().unwrap();
+        assert!(is_stop(&WalError::CompactionRefused(STOPPED.into())));
+        assert!(!is_stop(&WalError::CompactionRefused("busy".into())));
+    }
+}
