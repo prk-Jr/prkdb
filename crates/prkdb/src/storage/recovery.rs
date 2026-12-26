@@ -437,7 +437,11 @@ impl RecoveryManager {
                 output
                     .write_at(offset, &buffer[..n])
                     .map_err(|e| io(&dest, e))?;
+                #[cfg(test)]
+                let previous_offset = offset;
                 offset += n as u64;
+                #[cfg(test)]
+                assert!(offset > previous_offset, "backup copy made no progress");
             }
             output.sync_data().map_err(|e| io(&dest, e))?;
         }
@@ -501,6 +505,101 @@ mod tests {
         assert!(
             matches!(error, StorageError::Corruption(ref m) if m.contains(&segment_file_name(1))),
             "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_header_is_checked_as_soon_as_all_bytes_are_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(segment_file_name(1));
+        let active = StdVfs.create(&path).unwrap();
+        let db = manager(dir.path());
+        active
+            .write_at(0, &[0; SEGMENT_HEADER_LEN as usize - 1])
+            .unwrap();
+        db.check_health()
+            .await
+            .expect("a partial header may still be in flight");
+        active.write_at(SEGMENT_HEADER_LEN - 1, &[0]).unwrap();
+        let err = db
+            .check_health()
+            .await
+            .expect_err("a complete header must have valid magic");
+        assert!(
+            matches!(err, StorageError::Corruption(ref m) if m.contains("bad segment magic")),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn backup_copies_the_final_partial_chunk_exactly() {
+        use crate::storage::format::{ensure_format, Kind};
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        ensure_format(&StdVfs, &src, Kind::Kv).unwrap();
+        let name = segment_file_name(1);
+        let path = src.join(&name);
+        let file = StdVfs.create(&path).unwrap();
+        write_segment_header(&*file, 1).unwrap();
+        drop(file);
+
+        // Use a separate file so the WAL stays valid. A single trailing byte
+        // distinguishes an incomplete copy from writing the full buffer twice.
+        let mut data = vec![0xAB; 64 * 1024];
+        data.push(0xCD);
+        std::fs::write(src.join("sidecar"), &data).unwrap();
+        manager(&src).create_backup(dst.clone()).await.unwrap();
+        let copied = std::fs::read(dst.join("sidecar")).unwrap();
+        assert_eq!(copied.len(), data.len());
+        assert!(copied == data, "backup changed the file contents");
+        assert_eq!(
+            std::fs::read(dst.join(name)).unwrap(),
+            std::fs::read(path).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_replays_only_frames_after_the_older_checkpoint() {
+        use crate::storage::WalStorageAdapter;
+        use prkdb_core::wal::WalConfig;
+        use prkdb_types::storage::StorageAdapter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = || WalConfig {
+            log_dir: dir.path().to_owned(),
+            ..WalConfig::test_config()
+        };
+        let db = WalStorageAdapter::new(cfg()).unwrap();
+        db.put(b"first", b"covered").await.unwrap();
+        db.save_checkpoint_async().await.unwrap();
+        db.put(b"last", b"tail").await.unwrap();
+        drop(db);
+
+        // A checksum-valid newer checkpoint fails only after the WAL has opened.
+        // Stage it elsewhere so normal checkpoint cleanup keeps the older one.
+        let other = tempfile::tempdir().unwrap();
+        let ahead = checkpoint::write_checkpoint(&StdVfs, other.path(), 3, &[]).unwrap();
+        std::fs::copy(
+            &ahead,
+            checkpoint::checkpoint_dir(dir.path()).join(ahead.file_name().unwrap()),
+        )
+        .unwrap();
+
+        let db = WalStorageAdapter::new(cfg()).unwrap();
+        let stats = db.last_recovery();
+        assert_eq!(stats.rejected_checkpoints.len(), 1, "{stats:?}");
+        assert!(stats.rejected_checkpoints[0].contains("beyond the log"));
+        assert_eq!(stats.checkpoint_lsn, Some(1));
+        assert_eq!(stats.frames_scanned, 2);
+        assert_eq!(stats.frames_replayed, 1);
+        assert_eq!(
+            db.get(b"first").await.unwrap().as_deref(),
+            Some(&b"covered"[..])
+        );
+        assert_eq!(
+            db.get(b"last").await.unwrap().as_deref(),
+            Some(&b"tail"[..])
         );
     }
 }
