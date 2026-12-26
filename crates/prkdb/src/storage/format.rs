@@ -624,6 +624,20 @@ mod tests {
     }
 
     #[test]
+    fn marker_size_limit_includes_the_last_allowed_byte() {
+        let marker = FormatMarker::current_for(Kind::Kv);
+        let mut bytes = marker.encode().into_bytes();
+        bytes.resize(4096, b' ');
+        assert_eq!(read_marker_bytes(&bytes).unwrap(), Some(marker));
+        // One more space is valid syntax but exceeds the file limit.
+        bytes.push(b' ');
+        assert!(matches!(
+            read_marker_bytes(&bytes),
+            Err(StorageError::Corruption(message)) if message.contains("4097 bytes")
+        ));
+    }
+
+    #[test]
     fn a_stream_marker_ends_with_a_checksum_of_everything_before_it() {
         let text = FormatMarker::current_for(Kind::Stream).encode();
         let (body, last) = text
