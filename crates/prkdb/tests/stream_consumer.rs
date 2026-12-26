@@ -243,6 +243,14 @@ async fn automatic_commit_cannot_block_a_live_retention_reset() {
     assert_eq!(c.committed(0).await.unwrap(), None);
     let next = log.append(vec![record]).await.unwrap().first();
     assert_eq!(log.apply_retention().unwrap().earliest_after, next);
+    // Only automatic commits may skip a stale delivery during a reset.
+    let stale = c.position(0).unwrap();
+    assert!(matches!(
+        c.commit().await,
+        Err(StorageError::OffsetOutOfRange { requested, floor, .. })
+            if requested == stale.raw() && floor == next.raw()
+    ));
+    assert_eq!(c.committed(0).await.unwrap(), None);
     assert_eq!(c.poll(Duration::ZERO).await.unwrap()[0].1.offset, next);
 }
 

@@ -103,4 +103,57 @@ mod tests {
         assert_eq!(index.timestamp(1000, 1, 1), Some(1));
         assert_eq!(index.timestamp(1500, 1, 2), Some(1));
     }
+
+    #[test]
+    fn sparse_seek_samples_at_64_kib_from_the_last_sample() {
+        let mut index = SparseIndex::default();
+        let loc = |lsn, offset| RecordLoc {
+            lsn,
+            segment: 1,
+            offset,
+            payload_len: 10,
+        };
+        let first = loc(1, 16);
+        index.insert(first, 10);
+        index.insert(loc(2, 16 + 65_535), 20);
+        assert_eq!(index.seek(0), None);
+        assert_eq!(index.seek(1), Some(first));
+        assert_eq!(index.seek(2), Some(first));
+
+        // Use a fresh index to test a frame exactly at the stride.
+        let mut exact = SparseIndex::default();
+        exact.insert(first, 10);
+        let second = loc(2, 16 + 65_536);
+        exact.insert(second, 20);
+        exact.insert(loc(3, 16 + 65_536 + 64), 30);
+        assert_eq!(exact.seek(2), Some(second));
+        assert_eq!(exact.seek(3), Some(second));
+    }
+
+    #[test]
+    fn sparse_retention_keeps_the_floor_and_uses_unsampled_times() {
+        let mut index = SparseIndex::default();
+        let loc = |segment, lsn, offset| RecordLoc {
+            lsn,
+            segment,
+            offset,
+            payload_len: 10,
+        };
+        index.insert(loc(1, 1, 16), 12);
+        index.insert(loc(1, 2, 80), -8);
+        index.insert(loc(1, 3, 144), 40);
+        index.insert(loc(4, 4, 16), 60);
+        assert_eq!(index.min_time(1), Some(-8));
+        assert_eq!(index.max_time(1), Some(40));
+        assert_eq!(index.timestamp(40, 1, 3), Some(1));
+        assert_eq!(index.timestamp(60, 4, 4), Some(4));
+        assert_eq!(index.timestamp(60, 4, 3), None);
+        index.remove_before(4);
+        assert_eq!(index.seek(3), None);
+        assert_eq!(index.min_time(1), None);
+        assert_eq!(index.max_time(1), None);
+        assert_eq!(index.seek(4), Some(loc(4, 4, 16)));
+        assert_eq!(index.min_time(4), Some(60));
+        assert_eq!(index.max_time(4), Some(60));
+    }
 }
