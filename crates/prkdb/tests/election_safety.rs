@@ -45,12 +45,28 @@ struct Observations {
 impl Observations {
     fn record(&mut self, leaders: Vec<(u64, u64)>) {
         self.samples += 1;
+        self.remember(leaders);
+    }
+
+    fn remember(&mut self, leaders: Vec<(u64, u64)>) {
         for (node, term) in leaders {
             let entry = self.leaders_by_term.entry(term).or_default();
             if !entry.contains(&node) {
                 entry.push(node);
             }
         }
+    }
+
+    #[cfg(feature = "chaos")]
+    fn select_leader(&mut self, leaders: Vec<(u64, u64)>, eligible: &[u64]) -> Option<u64> {
+        let selected = leaders
+            .iter()
+            .map(|&(id, _)| id)
+            .find(|id| eligible.contains(id));
+        // Keep the whole sample, including the isolated node. Direct
+        // observations must not satisfy the independent watcher check.
+        self.remember(leaders);
+        selected
     }
 
     /// Terms in which more than one distinct node claimed leadership.
@@ -175,13 +191,27 @@ async fn election_safety_holds_when_the_leader_is_lost() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn election_safety_holds_across_a_partition_and_heal() {
     let cluster = Arc::new(InProcessCluster::new(3).await.expect("cluster starts"));
-    let old_leader = cluster
-        .await_leader(Duration::from_secs(15))
-        .await
-        .expect("initial leader");
-
     let stop = Arc::new(AtomicBool::new(false));
     let seen = Arc::new(Mutex::new(Observations::default()));
+
+    // Use the same deadline and cadence as await_leader, retaining the
+    // exact term that justified the partition even if watch starts late.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let old_leader = loop {
+        let leaders = cluster.leaders_by_term().await;
+        if let Some(id) = seen
+            .lock()
+            .expect("observations mutex")
+            .select_leader(leaders, cluster.node_ids())
+        {
+            break id;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no initial leader within 15s"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
     let watcher = watch(cluster.clone(), stop.clone(), seen.clone());
 
     // Isolate the leader, so the majority is forced into a new term.
@@ -196,7 +226,12 @@ async fn election_safety_holds_across_a_partition_and_heal() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let mut elected = false;
     while tokio::time::Instant::now() < deadline {
-        if let Some(id) = cluster.leader_among(&majority).await {
+        let leaders = cluster.leaders_by_term().await;
+        if let Some(id) = seen
+            .lock()
+            .expect("observations mutex")
+            .select_leader(leaders, &majority)
+        {
             if id != old_leader {
                 elected = true;
                 break;
@@ -226,4 +261,26 @@ async fn election_safety_holds_across_a_partition_and_heal() {
         seen.leaders_by_term
     );
     assert_no_violation(&seen);
+}
+
+#[cfg(feature = "chaos")]
+#[test]
+fn partition_observations_survive_a_late_watcher() {
+    let mut seen = Observations::default();
+    assert_eq!(seen.select_leader(vec![(1, 1)], &[1, 2, 3]), Some(1));
+    assert_eq!(seen.select_leader(vec![(2, 2)], &[2, 3]), Some(2));
+    // The background task first runs after the heal.
+    assert_eq!(seen.samples, 0);
+    seen.record(vec![(2, 2)]);
+    assert_eq!(seen.leaders_by_term.len(), 2);
+    assert_no_violation(&seen);
+}
+
+#[cfg(feature = "chaos")]
+#[test]
+fn partition_observations_keep_same_term_conflicts_outside_the_majority() {
+    let mut seen = Observations::default();
+    assert_eq!(seen.select_leader(vec![(1, 7), (2, 7)], &[2, 3]), Some(2));
+    seen.record(vec![(2, 8)]);
+    assert_eq!(seen.violations(), vec![(7, vec![1, 2])]);
 }

@@ -415,8 +415,11 @@ impl InProcessCluster {
     pub async fn leaders_by_term(&self) -> Vec<(u64, u64)> {
         let mut out = Vec::new();
         for (id, raft) in self.running() {
-            if raft.get_state().await == RaftState::Leader {
-                out.push((id, raft.current_term().await));
+            // Term and role have separate locks. A demotion between two
+            // reads must not assign the old leadership to a newer term.
+            let term = raft.current_term().await;
+            if raft.get_state().await == RaftState::Leader && raft.current_term().await == term {
+                out.push((id, term));
             }
         }
         out
