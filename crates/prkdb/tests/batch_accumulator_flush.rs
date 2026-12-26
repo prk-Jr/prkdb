@@ -123,3 +123,93 @@ async fn flush_counts_each_rejected_key_and_reports_the_first_error() {
     );
     assert!(handle.get(&CheckedId(1)).await.unwrap().is_some());
 }
+
+#[derive(Clone, Default)]
+struct Observed(std::sync::Arc<std::sync::Mutex<Vec<u64>>>);
+
+#[async_trait::async_trait]
+impl prkdb::compute::ComputeHandler<CheckedItem, PrkDb> for Observed {
+    async fn on_put(
+        &self,
+        item: &CheckedItem,
+        _: &prkdb::compute::Context<PrkDb>,
+    ) -> Result<(), prkdb_types::error::ComputeError> {
+        self.0.lock().unwrap().push(item.id.0);
+        Ok(())
+    }
+
+    async fn on_delete(
+        &self,
+        id: &CheckedId,
+        _: &prkdb::compute::Context<PrkDb>,
+    ) -> Result<(), prkdb_types::error::ComputeError> {
+        self.0.lock().unwrap().push(id.0);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn batch_effects_only_include_successful_writes() {
+    use prkdb::outbox::{OutboxEnvelope, OutboxRecord};
+    use prkdb_types::collection::ChangeEvent;
+    let observed = Observed::default();
+    let db = PrkDb::builder()
+        .with_compute_handler::<CheckedItem, _>(observed.clone())
+        .build()
+        .unwrap();
+    let handle = db.collection::<CheckedItem>();
+    let mut events = handle.watch();
+    let results = handle
+        .put_batch([2, 0, 1].map(|v| CheckedItem { id: CheckedId(v) }).to_vec())
+        .await
+        .unwrap();
+    assert!(matches!(results.as_slice(), [Ok(()), Err(_), Ok(())]));
+    let ChangeEvent::PutBatch(items) = events.try_recv().unwrap() else {
+        panic!("missing batch notification")
+    };
+    let ids = |rows: &[CheckedItem]| rows.iter().map(|item| item.id.0).collect::<Vec<_>>();
+    assert_eq!(ids(&items), vec![2, 1]);
+    let outbox = db.storage().outbox_list().await.unwrap();
+    assert_eq!(outbox.len(), 1);
+    let (env, _) =
+        prkdb_types::codec::decode_serde::<OutboxEnvelope<CheckedItem>>(&outbox[0].1).unwrap();
+    let OutboxRecord::PutBatch(rows) = env.event else {
+        panic!("missing outbox batch")
+    };
+    assert_eq!(ids(&rows), vec![2, 1]);
+    assert_eq!(*observed.0.lock().unwrap(), vec![2, 1]);
+    assert_eq!(db.metrics().puts(), 2);
+    assert_eq!(db.metrics().outbox_saved(), 2);
+
+    let deleted = handle
+        .delete_batch(vec![CheckedId(7), CheckedId(1)])
+        .await
+        .unwrap();
+    assert!(matches!(deleted.as_slice(), [Ok(()), Ok(())]));
+    let ChangeEvent::DeleteBatch(keys) = events.try_recv().unwrap() else {
+        panic!("missing delete batch")
+    };
+    assert_eq!(keys, vec![CheckedId(1)]);
+    assert_eq!(*observed.0.lock().unwrap(), vec![2, 1, 1]);
+}
+
+#[tokio::test]
+async fn empty_batch_effects_are_suppressed() {
+    let db = PrkDb::builder().build().unwrap();
+    let handle = db.collection::<CheckedItem>();
+    let mut events = handle.watch();
+    let result = handle
+        .put_batch(vec![CheckedItem { id: CheckedId(0) }])
+        .await
+        .unwrap();
+    assert!(matches!(result.as_slice(), [Err(_)]));
+    let result = handle.delete_batch(vec![CheckedId(9)]).await.unwrap();
+    assert!(matches!(result.as_slice(), [Ok(())]));
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    assert!(db.storage().outbox_list().await.unwrap().is_empty());
+    assert_eq!(db.metrics().outbox_saved(), 0);
+    assert_eq!(db.metrics().puts(), 0);
+}

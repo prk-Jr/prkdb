@@ -365,7 +365,8 @@ where
 
         let mut results = Vec::with_capacity(items.len());
         let mut storage_ops = Vec::with_capacity(items.len());
-        let mut serialized_items = Vec::with_capacity(items.len());
+        let mut accepted = Vec::with_capacity(items.len());
+        let mut sizes = Vec::with_capacity(items.len());
 
         let coll = self
             .db
@@ -374,7 +375,7 @@ where
             .await?;
 
         // Phase 1: Serialize all items in batch (reduces overhead)
-        for item in &items {
+        for item in items {
             let partition = self.get_partition(item.id());
             let key = match encode_record_key(self.namespace(), coll, item.id()) {
                 Ok(k) => k,
@@ -384,7 +385,7 @@ where
                 }
             };
 
-            let item_bytes = match encode_to_vec(item, config::standard()) {
+            let item_bytes = match encode_to_vec(&item, config::standard()) {
                 Ok(b) => b,
                 Err(e) => {
                     results.push(Err(StorageError::Serialization(e.to_string()).into()));
@@ -401,38 +402,30 @@ where
                     }
                 };
 
-            storage_ops.push((key.clone(), item_bytes.clone()));
-            serialized_items.push((
-                item.clone(),
-                partition,
-                item_bytes.len() + outbox_bytes.len(),
-            ));
+            sizes.push((partition, item_bytes.len() + outbox_bytes.len()));
+            storage_ops.push((key, item_bytes));
+            accepted.push(item);
             results.push(Ok(()));
         }
 
-        // Phase 2: Execute storage operations with bulk API
-        // Use put_many for better performance (single lock acquisition)
-        self.db.storage.put_many(storage_ops.clone()).await?;
+        // Keep a result for every input, but only publish successfully
+        // encoded records after the storage write succeeds.
+        if accepted.is_empty() {
+            return Ok(results);
+        }
+        self.db.storage.put_many(storage_ops).await?;
 
-        // Save outbox events with BATCH API (Phase 4 optimization: N → 1 WAL append)
-        let outbox_records: Vec<OutboxRecord<C>> = items
-            .iter()
-            .map(|item| OutboxRecord::Put(item.clone()))
-            .collect();
-        let partition = if !serialized_items.is_empty() {
-            serialized_items[0].1
-        } else {
-            None
-        };
+        let outbox_records = accepted.iter().cloned().map(OutboxRecord::Put).collect();
+        let partition = sizes[0].0;
         let stream = event_stream::<C>(partition);
         crate::outbox::outbox_save_batch(self.db.storage.as_ref(), outbox_records, &stream).await?;
 
         // Phase 3: Update metrics (batched)
-        self.db.metrics().add_puts(items.len() as u64);
-        self.db.metrics().add_outbox_saved(items.len() as u64);
+        self.db.metrics().add_puts(accepted.len() as u64);
+        self.db.metrics().add_outbox_saved(accepted.len() as u64);
 
         // Record partition metrics
-        for (_, partition, size) in &serialized_items {
+        for (partition, size) in &sizes {
             let partition_id = partition.unwrap_or(0);
             self.db
                 .metrics()
@@ -441,7 +434,7 @@ where
 
         // Phase 4: Run compute handlers (still per-item for correctness)
         if let Some(handlers) = self.db.compute_handlers.get(&TypeId::of::<C>()) {
-            for item in &items {
+            for item in &accepted {
                 let item_arc = Arc::new(item.clone());
                 let mut futures_vec = Vec::new();
                 for handler_any in handlers.iter() {
@@ -470,7 +463,7 @@ where
                     clippy::let_underscore_must_use,
                     reason = "Broadcast is optional when there are no live subscribers"
                 )]
-                let _ = sender.send(ChangeEvent::PutBatch(items));
+                let _ = sender.send(ChangeEvent::PutBatch(accepted));
             }
         }
 
@@ -546,6 +539,10 @@ where
 
             delete_ops.push((key, id.clone()));
             results.push(Ok(()));
+        }
+
+        if delete_ops.is_empty() {
+            return Ok(results);
         }
 
         // Phase 2: Execute delete operations with bulk API
