@@ -488,6 +488,22 @@ mod tests {
         }
     }
 
+    // A storage read can also reject expired entries via persisted metadata.
+    // Exercise the in-memory decision independently of that fallback.
+    #[test]
+    fn expiration_index_tracks_the_current_deadline() {
+        let mut index = TtlIndex::new();
+        assert!(!index.is_expired(b"key", 10));
+        index.set(b"key".to_vec(), 10);
+        assert!(!index.is_expired(b"key", 9));
+        assert!(index.is_expired(b"key", 10));
+        index.set(b"key".to_vec(), 20);
+        assert!(!index.is_expired(b"key", 10));
+        assert!(index.is_expired(b"key", 21));
+        index.remove(b"key");
+        assert!(!index.is_expired(b"key", 21));
+    }
+
     const T0: u64 = 1_700_000_000_000;
 
     #[tokio::test(flavor = "multi_thread")]
