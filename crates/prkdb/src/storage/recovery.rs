@@ -425,6 +425,11 @@ impl RecoveryManager {
             let mut offset = 0;
             while offset < len {
                 let size = (len - offset).min(buffer.len() as u64) as usize;
+                #[cfg(test)]
+                assert!(
+                    offset + size as u64 <= len,
+                    "backup read exceeds source length"
+                );
                 let n = input
                     .read_at(offset, &mut buffer[..size])
                     .map_err(|e| io(&path, e))?;
@@ -601,5 +606,20 @@ mod tests {
             db.get(b"last").await.unwrap().as_deref(),
             Some(&b"tail"[..])
         );
+    }
+
+    #[tokio::test]
+    async fn recover_refuses_in_place_repair_and_preserves_the_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(segment_file_name(1));
+        let contents = [0xAE; SEGMENT_HEADER_LEN as usize + 1];
+        std::fs::write(&path, contents).unwrap();
+
+        let error = manager(dir.path()).recover().await.unwrap_err();
+        assert!(
+            matches!(error, StorageError::Recovery(ref m) if m.contains("open path")),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), contents);
     }
 }
