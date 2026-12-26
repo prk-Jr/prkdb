@@ -3804,6 +3804,35 @@ mod adapter_boundary_tests {
 
     #[cfg(not(windows))]
     #[tokio::test]
+    async fn compaction_starts_another_batch_at_the_segment_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        // The final unsealed put supersedes every sealed value.
+        for i in 0..=compaction::BATCH_SEGMENTS {
+            db.put(b"key", &i.to_le_bytes()).await.unwrap();
+            db.inner.wal.roll().await.unwrap();
+        }
+        db.put(b"key", b"current").await.unwrap();
+        let mut batches = Vec::new();
+        let mut written = 0;
+        db.compact_inner(
+            &mut |step| {
+                match step {
+                    CompactionStep::CompactFileWritten { .. } => written += 1,
+                    CompactionStep::LogSynced => batches.push(std::mem::take(&mut written)),
+                    _ => {}
+                }
+                Ok(())
+            },
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(batches, [64, 1]);
+        assert_eq!(db.get(b"key").await.unwrap().unwrap(), b"current");
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
     async fn compaction_cleanup_ignores_unrelated_files_and_reports_scan_failures() {
         let dir = tempfile::tempdir().unwrap();
         let db = adapter(&dir);
