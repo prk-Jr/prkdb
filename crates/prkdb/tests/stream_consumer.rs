@@ -440,3 +440,48 @@ async fn explicit_partial_commit_keeps_session_and_supersedes_auto_commit() {
         .session
         .is_some());
 }
+
+#[tokio::test]
+async fn seek_validates_inclusive_bounds_and_preserves_state_on_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("events");
+    let stream = Arc::new(
+        PartitionedStream::open(&root, 1, StreamConfig::new(&root))
+            .await
+            .unwrap(),
+    );
+    let log = stream.partition(0).unwrap();
+    let batch = log.append(vec![rec(3), rec(4)]).await.unwrap();
+    let floor = log.earliest();
+    let end = log.next_offset();
+    assert!(floor.raw() > 0 && floor < batch.last() && batch.last() < end);
+
+    let mut c = consumer(&stream, config()).await;
+    assert_eq!(c.position(0), None);
+    assert_eq!(c.committed(0).await.unwrap(), None);
+    for offset in [end, floor] {
+        c.seek(0, StartAt::Offset(offset)).unwrap();
+        assert_eq!(c.position(0), Some(offset));
+    }
+
+    // Poll one record so a rejected seek must also preserve the pending commit.
+    assert_eq!(
+        c.poll(Duration::ZERO).await.unwrap()[0].1.offset,
+        batch.first()
+    );
+    for raw in [floor.raw() - 1, end.raw() + 1] {
+        let err = c
+            .seek(0, StartAt::Offset(EventSeq::from_raw(raw)))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StorageError::OffsetOutOfRange { requested, floor: lo, end: hi }
+                if (requested, lo, hi) == (raw, floor.raw(), end.raw())
+        ));
+        assert_eq!(c.position(0), Some(batch.last()));
+    }
+    c.commit().await.unwrap();
+    c.seek(0, StartAt::Latest).unwrap();
+    assert_eq!(c.position(0), Some(end));
+    assert_eq!(c.committed(0).await.unwrap(), Some(batch.last()));
+}
