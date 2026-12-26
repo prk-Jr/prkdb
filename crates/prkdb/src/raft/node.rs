@@ -700,6 +700,15 @@ impl RaftNode {
         Err(RaftError::Timeout)
     }
 
+    // A failed directory sync can follow a successful rename, in which
+    // case the temporary name is already gone.
+    fn cleanup_snapshot_temp(path: &std::path::Path) -> std::io::Result<()> {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
     /// Persist the existing tuple format before advertising the new boundary.
     async fn save_snapshot(
         &self,
@@ -727,10 +736,8 @@ impl RaftNode {
                 StdVfs.sync_dir(&dir)
             })();
             if let Err(error) = result {
-                if let Err(cleanup) = std::fs::remove_file(&tmp) {
-                    if cleanup.kind() != std::io::ErrorKind::NotFound {
-                        tracing::warn!("Failed to clean up snapshot: {cleanup}");
-                    }
+                if let Err(cleanup) = Self::cleanup_snapshot_temp(&tmp) {
+                    tracing::warn!("Failed to clean up snapshot: {cleanup}");
                 }
                 return Err(failure(error.to_string()));
             }
@@ -786,8 +793,9 @@ impl RaftNode {
         *snapshot_term = term;
         *snapshot_data = Some(data);
         let keep_from = index.saturating_sub(KEEP) + 1;
-        if keep_from > *start {
-            log.drain(..(keep_from - *start) as usize);
+        let count = keep_from.saturating_sub(*start);
+        if count != 0 {
+            log.drain(..count as usize);
             *start = keep_from;
         }
         Ok(())
@@ -2703,6 +2711,33 @@ mod tests {
         *node.last_applied.write().await = 10100;
         *node.commit_index.write().await = 10100;
         (node, temp)
+    }
+
+    #[test]
+    fn snapshot_cleanup_ignores_only_missing_files() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("snapshot.tmp");
+        std::fs::write(&path, b"partial").unwrap();
+        RaftNode::cleanup_snapshot_temp(&path).unwrap();
+        assert!(!path.try_exists().unwrap());
+        RaftNode::cleanup_snapshot_temp(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let error = RaftNode::cleanup_snapshot_temp(&path).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(path.is_dir());
+    }
+
+    #[tokio::test]
+    async fn compaction_respects_an_existing_retained_prefix() {
+        for (applied, first) in [(101, 101), (199, 101), (200, 101), (201, 102)] {
+            let (node, _temp) = compactable_node().await;
+            *node.last_applied.write().await = applied;
+            node.compact_log().await.unwrap();
+            assert_eq!(*node.snapshot_index.read().await, applied);
+            assert_eq!(*node.log_start_index.read().await, first);
+            let log = node.log.read().await;
+            assert!(log.iter().map(|entry| entry.index).eq(first..=10100));
+        }
     }
 
     #[tokio::test]
