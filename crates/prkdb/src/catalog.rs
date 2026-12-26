@@ -594,6 +594,50 @@ mod tests {
         assert_eq!(store.reads.load(Ordering::Relaxed), 0);
     }
 
+    #[tokio::test]
+    async fn typed_reopen_warns_only_for_a_different_recorded_type() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::prelude::*;
+        struct Warnings(Arc<AtomicUsize>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().level() == &tracing::Level::WARN
+                    && event.metadata().target() == "prkdb::catalog"
+                {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(Warnings(warnings.clone()));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let storage = Arc::new(InMemoryAdapter::new());
+        let original = Catalog::new(storage.clone(), vec![]);
+        let ty = CollectionType {
+            id: TypeId::of::<u64>(),
+            name: "current::Orders",
+            encoding: ValueEncoding::Json,
+        };
+        // Simulate immutable forward records from before this process opened.
+        for (name, recorded, expected) in [
+            ("untyped", "", 0),
+            ("same", ty.name, 0),
+            ("moved", "old::Orders", 1),
+        ] {
+            let id = original
+                .allocate(name, recorded, ty.encoding)
+                .await
+                .unwrap();
+            let reopened = Catalog::new(storage.clone(), vec![]);
+            assert_eq!(reopened.id_for_type(ty, name).await.unwrap(), id);
+            assert_eq!(warnings.swap(0, Ordering::Relaxed), expected, "{name}");
+        }
+    }
+
     #[test]
     fn names_are_validated() {
         for ok in ["a", "users", "user_profile", "v2_items", &"a".repeat(64)] {

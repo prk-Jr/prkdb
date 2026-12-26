@@ -102,3 +102,62 @@ fn compact_deletes_fit_without_growing_the_operation_vector() {
         "largest request was {peak} bytes"
     );
 }
+
+#[test]
+fn truncated_single_operations_validate_fields_before_allocating_them() {
+    use prkdb_core::serialization::zerocopy::ZeroCopyLogHeader;
+    use prkdb_core::wal::log_record::{LogOperation, LogRecord};
+    use zerocopy::AsBytes;
+
+    // Include the exact upper edge of the small-record claim tier. Leave
+    // the field length intact and truncate the final byte in a valid frame.
+    for put in [true, false] {
+        for len in [4096, 131072] {
+            let prefix = if len > 65535 { 5 } else { 3 };
+            let field = vec![9; len + 1 - prefix - if put { 3 } else { 2 }];
+            let operation = if put {
+                LogOperation::Put {
+                    collection: String::new(),
+                    id: vec![],
+                    data: field,
+                }
+            } else {
+                LogOperation::Delete {
+                    collection: String::new(),
+                    id: field,
+                }
+            };
+            let mut payload =
+                bincode::encode_to_vec(operation, bincode::config::standard()).unwrap();
+            assert_eq!(payload.len(), len + 1);
+            payload.pop();
+            let header = ZeroCopyLogHeader {
+                offset: 1,
+                timestamp: 0,
+                checksum: crc32fast::hash(&payload),
+                payload_len: len as u32,
+                compression_type: 0,
+                _padding: [0; 7],
+            };
+            let bytes = [header.as_bytes(), &payload].concat();
+            PEAK.set(0);
+            let result = LogRecord::deserialize(&bytes);
+            let peak = PEAK.get();
+            assert!(result.is_err(), "put={put} len={len}");
+            assert!(peak < 1024, "put={put} len={len} reserved {peak} bytes");
+        }
+    }
+}
+
+#[test]
+fn large_single_writes_keep_the_scaled_claim_limit() {
+    use prkdb_core::wal::log_record::{LogOperation, LogRecord};
+    let bytes = LogRecord::new(LogOperation::Put {
+        collection: String::new(),
+        id: vec![1],
+        data: vec![2; 1 << 20],
+    })
+    .serialize();
+    let record = LogRecord::deserialize(&bytes).unwrap();
+    assert_eq!(record.serialize(), bytes);
+}
