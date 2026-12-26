@@ -242,4 +242,50 @@ mod tests {
         assert_eq!(k1, b"key1");
         assert_eq!(v1, large_val);
     }
+
+    // Stop at the first payload request. A truncated input alone would also
+    // return an error if the decoder skipped its size check.
+    #[derive(Clone, Default)]
+    struct PayloadProbe(std::rc::Rc<std::cell::Cell<bool>>);
+
+    impl Read for PayloadProbe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            self.0.set(true);
+            Err(std::io::Error::other("payload requested"))
+        }
+    }
+
+    #[test]
+    fn snapshot_header_limit_is_inclusive_and_checked_before_reading() {
+        let limit = MAX_HEADER_BYTES as u32;
+        for (len, allowed) in [(limit - 1, true), (limit, true), (limit + 1, false)] {
+            let payload = PayloadProbe::default();
+            let source = std::io::Cursor::new(len.to_le_bytes()).chain(payload.clone());
+            let result = SnapshotReader::from_reader(source);
+            assert_eq!(payload.0.get(), allowed, "header length {len}");
+            if allowed {
+                assert!(matches!(result, Err(StorageError::BackendError(_))));
+            } else {
+                assert!(matches!(result, Err(StorageError::Corruption(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_entry_limit_is_inclusive_and_checked_before_reading() {
+        let limit = MAX_RECORD_BYTES as u32;
+        for (len, allowed) in [(limit - 1, true), (limit, true), (limit + 1, false)] {
+            let mut payload = PayloadProbe::default();
+            let result = read_prefixed(&mut payload, len);
+            assert_eq!(payload.0.get(), allowed, "entry length {len}");
+            if allowed {
+                assert!(matches!(result, Err(StorageError::BackendError(_))));
+            } else {
+                assert!(matches!(result, Err(StorageError::Corruption(_))));
+            }
+        }
+    }
 }
