@@ -118,6 +118,8 @@ Sources: **A** = 2026-09-23 correctness audit (A#n), **R** = 2026-09-07 senior r
 | KEY-09 | MED | Stream key routing used Rust byte-slice Hash through the KV partitioner, including a platform-sized length prefix. Raw-byte SeaHash and literal vectors make stream routing independent of Hash framing; STREAM version 2 distinguishes the final routing contract and refuses experimental v1 without remapping. KV routing is unchanged. | `stream_log/partitioned.rs`, `stream_log/manifest.rs` (stream-format review of b107521) | Verified (RED/GREEN, append/reopen vectors) | 2 |
 | KEY-05 | MED | The collection catalog (KEY-01) is per node and not replicated, so on multi-raft the name-addressed record API (HTTP server, CLI `PutRecord`) keeps raw `name:id` keys: multi-raft collections bypass the key codec, typed APIs (which write to the node-local meta storage) and name-addressed writes (Raft partitions) see different records, and allocating ids per node would give one collection different ids on different nodes. Found in the Task 2.12 review. | `db.rs:652-668` (`collection_record_key`), `raft/grpc_service.rs:310` (`put_record`) | Verified | 4 |
 | KEY-13 | MED | Cursor queries added one to the page size. At `usize::MAX` this panics with checked arithmetic or wraps to zero without it. Compare the available key count to the limit before truncation. | `indexed_storage.rs:5615` at 8bf6f59 | Reproduced with checked arithmetic | 2 |
+| KEY-14 | HIGH | Ordinary inserts bypassed the ordered tree used for ranges, prefixes and pages. Text search and reopen also read different maps. Use one ordered index per collection and omit the closing JSON quote for prefix matching. KEY-02 remains separate. | `indexed_storage.rs:4211,4323,4367,5377,5640,6946` at a728802 | Reproduced on five read paths | 2 |
+| KEY-15 | MED | Dropping the auto-sync owner closed the channel. The worker ignored closure and retained the indexes. Exit on explicit stop or sender drop. | `indexed_storage.rs:3893` at a728802 | Reproduced with a weak reference | 2 |
 
 ### 3.3 Events, outbox, consumers (EVT)
 
@@ -552,6 +554,7 @@ No unrelated refactoring.
 
 | Rev | Date | Change |
 |---|---|---|
+| 41 | 2026-12-26 | PR #107 review added KEY-14 for inconsistent query and snapshot results and KEY-15 for the auto-sync worker lifetime. |
 | 40 | 2026-12-26 | PR #107 review added KEY-13 for overflow at the maximum cursor page size. |
 | 39 | 2026-11-24 | PR #98 updated the workspace and CI to Rust 1.100.0. Historical benchmark evidence retains its original compiler version. |
 | 38 | 2026-11-18 | Record EVT-09 WebSocket subscription readiness and TST-15 aggregate-counter test race, and TST-16 concurrent WebSocket test port collision from main CI failures. |

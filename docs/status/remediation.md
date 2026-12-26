@@ -10,7 +10,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 |---|---|---|---|
 | 0 | Honesty and tracking | gate_passed | 6/6 |
 | 1 | Harness and baseline | gate_passed | 2/2 |
-| 2 | Format v2 and single-node root fixes | in_progress | 0/45 |
+| 2 | Format v2 and single-node root fixes | in_progress | 0/47 |
 | 3 | Semantics | not_started | 0/9 |
 | 4 | Raft | not_started | 0/15 |
 | 5 | Documentation and release | not_started | 0/9 |
@@ -36,6 +36,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | KEY-01 | high | 2 | fixed | Primary keys not namespaced by collection; different types can overwrite each other |
 | KEY-02 | high | 2 | open | upsert removes the new record's index entries instead of the old; unique index unenforced |
 | KEY-03 | high | 2 | fixed | AHasher::default() is randomly seeded per process; a key's partition changes after restart |
+| KEY-14 | high | 2 | fixed | Indexed reads and snapshots use different postings from ordinary writes |
 | REL-01 | high | 5 | open | prkdb-client path dep has no version; dry-run failures suppressed; validate_all.sh reports success on failure |
 | RFT-05 | high | 4 | open | Commit waiters keyed by index only; not failed on step-down, so a deposed leader's client can see another leader's entry |
 | RFT-06 | high | 4 | open | ReadIndex heartbeat sends prev_log_index:0 with leader_commit; no no-op on election lets a linearizable read miss an acked write |
@@ -71,6 +72,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | KEY-05 | medium | 4 | open | Multi-raft collection catalog is node-local; name-addressed records on multi-raft use raw name:id keys |
 | KEY-09 | medium | 2 | fixed | Stream key routing uses platform-sized Rust Hash framing |
 | KEY-13 | medium | 2 | fixed | Maximum cursor page size overflows and loses matching records |
+| KEY-15 | medium | 2 | fixed | Auto-sync retains the index and loops after the owner drops |
 | RFT-08 | medium | 4 | open | RPC client never sends x-prkdb-cluster-secret; mTLS mode configures no server TLS, so cluster cannot elect |
 | RFT-09 | medium | 4 | open | a_committed_write_replicates_to_every_node failed the unmutated baseline in CI run 34021601202 |
 | STO-03 | medium | 2 | fixed | WAL append outside publish_barrier can leave the live index pointing at a stale offset |
