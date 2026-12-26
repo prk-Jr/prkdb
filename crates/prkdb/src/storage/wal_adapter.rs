@@ -3717,6 +3717,8 @@ mod adapter_boundary_tests {
     struct MovingFs(ReadHook, Arc<RewriteProbe>);
     #[derive(Default)]
     struct RewriteProbe {
+        fail_after_rename: AtomicBool,
+        renamed: AtomicBool,
         payload_written: AtomicBool,
         synced: AtomicBool,
     }
@@ -3769,7 +3771,11 @@ mod adapter_boundary_tests {
             )))
         }
         fn rename(&self, a: &Path, b: &Path) -> std::io::Result<()> {
-            StdVfs.rename(a, b)
+            StdVfs.rename(a, b)?;
+            if a.extension().is_some_and(|ext| ext == "compact") {
+                self.1.renamed.store(true, Ordering::Release);
+            }
+            Ok(())
         }
         fn remove(&self, p: &Path) -> std::io::Result<()> {
             StdVfs.remove(p)
@@ -3784,11 +3790,114 @@ mod adapter_boundary_tests {
             StdVfs.exists(p)
         }
         fn sync_dir(&self, d: &Path) -> std::io::Result<()> {
+            if self.1.renamed.load(Ordering::Acquire)
+                && self.1.fail_after_rename.swap(false, Ordering::AcqRel)
+            {
+                return Err(std::io::Error::other("rewrite directory sync"));
+            }
             StdVfs.sync_dir(d)
         }
         fn lock_exclusive(&self, p: &Path) -> std::io::Result<Box<dyn LockGuard>> {
             StdVfs.lock_exclusive(p)
         }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn compaction_cleanup_ignores_unrelated_files_and_reports_scan_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        let scratch = dir.path().join("old.wal.compact");
+        let unrelated = dir.path().join("keep.compact");
+        std::fs::write(&scratch, b"discard").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+        let mut steps = Vec::new();
+        db.compact_inner(
+            &mut |s| {
+                steps.push(s);
+                Ok(())
+            },
+            &|| false,
+        )
+        .unwrap();
+        assert!(!scratch.exists());
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"keep");
+        assert!(steps.is_empty(), "no rewrite should publish a checkpoint");
+
+        obsolete_segment(&db).await;
+        let stopped = db.compact_inner(&mut |_| Ok(()), &|| true).unwrap();
+        assert!(stopped.stopped_early);
+        let first = db.inner.wal.sealed_segments().unwrap()[0].first_lsn;
+        let file = db.inner.wal.segment_path(first);
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .write_all(&[0; 8])
+            .unwrap();
+        assert!(db.compact_blocking().is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn compaction_syncs_only_when_the_replacement_needs_it() {
+        for flush in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = StorageConfig::new(dir.path().to_owned());
+            config.wal.sync_mode = prkdb_core::wal::SyncMode::Fast;
+            // Keep periodic syncing out of this fixture so the test controls
+            // whether the replacement is durable when compaction starts.
+            config.wal.sync_interval_ms = 60_000;
+            let db = WalStorageAdapter::new_with_config(config).unwrap();
+            obsolete_segment(&db).await;
+            if flush {
+                db.flush().await.unwrap();
+            }
+            let wal = &db.inner.wal;
+            let needed = wal.acked_lsn();
+            assert_eq!(wal.durable_lsn() == needed, flush);
+            let report = db
+                .compact_inner(
+                    &mut |step| {
+                        if step == CompactionStep::LogSynced {
+                            assert_eq!(wal.durable_lsn(), needed);
+                        }
+                        Ok(())
+                    },
+                    &|| false,
+                )
+                .unwrap();
+            assert_eq!(report.log_syncs, if flush { 0 } else { 1 });
+            assert_eq!(report.segments_rewritten, 1);
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn replacement_sync_failure_still_relocates_the_surviving_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = Arc::new(MovingFs::default());
+        let db =
+            WalStorageAdapter::open_with_vfs(StorageConfig::new(dir.path().to_owned()), fs.clone())
+                .unwrap();
+        db.put(b"k", &[7; 256]).await.unwrap();
+        db.put(b"survivor", b"value").await.unwrap();
+        db.inner.wal.roll().await.unwrap();
+        db.put(b"k", b"new").await.unwrap();
+        let location = || *db.inner.index.pin().get(&b"survivor"[..]).unwrap();
+        let before = location();
+        fs.1.fail_after_rename.store(true, Ordering::Release);
+        let error = db.compact_blocking().unwrap_err();
+        assert!(
+            error.to_string().contains("rewrite directory sync"),
+            "{error}"
+        );
+        let after = location();
+        assert_eq!(after.lsn, before.lsn);
+        assert!(after.offset < before.offset);
+        db.inner.cache.clear().await;
+        assert_eq!(db.get(b"survivor").await.unwrap().unwrap(), b"value");
     }
 
     #[tokio::test]
