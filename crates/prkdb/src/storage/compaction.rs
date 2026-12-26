@@ -667,9 +667,15 @@ pub(crate) fn run(
                 }
             };
             batch_bytes += plan.new_len;
+            pending.rewrites.push((i, plan, path.clone()));
+            // Cancellation may arrive while the last frame is throttled or
+            // written. Pending will unlink this unpublished scratch file.
+            if (ctx.stop)() {
+                drop(file);
+                return stopped(report, &lengths);
+            }
             let synced = file.sync_data();
             drop(file);
-            pending.rewrites.push((i, plan, path.clone()));
             synced.map_err(|e| io_err(&path, e))?;
             step(
                 hook,

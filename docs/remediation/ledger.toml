@@ -1294,3 +1294,18 @@ sources = ["pr-107-review-a728802"]
 evidence = ["crates/prkdb/src/indexed_storage.rs:3810"]
 regression_tests = ["test:crates/prkdb/src/indexed_storage.rs::dropping_auto_sync_releases_the_collection_indexes"]
 changes = ["b99497f2eca44122987e9cb68d0abb34e82dc4a8"]
+
+[[finding]]
+id = "STO-26"
+title = "Last WAL drop can wait for queued compaction and sync abandoned scratch data"
+area = "storage"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["pr-107-review-d97c0fc"]
+evidence = ["crates/prkdb/src/storage/wal_adapter.rs:1553", "crates/prkdb/src/storage/compaction.rs:671"]
+regression_tests = [
+    "test:crates/prkdb/src/storage/wal_adapter.rs::queued_compaction_cannot_pin_the_directory_or_block_last_drop",
+    "test:crates/prkdb/src/storage/wal_adapter.rs::cancellation_after_the_last_write_skips_only_the_discarded_rewrite_sync",
+]
+changes = ["d2a023d0d8ffa802fd98d54390951610e473d719"]

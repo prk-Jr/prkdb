@@ -107,6 +107,7 @@ Sources: **A** = 2026-09-23 correctness audit (A#n), **R** = 2026-09-07 senior r
 | STO-22 | HIGH | Published partitions with missing markers or a wiped WAL set reopen at LSN 1, reusing offsets; extra numeric directories can be silently ignored. Preflight every partition before recovery, reject aliases/out-of-range names, and treat retained history as nonempty during interrupted creation. | `stream_log/partitioned.rs`, `tests/stream_partitions.rs` | Verified (RED/GREEN, bytes preserved) | 2 |
 | STO-23 | MED | Unknown STREAM/Records versions and a future FORMAT checksum schema are mislabeled corruption. Version-aware refusal must preserve bytes and report UnsupportedFormat; ambiguous version fields remain corruption. | `stream_log/partitioned.rs`, core `wal/records.rs`, `storage/format.rs` | Verified (RED/GREEN) | 2 |
 | STO-24 | MED | Kind-aware migration writer stamps the build's final version rather than the individual step target, breaking intermediate migration crash identity. Registry is currently empty; fix the writer contract before introducing migrations. | `storage/format.rs`, `storage/migrations.rs` | Verified (synthetic-step RED/GREEN) | 2 |
+| STO-26 | HIGH | A queued compaction pinned the adapter even when the last handle occupied the only blocking worker. Cancellation during the final write could also force a sync of an abandoned rewrite. Claim the gate on the worker and check cancellation before syncing scratch data. | `wal_adapter.rs:1536`, `compaction.rs:670` at d97c0fc | Reproduced with a saturated pool and a rewrite probe. The cause of shard 48's elapsed time remains unknown. | 2 |
 
 ### 3.2 Keys, indexes, partitioning (KEY)
 
@@ -554,6 +555,7 @@ No unrelated refactoring.
 
 | Rev | Date | Change |
 |---|---|---|
+| 42 | 2026-12-26 | PR #107 review added STO-26 for queued compaction and cancelled rewrites. |
 | 41 | 2026-12-26 | PR #107 review added KEY-14 for inconsistent query and snapshot results and KEY-15 for the auto-sync worker lifetime. |
 | 40 | 2026-12-26 | PR #107 review added KEY-13 for overflow at the maximum cursor page size. |
 | 39 | 2026-11-24 | PR #98 updated the workspace and CI to Rust 1.100.0. Historical benchmark evidence retains its original compiler version. |

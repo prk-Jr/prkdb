@@ -467,6 +467,8 @@ pub struct WalStorageAdapter {
 /// `WalStorageInner`, so the task can consult it without keeping the adapter alive.
 #[derive(Default)]
 struct BackgroundGate {
+    #[cfg(test)]
+    queued: tokio::sync::Notify,
     state: parking_lot::Mutex<GateState>,
     idle: parking_lot::Condvar,
     /// `state.closing`, for the per-frame poll in a running compaction.
@@ -495,8 +497,7 @@ impl Drop for HandleGuard {
     }
 }
 
-/// Marks a background pass finished when dropped, even if the pass never ran (its
-/// blocking task dropped unrun at runtime shutdown) or panicked.
+/// Marks a claimed pass finished when its adapter has dropped, including on unwind.
 struct PassDone(Arc<BackgroundGate>);
 
 impl Drop for PassDone {
@@ -1533,31 +1534,38 @@ impl WalStorageAdapter {
         runtime.spawn(async move {
             loop {
                 tokio::time::sleep(interval).await;
-                // Claimed under the gate's lock, before the upgrade: a handle dropping now
-                // either sees `running` and waits, or has already set `closing`.
-                {
-                    let mut state = gate.state.lock();
-                    if state.closing {
-                        return;
-                    }
-                    state.running = true;
-                }
-                let done = PassDone(gate.clone());
-                let Some(inner) = weak.upgrade() else {
+                if gate.closing.load(Ordering::Acquire) {
                     return;
-                };
-                let adapter = WalStorageAdapter {
-                    _guard: None,
-                    inner,
-                };
-                let stop_gate = gate.clone();
+                }
+                // Queued work must not pin the directory. The last handle
+                // may itself be occupying the last blocking worker.
+                let pending = weak.clone();
+                let pass_gate = gate.clone();
                 let pass = tokio::task::spawn_blocking(move || {
-                    let result = adapter
-                        .background_compaction_pass(&|| stop_gate.closing.load(Ordering::Acquire));
-                    drop(adapter);
-                    drop(done);
-                    result
+                    // Claim only on a running worker and before upgrading.
+                    // A concurrent last drop either closed the gate already
+                    // or will wait for this pass to relinquish the adapter.
+                    {
+                        let mut state = pass_gate.state.lock();
+                        if state.closing {
+                            return Ok(None);
+                        }
+                        state.running = true;
+                    }
+                    // Declare before the adapter so unwinding drops it last.
+                    let _done = PassDone(pass_gate.clone());
+                    let Some(inner) = pending.upgrade() else {
+                        return Ok(None);
+                    };
+                    let adapter = WalStorageAdapter {
+                        _guard: None,
+                        inner,
+                    };
+                    adapter
+                        .background_compaction_pass(&|| pass_gate.closing.load(Ordering::Acquire))
                 });
+                #[cfg(test)]
+                gate.queued.notify_one();
                 match pass.await {
                     Ok(Ok(Some(report))) => info!(?report, "background WAL compaction ran"),
                     Ok(Ok(None)) => {}
@@ -3400,6 +3408,50 @@ mod adapter_boundary_tests {
             .unwrap()
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn queued_compaction_cannot_pin_the_directory_or_block_last_drop() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        runtime.block_on(async {
+            let config = || StorageConfig {
+                compaction: CompactionConfig {
+                    min_interval: Duration::from_millis(1),
+                    min_wal_size_bytes: 1,
+                    ..CompactionConfig::default()
+                },
+                ..StorageConfig::new(dir.path().to_path_buf())
+            };
+            let adapter = WalStorageAdapter::new_with_config(config()).unwrap();
+            let gate = adapter._guard.as_ref().unwrap().0.clone();
+            // Only the compaction task may be queued. The sole blocking
+            // worker remains occupied until we have reopened the directory.
+            let (entered, ready) = tokio::sync::oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let worker = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                held.recv()
+            });
+            ready.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), gate.queued.notified())
+                .await
+                .unwrap();
+            // Assert before drop. A regression unwinds the channel first,
+            // releasing the worker instead of deadlocking the test.
+            assert!(!gate.state.lock().running, "a queued pass claimed the gate");
+            assert_eq!(Arc::strong_count(&adapter.inner), 1);
+            drop(adapter);
+            let reopened = WalStorageAdapter::new_with_config(config()).unwrap();
+            release.send(()).unwrap();
+            worker.await.unwrap().expect("worker release signal");
+            drop(reopened);
+        });
+    }
+
     #[test]
     fn dropping_an_unrun_compaction_pass_releases_the_gate() {
         let gate = Arc::new(BackgroundGate::default());
@@ -3662,8 +3714,13 @@ mod adapter_boundary_tests {
     use prkdb_core::vfs::{OpenMode, VfsFile};
     type ReadHook = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
     #[derive(Default)]
-    struct MovingFs(ReadHook);
-    struct MovingFile(Arc<dyn VfsFile>, ReadHook);
+    struct MovingFs(ReadHook, Arc<RewriteProbe>);
+    #[derive(Default)]
+    struct RewriteProbe {
+        payload_written: AtomicBool,
+        synced: AtomicBool,
+    }
+    struct MovingFile(Arc<dyn VfsFile>, ReadHook, Option<Arc<RewriteProbe>>);
     impl VfsFile for MovingFile {
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
             let callback = self.1.lock().unwrap().take();
@@ -3673,7 +3730,13 @@ mod adapter_boundary_tests {
             self.0.read_at(offset, buf)
         }
         fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
-            self.0.write_at(offset, buf)
+            self.0.write_at(offset, buf)?;
+            if let Some(probe) = &self.2 {
+                if offset != 0 {
+                    probe.payload_written.store(true, Ordering::Release);
+                }
+            }
+            Ok(())
         }
         fn len(&self) -> std::io::Result<u64> {
             self.0.len()
@@ -3682,15 +3745,28 @@ mod adapter_boundary_tests {
             self.0.set_len(len)
         }
         fn sync_data(&self) -> std::io::Result<()> {
+            if let Some(probe) = &self.2 {
+                probe.synced.store(true, Ordering::Release);
+            }
             self.0.sync_data()
         }
     }
     impl Vfs for MovingFs {
         fn open(&self, p: &Path, m: OpenMode) -> std::io::Result<Arc<dyn VfsFile>> {
-            Ok(Arc::new(MovingFile(StdVfs.open(p, m)?, self.0.clone())))
+            Ok(Arc::new(MovingFile(
+                StdVfs.open(p, m)?,
+                self.0.clone(),
+                None,
+            )))
         }
         fn create(&self, p: &Path) -> std::io::Result<Arc<dyn VfsFile>> {
-            Ok(Arc::new(MovingFile(StdVfs.create(p)?, self.0.clone())))
+            Ok(Arc::new(MovingFile(
+                StdVfs.create(p)?,
+                self.0.clone(),
+                p.extension()
+                    .is_some_and(|ext| ext == "compact")
+                    .then(|| self.1.clone()),
+            )))
         }
         fn rename(&self, a: &Path, b: &Path) -> std::io::Result<()> {
             StdVfs.rename(a, b)
@@ -3713,6 +3789,37 @@ mod adapter_boundary_tests {
         fn lock_exclusive(&self, p: &Path) -> std::io::Result<Box<dyn LockGuard>> {
             StdVfs.lock_exclusive(p)
         }
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_the_last_write_skips_only_the_discarded_rewrite_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = Arc::new(MovingFs::default());
+        let db =
+            WalStorageAdapter::open_with_vfs(StorageConfig::new(dir.path().to_owned()), fs.clone())
+                .unwrap();
+        obsolete_segment(&db).await;
+        let cancelled = || fs.1.payload_written.load(Ordering::Acquire);
+        let report = db.compact_inner(&mut |_| Ok(()), &cancelled).unwrap();
+        assert!(cancelled());
+        assert!(
+            !fs.1.synced.load(Ordering::Acquire),
+            "cancelled scratch file was synced"
+        );
+        assert_eq!(report.segments_rewritten, 0);
+        assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "compact")));
+        assert_eq!(db.get(b"k").await.unwrap().unwrap(), b"new");
+
+        // The same rewrite without cancellation must still sync before publication.
+        db.compact_blocking().unwrap();
+        assert!(fs.1.synced.load(Ordering::Acquire));
+        drop(db);
+        let reopened = adapter(&dir);
+        assert_eq!(reopened.get(b"k").await.unwrap().unwrap(), b"new");
     }
 
     #[tokio::test]

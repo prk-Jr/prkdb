@@ -10,7 +10,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 |---|---|---|---|
 | 0 | Honesty and tracking | gate_passed | 6/6 |
 | 1 | Harness and baseline | gate_passed | 2/2 |
-| 2 | Format v2 and single-node root fixes | in_progress | 0/47 |
+| 2 | Format v2 and single-node root fixes | in_progress | 0/48 |
 | 3 | Semantics | not_started | 0/9 |
 | 4 | Raft | not_started | 0/15 |
 | 5 | Documentation and release | not_started | 0/9 |
@@ -54,6 +54,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | STO-17 | high | 2 | fixed | The WAL accepts an empty payload and writes a 0-length frame that recovery truncates together with every later acknowledged frame |
 | STO-19 | high | 2 | fixed | WAL short reads expose fabricated bytes and recovery truncates acknowledged Durable frames |
 | STO-22 | high | 2 | fixed | Published stream partitions can be recreated at LSN 1 after identity or WAL loss, while extra numeric directories are ignored |
+| STO-26 | high | 2 | fixed | Last WAL drop can wait for queued compaction and sync abandoned scratch data |
 | TST-01 | high | 4 | open | Chaos monkey tolerates 20% of acknowledged writes missing |
 | TST-09 | high | 2 | in_progress | Perf gate async WAL and index benchmarks exclude operation work from instruction counts |
 | TST-11 | high | 2 | fixed | FaultFs::power_loss keeps the pre-crash synced baseline: a second power loss can resurrect data the first one lost |
