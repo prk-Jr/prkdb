@@ -2722,6 +2722,14 @@ mod tests {
         assert_eq!(*node.snapshot_index.read().await, 10100);
         assert_eq!(*node.snapshot_term.read().await, 7);
         assert_eq!(*node.log_start_index.read().await, 10001);
+        let retained: Vec<_> = node
+            .log
+            .read()
+            .await
+            .iter()
+            .map(|entry| entry.index)
+            .collect();
+        assert_eq!(retained, (10001..=10100).collect::<Vec<_>>());
         let bytes = std::fs::read(temp.path().join("snapshot.bin")).unwrap();
         let ((index, term, _), used) =
             prkdb_types::codec::decode_file::<(u64, u64, Vec<u8>)>(&bytes).unwrap();
@@ -2948,6 +2956,206 @@ mod tests {
             "old proposal received {outcome:?}"
         );
         assert!(detached, "waiters must be discharged on step-down");
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_without_commit_progress_does_not_wake_the_applier() {
+        let (storage, _dir) = create_test_storage();
+        let node = RaftNode::new(two_voter_config(), storage, Arc::new(MockStateMachine));
+        let wake = node.commit_notify.notified();
+        tokio::pin!(wake);
+        assert!(futures::poll!(&mut wake).is_pending());
+        assert!(node.handle_append_entries(1, 2, 0, 0, 0, vec![]).await.1);
+        assert!(futures::poll!(&mut wake).is_pending());
+        let entry = crate::raft::rpc::LogEntry {
+            term: 1,
+            index: 1,
+            data: vec![1],
+        };
+        assert!(
+            node.handle_append_entries(1, 2, 0, 0, 1, vec![entry])
+                .await
+                .1
+        );
+        assert!(futures::poll!(&mut wake).is_ready());
+    }
+
+    #[tokio::test]
+    async fn an_applied_index_alone_cannot_confirm_a_waiter() {
+        let (storage, _dir) = create_test_storage();
+        let node = RaftNode::new(two_voter_config(), storage, Arc::new(MockStateMachine));
+        *node.current_term.write().await = 2;
+        *node.last_applied.write().await = 1;
+        for (role, term) in [(RaftState::Follower, 2), (RaftState::Leader, 1)] {
+            *node.state.write().await = role;
+            let (tx, mut rx) = oneshot::channel();
+            node.register_commit_waiter(term, 1, tx).await;
+            assert!(rx.try_recv().unwrap().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_single_voter_commits_without_a_heartbeat() {
+        let (storage, _dir) = create_test_storage();
+        let node = Arc::new(RaftNode::new(
+            ClusterConfig::default(),
+            storage,
+            Arc::new(MockStateMachine),
+        ));
+        *node.current_term.write().await = 1;
+        *node.state.write().await = RaftState::Leader;
+        let rx = node.proposal_rx.lock().await.take().unwrap();
+        let writer = node.clone().run_proposal_loop(rx);
+        tokio::pin!(writer);
+        tokio::select! {
+            _ = &mut writer => panic!("writer stopped"),
+            result = node.propose(vec![1]) => { result.unwrap(); }
+        }
+        // Drive any remaining work in this batch up to the next receive.
+        assert!(futures::poll!(&mut writer).is_pending());
+        assert_eq!(node.commit_index().await, 1);
+    }
+
+    #[tokio::test]
+    async fn losing_the_term_during_persistence_rejects_the_batch() {
+        let (storage, _dir) = create_test_storage();
+        let node = Arc::new(RaftNode::new(
+            two_voter_config(),
+            storage,
+            Arc::new(MockStateMachine),
+        ));
+        *node.current_term.write().await = 1;
+        *node.state.write().await = RaftState::Leader;
+        let rx = node.proposal_rx.lock().await.take().unwrap();
+        let (reply, result) = oneshot::channel();
+        node.proposal_tx
+            .send(Proposal {
+                term: 1,
+                data: vec![1],
+                reply,
+            })
+            .await
+            .unwrap();
+        // Stall the first replication guard holding its term read lock.
+        // Tokio's fair lock queues this term change ahead of the second guard.
+        let state = node.state.write().await;
+        let writer = node.clone().run_proposal_loop(rx);
+        tokio::pin!(writer);
+        assert!(futures::poll!(&mut writer).is_pending());
+        let change = node.current_term.write();
+        tokio::pin!(change);
+        assert!(futures::poll!(&mut change).is_pending());
+        drop(state);
+        assert!(futures::poll!(&mut writer).is_pending());
+        *change.await = 2;
+        tokio::select! {
+            _ = &mut writer => panic!("writer stopped"),
+            response = result => assert!(response.unwrap().is_err()),
+        }
+        assert!(node.log.read().await.is_empty());
+    }
+
+    mod peer_replies {
+        use super::*;
+        use crate::raft::{
+            rpc::{
+                self,
+                raft_service_server::{RaftService, RaftServiceServer},
+            },
+            rpc_client::RpcClientPool,
+        };
+        use tonic::{Request, Response, Status};
+
+        struct Peer(u64);
+
+        #[tonic::async_trait]
+        impl RaftService for Peer {
+            async fn request_vote(
+                &self,
+                _: Request<rpc::RequestVoteRequest>,
+            ) -> Result<Response<rpc::RequestVoteResponse>, Status> {
+                Ok(Response::new(rpc::RequestVoteResponse {
+                    term: self.0,
+                    vote_granted: false,
+                }))
+            }
+            async fn append_entries(
+                &self,
+                _: Request<rpc::AppendEntriesRequest>,
+            ) -> Result<Response<rpc::AppendEntriesResponse>, Status> {
+                Ok(Response::new(rpc::AppendEntriesResponse {
+                    term: self.0,
+                    success: true,
+                    ..Default::default()
+                }))
+            }
+            async fn pre_vote(
+                &self,
+                _: Request<rpc::PreVoteRequest>,
+            ) -> Result<Response<rpc::PreVoteResponse>, Status> {
+                Err(Status::unimplemented("pre_vote"))
+            }
+            async fn read_index(
+                &self,
+                _: Request<rpc::ReadIndexRequest>,
+            ) -> Result<Response<rpc::ReadIndexResponse>, Status> {
+                Err(Status::unimplemented("read_index"))
+            }
+            async fn install_snapshot(
+                &self,
+                _: Request<rpc::InstallSnapshotRequest>,
+            ) -> Result<Response<rpc::InstallSnapshotResponse>, Status> {
+                Err(Status::unimplemented("install_snapshot"))
+            }
+        }
+
+        #[tokio::test]
+        async fn only_current_term_successes_can_form_a_quorum() {
+            for peer_term in [1, 2, 3] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut config = ClusterConfig::default();
+                config.nodes.push((2, listener.local_addr().unwrap()));
+                let server = tokio::spawn(
+                    tonic::transport::Server::builder()
+                        .add_service(RaftServiceServer::new(Peer(peer_term)))
+                        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                            listener,
+                        )),
+                );
+                let (storage, _dir) = create_test_storage();
+                let node = Arc::new(RaftNode::new(config, storage, Arc::new(MockStateMachine)));
+                let pool = Arc::new(RpcClientPool::new(1));
+                *node.rpc_pool.write().await = Some(pool.clone());
+                *node.current_term.write().await = 1;
+                assert!(!node.clone().start_pre_vote(pool.clone()).await);
+                node.clone().start_election(pool.clone()).await;
+                assert_eq!(node.current_term().await, peer_term.max(2));
+                assert_eq!(
+                    node.get_state().await,
+                    if peer_term > 2 {
+                        RaftState::Follower
+                    } else {
+                        RaftState::Candidate
+                    }
+                );
+                // Start an independent leadership check at term two.
+                *node.current_term.write().await = 2;
+                *node.state.write().await = RaftState::Leader;
+                node.clone().start_election(pool).await;
+                assert_eq!(node.current_term().await, 2);
+                assert_eq!(node.confirm_leadership(2).await.is_ok(), peer_term == 2);
+                assert_eq!(node.current_term().await, peer_term.max(2));
+                assert_eq!(
+                    node.get_state().await,
+                    if peer_term > 2 {
+                        RaftState::Follower
+                    } else {
+                        RaftState::Leader
+                    }
+                );
+                server.abort();
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

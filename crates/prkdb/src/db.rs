@@ -1752,3 +1752,33 @@ mod replication_time_tests {
         assert!((before..=after).contains(&timestamp));
     }
 }
+
+#[cfg(test)]
+mod partition_report_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn partition_reports_count_only_matching_outbox_events() {
+        let db = PrkDb::builder()
+            .with_storage(crate::InMemoryAdapter::new())
+            .build()
+            .unwrap();
+        for id in ["jobs:7:42", "jobs:7:15", "other:7:31", "jobs:7:invalid"] {
+            db.storage.outbox_save(id, b"abc").await.unwrap();
+        }
+        let bytes = 2 * ("jobs:7:42".len() as u64 + 3);
+        assert_eq!(
+            db.get_partitions("jobs").await.unwrap(),
+            vec![(7, 2, bytes)]
+        );
+        assert_eq!(
+            db.get_partition_metrics("jobs").await.unwrap(),
+            vec![(7, 2, 2, bytes, bytes, 0)]
+        );
+        assert_eq!(
+            db.get_partition_details("jobs", 7).await.unwrap(),
+            Some((2, bytes, 15, 42))
+        );
+        assert_eq!(db.get_partition_details("jobs", 8).await.unwrap(), None);
+    }
+}

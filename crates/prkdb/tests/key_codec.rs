@@ -772,3 +772,25 @@ mod follow_ups {
         );
     }
 }
+
+#[tokio::test]
+async fn batch_delete_removes_each_requested_record_and_reports_each_result() {
+    let db = prkdb::PrkDb::builder()
+        .with_storage(InMemoryAdapter::new())
+        .register_collection::<RangeItem>()
+        .build()
+        .unwrap();
+    let items = db.collection::<RangeItem>();
+    for id in 1..=3 {
+        items.put(RangeItem { id }).await.unwrap();
+        assert!(items.get(&id).await.unwrap().is_some());
+    }
+    let results = items.delete_batch(vec![3, 1]).await.unwrap();
+    assert_eq!(results.len(), 2);
+    for result in results {
+        result.unwrap();
+    }
+    assert!(items.get(&1).await.unwrap().is_none());
+    assert!(items.get(&3).await.unwrap().is_none());
+    assert!(items.get(&2).await.unwrap().is_some());
+}

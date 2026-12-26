@@ -3586,6 +3586,31 @@ mod adapter_boundary_tests {
     }
 
     #[tokio::test]
+    async fn reclaimable_distinguishes_shutdown_from_corruption() {
+        use prkdb_core::wal::segment::segment_file_name;
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        db.put(b"key", b"value").await.unwrap();
+        db.inner.wal.roll().await.unwrap();
+        let sealed = db.inner.wal.sealed_segments().unwrap();
+        assert_eq!(sealed.len(), 1);
+        assert_eq!(
+            compaction::reclaimable(&db.compaction_ctx(&|| true)).unwrap(),
+            (sealed[0].len, 0)
+        );
+        let file = dir.path().join(segment_file_name(sealed[0].first_lsn));
+        // Damage the header without changing the enumerated segment length.
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .write_all(&[0; 8])
+            .unwrap();
+        assert!(compaction::reclaimable(&db.compaction_ctx(&|| false)).is_err());
+    }
+
+    #[tokio::test]
     async fn background_pass_skips_a_small_fraction_of_dead_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let db = WalStorageAdapter::builder(dir.path().to_path_buf())
