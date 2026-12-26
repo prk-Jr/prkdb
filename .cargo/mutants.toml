@@ -22,6 +22,12 @@
 # The same discipline as `scripts/check_ignore_reasons.sh` and the `EXEMPT` map in
 # `scripts/check_wrapper_completeness.sh`.
 exclude_re = [
+    # Run 51898187152. The format 2 registry returns Vec::new(). The empty
+    # vec![] expands to Vec::new() with the same inferred element type.
+    # Remove this exact exclusion when registering the first migration.
+    # The populated replacement and all plan mutations remain in scope.
+    '^crates/prkdb/src/storage/migrations\.rs:28:5: replace registry -> Vec<Box<dyn Migration>> with vec!\[\]$',
+
     # `required_permission` classifies FetchSegment as Admin with an explicit arm, and its
     # fallback arm is *also* Admin. Deleting the explicit arm therefore changes no
     # behaviour for any input, so no test can distinguish it — an equivalent mutant.
