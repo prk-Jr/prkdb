@@ -108,6 +108,7 @@ Sources: **A** = 2026-09-23 correctness audit (A#n), **R** = 2026-09-07 senior r
 | STO-23 | MED | Unknown STREAM/Records versions and a future FORMAT checksum schema are mislabeled corruption. Version-aware refusal must preserve bytes and report UnsupportedFormat; ambiguous version fields remain corruption. | `stream_log/partitioned.rs`, core `wal/records.rs`, `storage/format.rs` | Verified (RED/GREEN) | 2 |
 | STO-24 | MED | Kind-aware migration writer stamps the build's final version rather than the individual step target, breaking intermediate migration crash identity. Registry is currently empty; fix the writer contract before introducing migrations. | `storage/format.rs`, `storage/migrations.rs` | Verified (synthetic-step RED/GREEN) | 2 |
 | STO-26 | HIGH | A queued compaction pinned the adapter even when the last handle occupied the only blocking worker. Cancellation during the final write could also force a sync of an abandoned rewrite. Claim the gate on the worker and check cancellation before syncing scratch data. | `wal_adapter.rs:1536`, `compaction.rs:670` at d97c0fc | Reproduced with a saturated pool and a rewrite probe. The cause of shard 48's elapsed time remains unknown. | 2 |
+| STO-27 | MED | The backup snapshot reader silently accepted EOF partway through a key length. Require all four bytes once a new entry starts. Clean EOF between entries remains valid because concurrent deletes can reduce the entry count. | `storage/snapshot.rs:152` at 09ba70e | Reproduced in plain and gzip snapshots. | 2 |
 
 ### 3.2 Keys, indexes, partitioning (KEY)
 
@@ -555,6 +556,7 @@ No unrelated refactoring.
 
 | Rev | Date | Change |
 |---|---|---|
+| 43 | 2026-12-26 | PR #107 review added STO-27 for partial snapshot key lengths. |
 | 42 | 2026-12-26 | PR #107 review added STO-26 for queued compaction and cancelled rewrites. |
 | 41 | 2026-12-26 | PR #107 review added KEY-14 for inconsistent query and snapshot results and KEY-15 for the auto-sync worker lifetime. |
 | 40 | 2026-12-26 | PR #107 review added KEY-13 for overflow at the maximum cursor page size. |

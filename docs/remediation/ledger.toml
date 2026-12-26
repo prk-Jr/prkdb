@@ -1309,3 +1309,18 @@ regression_tests = [
     "test:crates/prkdb/src/storage/wal_adapter.rs::cancellation_after_the_last_write_skips_only_the_discarded_rewrite_sync",
 ]
 changes = ["d2a023d0d8ffa802fd98d54390951610e473d719"]
+
+[[finding]]
+id = "STO-27"
+title = "Snapshot reader accepts a partial key length as a clean end of stream"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["pr-107-review-09ba70e"]
+evidence = ["crates/prkdb/src/storage/snapshot.rs:152"]
+regression_tests = [
+    "test:crates/prkdb/src/storage/snapshot.rs::plain_snapshot_rejects_partial_key_lengths",
+    "test:crates/prkdb/src/storage/snapshot.rs::gzip_snapshot_rejects_partial_key_lengths",
+]
+changes = ["93a99f90ac6123051c84cf9dc3cbf7b9fa319a16"]
