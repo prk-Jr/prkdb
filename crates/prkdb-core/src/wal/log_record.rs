@@ -345,12 +345,15 @@ fn decode_operation(payload: &[u8]) -> Result<LogOperation, bincode::error::Deco
     use prkdb_types::codec;
     const LIMIT: usize = 1 << 20;
     if payload.len() <= LIMIT / codec::CLAIM_PER_INPUT_BYTE {
-        match payload.first() {
-            Some(0) => {
-                let ((_, collection, id, data), _) =
-                    bincode::borrow_decode_from_slice::<(u32, &str, &[u8], &[u8]), _>(
-                        payload,
-                        codec::bounded::<LIMIT>(),
+        // These tags are already fully decoded. Debit the same four bytes
+        // as bincode's u32 decoder, even for a one-byte varint.
+        const FIELDS: usize = LIMIT - size_of::<u32>();
+        match payload {
+            [0, fields @ ..] => {
+                let ((collection, id, data), _) =
+                    bincode::borrow_decode_from_slice::<(&str, &[u8], &[u8]), _>(
+                        fields,
+                        codec::bounded::<FIELDS>(),
                     )?;
                 return Ok(LogOperation::Put {
                     collection: collection.to_owned(),
@@ -358,12 +361,11 @@ fn decode_operation(payload: &[u8]) -> Result<LogOperation, bincode::error::Deco
                     data: data.to_vec(),
                 });
             }
-            Some(1) => {
-                let ((_, collection, id), _) =
-                    bincode::borrow_decode_from_slice::<(u32, &str, &[u8]), _>(
-                        payload,
-                        codec::bounded::<LIMIT>(),
-                    )?;
+            [1, fields @ ..] => {
+                let ((collection, id), _) = bincode::borrow_decode_from_slice::<(&str, &[u8]), _>(
+                    fields,
+                    codec::bounded::<FIELDS>(),
+                )?;
                 return Ok(LogOperation::Delete {
                     collection: collection.to_owned(),
                     id: id.to_vec(),
@@ -417,6 +419,26 @@ mod tests {
                         _ => panic!("different acceptance at size {size}, end {end}"),
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn single_operation_field_limits_include_the_tag_claim() {
+        // The enum tag consumes one byte on disk but claims a u32 in
+        // bincode's budget. Exercise both sides of that exact boundary.
+        for tag in [0, 1] {
+            for declared in (1u64 << 20) - 16..=1 << 20 {
+                let mut bytes = vec![tag];
+                bytes
+                    .extend(bincode::encode_to_vec(declared, bincode::config::standard()).unwrap());
+                let reference = prkdb_types::codec::decode::<LogOperation>(&bytes).unwrap_err();
+                let actual = decode_operation(&bytes).unwrap_err();
+                assert_eq!(
+                    actual.to_string(),
+                    reference.to_string(),
+                    "{tag} {declared}"
+                );
             }
         }
     }
