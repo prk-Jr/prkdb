@@ -3241,7 +3241,69 @@ mod tests {
                 &self,
                 _: Request<rpc::InstallSnapshotRequest>,
             ) -> Result<Response<rpc::InstallSnapshotResponse>, Status> {
-                Err(Status::unimplemented("install_snapshot"))
+                Ok(Response::new(rpc::InstallSnapshotResponse { term: self.0 }))
+            }
+        }
+
+        #[tokio::test]
+        async fn snapshot_reply_only_advances_the_probe_in_the_leaders_term() {
+            use std::task::Poll;
+
+            for peer_term in [1, 2, 3] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut config = ClusterConfig::default();
+                config.nodes.push((2, listener.local_addr().unwrap()));
+                let server = tokio::spawn(
+                    tonic::transport::Server::builder()
+                        .add_service(RaftServiceServer::new(Peer(peer_term)))
+                        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                            listener,
+                        )),
+                );
+                let (storage, _dir) = create_test_storage();
+                let node = Arc::new(RaftNode::new(config, storage, Arc::new(MockStateMachine)));
+                *node.current_term.write().await = 2;
+                *node.state.write().await = RaftState::Leader;
+                *node.log_start_index.write().await = 6;
+                *node.snapshot_index.write().await = 5;
+                *node.snapshot_term.write().await = 1;
+                *node.snapshot_data.write().await = Some(vec![42]);
+
+                // On this single-thread runtime the first poll spawns the only
+                // peer task and registers the join waker before that task runs.
+                // Leave the loop parked there so no second heartbeat can run.
+                let heartbeat = node
+                    .clone()
+                    .run_heartbeat_loop(Arc::new(RpcClientPool::new(1)));
+                tokio::pin!(heartbeat);
+                let idle = Arc::strong_count(&node);
+                node.replication_trigger.notify_one();
+                assert!(futures::poll!(&mut heartbeat).is_pending());
+                assert_eq!(Arc::strong_count(&node), idle + 1);
+                std::future::poll_fn(|_| {
+                    if Arc::strong_count(&node) == idle {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                server.abort();
+
+                let followers = node.followers.read().await;
+                let peer = &followers[&2];
+                assert_eq!(peer.next_index, if peer_term == 2 { 6 } else { 1 });
+                // A term-only response never proves the snapshot was applied.
+                assert_eq!(peer.match_index, 0);
+                assert_eq!(node.current_term().await, peer_term.max(2));
+                assert_eq!(
+                    node.get_state().await,
+                    if peer_term > 2 {
+                        RaftState::Follower
+                    } else {
+                        RaftState::Leader
+                    }
+                );
             }
         }
 
