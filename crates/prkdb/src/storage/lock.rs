@@ -137,6 +137,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("absent");
         assert!(lock_data_dir(&StdVfs, &dir).is_err());
+        assert!(matches!(
+            lock_data_dir_unless_read_only(&StdVfs, &dir),
+            Err(StorageError::Internal(_))
+        ));
         assert!(!dir.exists());
     }
 }
