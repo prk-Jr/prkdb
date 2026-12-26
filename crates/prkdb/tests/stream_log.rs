@@ -815,6 +815,7 @@ async fn checkpoint_covered_records_frames_are_refused_by_keyed_recovery() {
 // Count the actual segment reads, including reads through Wal's cached handles.
 #[derive(Default)]
 struct ReadCounters {
+    read_first_frame: std::sync::atomic::AtomicBool,
     bytes: std::sync::atomic::AtomicU64,
     segments: parking_lot::Mutex<std::collections::BTreeSet<PathBuf>>,
     armed: std::sync::atomic::AtomicBool,
@@ -828,8 +829,20 @@ struct ReadCounters {
 }
 
 impl ReadCounters {
+    // A failed read can return before reaching the instrumented VFS.
+    async fn wait_for_read(
+        &self,
+        task: &mut tokio::task::JoinHandle<Result<ReadBatch, StorageError>>,
+    ) {
+        tokio::select! {
+            () = self.entered.notified() => {}
+            result = task => panic!("read completed before entering the VFS: {result:?}"),
+        }
+    }
+
     fn reset(&self) {
         self.bytes.store(0, Ordering::SeqCst);
+        self.read_first_frame.store(false, Ordering::SeqCst);
         self.segments.lock().clear();
     }
     fn arm(&self) {
@@ -888,6 +901,10 @@ impl prkdb_core::vfs::VfsFile for CountingFile {
             }
             let n = self.file.read_at(offset, buf)?;
             self.counters.bytes.fetch_add(n as u64, Ordering::SeqCst);
+            let first = prkdb_core::wal::segment::SEGMENT_HEADER_LEN;
+            if offset <= first && first - offset < n as u64 {
+                self.counters.read_first_frame.store(true, Ordering::SeqCst);
+            }
             Ok(n)
         } else {
             self.file.read_at(offset, buf)
@@ -1018,20 +1035,37 @@ async fn sparse_seek_near_the_tail_of_a_large_segment_reads_under_128_kib() {
     let log = StreamLog::open_with_vfs(Arc::new(CountingVfs(counters.clone())), c.clone())
         .await
         .unwrap();
-    let mut last = None;
+    let mut offsets = Vec::new();
     for _ in 0..256 {
-        last = Some(log.append(vec![rec(&"x".repeat(4096))]).await.unwrap());
+        let batch = log.append(vec![rec(&"x".repeat(4096))]).await.unwrap();
+        offsets.push(batch.first());
     }
-    let last = last.unwrap();
     // Recovery must rebuild the same sparse index.
     log.close().unwrap();
     let log = StreamLog::open_with_vfs(Arc::new(CountingVfs(counters.clone())), c)
         .await
         .unwrap();
+    // Read-ahead after the requested frame is independent of whether the
+    // sparse hint avoided starting from the first frame of this segment.
+    counters.reset();
+    let middle = log
+        .read_from(
+            StartAt::Offset(offsets[127]),
+            ReadLimits {
+                max_records: 1,
+                max_bytes: usize::MAX,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(middle.records.len(), 1);
+    assert_eq!(middle.records[0].offset, offsets[127]);
+    assert!(!counters.read_first_frame.load(Ordering::SeqCst));
+
     counters.reset();
     let read = log
         .read_from(
-            StartAt::Offset(last.first()),
+            StartAt::Offset(offsets[255]),
             ReadLimits {
                 max_records: 1,
                 max_bytes: usize::MAX,
@@ -1040,7 +1074,7 @@ async fn sparse_seek_near_the_tail_of_a_large_segment_reads_under_128_kib() {
         .await
         .unwrap();
     assert_eq!(read.records.len(), 1);
-    assert_eq!(read.records[0].offset, last.first());
+    assert_eq!(read.records[0].offset, offsets[255]);
     let bytes = counters.bytes.load(Ordering::SeqCst);
     assert!(bytes < 128 * 1024, "late seek read {bytes} bytes");
     log.close().unwrap();
@@ -1063,11 +1097,11 @@ async fn read_snapshot_does_not_leak_appends_that_roll_the_active_segment() {
     log.append(recs(&["visible"])).await.unwrap();
     let end = log.next_offset();
     counters.arm();
-    let task = {
+    let mut task = {
         let log = log.clone();
         tokio::spawn(async move { log.read_from(StartAt::Earliest, all()).await })
     };
-    counters.entered.notified().await;
+    counters.wait_for_read(&mut task).await;
     log.append(recs(&["too new in old segment"])).await.unwrap();
     log.append(vec![rec(&"x".repeat(4000))]).await.unwrap();
     counters.release();
@@ -1088,11 +1122,11 @@ async fn a_cancelled_blocking_read_keeps_the_directory_locked_until_it_finishes(
     );
     log.append(recs(&["a"])).await.unwrap();
     counters.arm();
-    let task = {
+    let mut task = {
         let log = log.clone();
         tokio::spawn(async move { log.read_from(StartAt::Earliest, all()).await })
     };
-    counters.entered.notified().await;
+    counters.wait_for_read(&mut task).await;
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     Arc::try_unwrap(log).ok().unwrap().close().unwrap();
@@ -1292,11 +1326,11 @@ async fn close_with_a_cancelled_read_syncs_fast_data_and_propagates_sync_failure
         log.append(recs(&["fast data"])).await.unwrap();
         assert_eq!(log.durable_end(), log.earliest());
         counters.arm();
-        let task = {
+        let mut task = {
             let log = log.clone();
             tokio::spawn(async move { log.read_from(StartAt::Earliest, all()).await })
         };
-        counters.entered.notified().await;
+        counters.wait_for_read(&mut task).await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         let before = counters.syncs.load(Ordering::SeqCst);

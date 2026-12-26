@@ -142,18 +142,24 @@ mod tests {
         index.insert(loc(1, 1, 16), 12);
         index.insert(loc(1, 2, 80), -8);
         index.insert(loc(1, 3, 144), 40);
-        index.insert(loc(4, 4, 16), 60);
+
         assert_eq!(index.min_time(1), Some(-8));
         assert_eq!(index.max_time(1), Some(40));
         assert_eq!(index.timestamp(40, 1, 3), Some(1));
-        assert_eq!(index.timestamp(60, 4, 4), Some(4));
-        assert_eq!(index.timestamp(60, 4, 3), None);
-        index.remove_before(4);
-        assert_eq!(index.seek(3), None);
+        // The fourth frame has entered the hook but is not yet acknowledged.
+        // The visible maximum came from the third frame, not the first.
+        index.insert(loc(1, 4, 208), 80);
+        assert_eq!(index.timestamp(40, 1, 3), Some(1));
+        assert_eq!(index.timestamp(80, 1, 3), None);
+        index.insert(loc(5, 5, 16), 60);
+        assert_eq!(index.timestamp(60, 5, 5), Some(5));
+        assert_eq!(index.timestamp(60, 5, 4), None);
+        index.remove_before(5);
+        assert_eq!(index.seek(4), None);
         assert_eq!(index.min_time(1), None);
         assert_eq!(index.max_time(1), None);
-        assert_eq!(index.seek(4), Some(loc(4, 4, 16)));
-        assert_eq!(index.min_time(4), Some(60));
-        assert_eq!(index.max_time(4), Some(60));
+        assert_eq!(index.seek(5), Some(loc(5, 5, 16)));
+        assert_eq!(index.min_time(5), Some(60));
+        assert_eq!(index.max_time(5), Some(60));
     }
 }

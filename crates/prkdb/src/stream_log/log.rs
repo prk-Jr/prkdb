@@ -435,3 +435,26 @@ impl StreamLog {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_schema_failure_keeps_location_and_unsupported_version() {
+        let failure = WalError::ReplayFailed {
+            path: "segment.wal".into(),
+            offset: 123,
+            lsn: 42,
+            source: Box::new(WalError::UnsupportedRecordsVersion {
+                found: 3,
+                supported: 2,
+            }),
+        };
+        let context = failure.to_string();
+        assert!(matches!(
+            open_error(failure),
+            StorageError::UnsupportedFormat(message) if message == context
+        ));
+    }
+}
