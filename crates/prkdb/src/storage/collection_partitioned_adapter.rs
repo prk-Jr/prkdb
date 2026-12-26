@@ -1360,6 +1360,30 @@ mod forwarding_tests {
     }
 
     #[tokio::test]
+    async fn single_and_bulk_writes_share_deletion_state_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(dir.path());
+        db.put(b"a", b"first").await.unwrap();
+        db.put_batch(vec![(b"b".to_vec(), b"second".to_vec())])
+            .await
+            .unwrap();
+        db.put_many(vec![(b"c".to_vec(), b"third".to_vec())])
+            .await
+            .unwrap();
+        assert_eq!(db.get(b"a").await.unwrap().as_deref(), Some(&b"first"[..]));
+        db.delete(b"a").await.unwrap();
+        db.flush().await.unwrap();
+        drop(db);
+
+        let reopened = adapter(dir.path());
+        let keys = [b"b", b"a", b"c"].map(|k| k.to_vec()).to_vec();
+        assert_eq!(
+            reopened.get_many(keys).await.unwrap(),
+            [Some(b"second".to_vec()), None, Some(b"third".to_vec())]
+        );
+    }
+
+    #[tokio::test]
     async fn bulk_operations_preserve_order_holes_and_prefix_boundaries() {
         let dir = tempfile::tempdir().unwrap();
         let db = adapter(dir.path());
