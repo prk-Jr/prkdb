@@ -3434,7 +3434,7 @@ mod adapter_boundary_tests {
             let (release, held) = std::sync::mpsc::channel::<()>();
             let worker = tokio::task::spawn_blocking(move || {
                 entered.send(()).unwrap();
-                let _ = held.recv();
+                held.recv()
             });
             ready.await.unwrap();
             tokio::time::timeout(Duration::from_secs(2), gate.queued.notified())
@@ -3447,7 +3447,7 @@ mod adapter_boundary_tests {
             drop(adapter);
             let reopened = WalStorageAdapter::new_with_config(config()).unwrap();
             release.send(()).unwrap();
-            worker.await.unwrap();
+            worker.await.unwrap().expect("worker release signal");
             drop(reopened);
         });
     }
