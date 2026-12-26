@@ -202,6 +202,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_keys_keep_their_partition_when_owners_change() {
+        // Fixed SeaHash vectors for KEY-03, including an empty key.
+        for (count, partitions) in [(8, [1, 5, 7, 0]), (16, [9, 13, 7, 0])] {
+            let mut router = Partitioner::new(count, vec![11, 22, 33]);
+            for owners in [vec![11, 22, 33], vec![44, 55]] {
+                for (key, partition) in ["", "a", "b", "beta"].into_iter().zip(partitions) {
+                    assert_eq!(router.get_partition(key.as_bytes()), partition);
+                    assert_eq!(
+                        router.get_node(key.as_bytes()),
+                        Some(owners[partition % owners.len()])
+                    );
+                }
+                router.rebalance(vec![44, 55]);
+            }
+        }
+    }
+
+    #[test]
     fn test_consistent_hash_ring_basic() {
         let mut ring = ConsistentHashRing::new(16, 100);
         ring.add_node(1);
