@@ -46,10 +46,14 @@ struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_ms(&self) -> i64 {
-        match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(d) => d.as_millis().min(i64::MAX as u128) as i64,
-            Err(e) => -(e.duration().as_millis().min(i64::MAX as u128) as i64),
-        }
+        stream_unix_millis(SystemTime::now())
+    }
+}
+
+fn stream_unix_millis(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis().min(i64::MAX as u128) as i64,
+        Err(e) => -(e.duration().as_millis().min(i64::MAX as u128) as i64),
     }
 }
 
@@ -144,4 +148,32 @@ pub struct ReadBatch {
     pub records: Vec<StoredRecord>,
     pub next: EventSeq,
     pub high_watermark: EventSeq,
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn before_and_after_epoch() {
+        let distance = Duration::from_micros(12_999);
+        assert_eq!(stream_unix_millis(UNIX_EPOCH - distance), -12);
+        assert_eq!(stream_unix_millis(UNIX_EPOCH), 0);
+        assert_eq!(stream_unix_millis(UNIX_EPOCH + distance), 12);
+    }
+
+    #[test]
+    fn default_stream_clock_returns_current_unix_milliseconds() {
+        let config = StreamConfig::new("unused");
+        let wall_ms = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+        };
+        let before = wall_ms();
+        let observed = config.clock.now_ms();
+        let after = wall_ms();
+        assert!((before.min(after)..=before.max(after)).contains(&observed));
+    }
 }
