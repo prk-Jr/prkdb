@@ -1360,6 +1360,40 @@ mod forwarding_tests {
     }
 
     #[tokio::test]
+    async fn partitioned_range_feeds_and_snapshot_report_the_same_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(dir.path());
+        for key in [b"b", b"a", b"c"] {
+            db.put(key, key).await.unwrap();
+        }
+        assert_eq!(
+            db.scan_range(b"a", b"c").await.unwrap(),
+            [
+                (b"a".to_vec(), b"a".to_vec()),
+                (b"b".to_vec(), b"b".to_vec())
+            ]
+        );
+        let all = db.get_changes_since(0).await.unwrap();
+        assert_eq!(
+            all.iter().map(Change::key).collect::<Vec<_>>(),
+            [b"b", b"a", b"c"]
+        );
+        let (checked, end) = db
+            .get_changes_checked(ChangeCursor::default())
+            .await
+            .unwrap();
+        assert_eq!(checked, all);
+        assert_eq!(db.changes_in_collection("", 0).await.unwrap(), all);
+        let path = dir.path().join("export.snapshot");
+        let offset = db
+            .take_snapshot(path.clone(), CompressionType::None)
+            .await
+            .unwrap();
+        assert_eq!(offset, end.lsn);
+        assert!(path.is_file());
+    }
+
+    #[tokio::test]
     async fn single_and_bulk_writes_share_deletion_state_after_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let db = adapter(dir.path());
