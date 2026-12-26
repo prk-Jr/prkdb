@@ -5601,32 +5601,24 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         // Sort for consistent cursor behavior
         primary_keys.sort();
 
-        // Apply cursor filter
-        let filtered_keys: Vec<Vec<u8>> = if let Some(last_key) = cursor {
-            primary_keys
-                .into_iter()
-                .filter(|k| k.as_slice() > last_key)
-                .collect()
-        } else {
-            primary_keys
-        };
+        if let Some(last_key) = cursor {
+            primary_keys.retain(|key| key.as_slice() > last_key);
+        }
 
-        // Take limit + 1 to determine if there are more results
-        let take_count = limit + 1;
-        let paginated: Vec<Vec<u8>> = filtered_keys.into_iter().take(take_count).collect();
-
-        let has_more = paginated.len() > limit;
-        let keys_to_fetch: Vec<Vec<u8>> = paginated.into_iter().take(limit).collect();
+        // The full matching set is already in memory. Looking ahead by
+        // adding one to the page size would overflow at usize::MAX.
+        let has_more = primary_keys.len() > limit;
+        primary_keys.truncate(limit);
 
         // Get next cursor (last key of current page)
         let next_cursor = if has_more {
-            keys_to_fetch.last().cloned()
+            primary_keys.last().cloned()
         } else {
             None
         };
 
         // Fetch records
-        let records = self.fetch_records(keys_to_fetch).await?;
+        let records = self.fetch_records(primary_keys).await?;
 
         Ok((records, next_cursor))
     }

@@ -982,3 +982,22 @@ async fn indexed_cursor_resumes_after_the_last_encoded_key() {
     assert_eq!(last, vec![row(256)]);
     assert!(end.is_none());
 }
+
+#[tokio::test]
+async fn indexed_cursor_handles_the_maximum_page_size() {
+    use prkdb::indexed_storage::IndexedStorage;
+    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    db.insert(&row(42)).await.unwrap();
+    let (exact, end) = db
+        .query_with_cursor::<IndexedRow>("label", &"same", None, 1)
+        .await
+        .unwrap();
+    assert_eq!(exact, vec![row(42)]);
+    assert!(end.is_none());
+    let (records, next) = db
+        .query_with_cursor::<IndexedRow>("label", &"same", None, usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(records, vec![row(42)]);
+    assert!(next.is_none());
+}
