@@ -1,6 +1,13 @@
 # Root-cause remediation finding ledger (spec §4.1).
 # Source of truth: docs/superpowers/specs/2026-09-23-root-cause-remediation-design.md §3.1-3.8, §7.
 # Generated status page: docs/status/remediation.md (via `cargo xtask remediation render`).
+#
+# perf_note (spec §6.2): justifies an instruction-count regression the perf gate flags,
+# per benchmark. It must name every benchmark it covers by its function name and give the
+# durability or correctness reason, e.g.
+#   perf_note = "bench_wal_put_100: one fsync bookkeeping record per put (STO-02)"
+# perf-gate.yml (`perf_gate_deltas.py justify`) accepts a regression only if a perf_note
+# the PR adds or changes names that benchmark; unnamed regressions still fail.
 
 # ---------------------------------------------------------------------------
 # 3.1 Storage and WAL (STO)
@@ -12,16 +19,15 @@ title = "Checkpoint recovery drops pre-checkpoint keys"
 area = "storage"
 severity = "critical"
 phase = 2
-status = "open"
+status = "fixed"
 sources = ["audit-2026-09-23#1"]
 evidence = [
-  "crates/prkdb/src/storage/wal_adapter.rs:1050-1058",
-  "crates/prkdb/src/storage/checkpoint.rs:44-51",
-  "crates/prkdb-core/src/wal/mmap_parallel_wal.rs:310",
-  "crates/prkdb/src/storage/wal_adapter.rs:1737",
-  "test:crates/prkdb-verify/tests/harness.rs::sto01_discovery_profile_finds_checkpoint_loss_tripwire",
+  "crates/prkdb/src/storage/wal_adapter.rs:644-671",
+  "crates/prkdb/src/storage/wal_adapter.rs:1077-1085",
+  "crates/prkdb/src/storage/checkpoint.rs:1-6",
 ]
-tripwire = "test:crates/prkdb/tests/tripwires.rs::sto01_checkpoint_drops_pre_checkpoint_keys_tripwire"
+regression_tests = ["test:crates/prkdb/tests/tripwires.rs::sto01_checkpoint_keeps_pre_checkpoint_keys", "test:crates/prkdb-verify/tests/harness.rs::discovery_profile_checkpoint_keeps_every_key", "test:crates/prkdb-verify/tests/checkpoint.rs::recovery_from_a_checkpoint_equals_full_replay", "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code"]
+changes = ["b7a45cb", "28896a3"]
 
 [[finding]]
 id = "STO-02"
@@ -29,12 +35,14 @@ title = "Writes acked before fsync; SyncMode::Durable never honored"
 area = "storage"
 severity = "critical"
 phase = 2
-status = "open"
+status = "fixed"
 sources = ["audit-2026-09-23#11"]
 evidence = [
   "crates/prkdb-core/src/wal/mmap_log_segment.rs:279-281",
   "crates/prkdb/src/storage/wal_adapter.rs:497",
 ]
+regression_tests = ["test:crates/prkdb-verify/tests/power_loss.rs::durable_put_survives_power_loss", "test:crates/prkdb-verify/tests/wal_power_loss.rs::durable_acks_survive_power_loss_with_any_tear", "test:crates/prkdb-core/tests/wal_log.rs::durable_appends_are_synced_before_the_ack", "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code", "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_in_fast_mode", "test:crates/prkdb-core/tests/wal_log.rs::blocking_waits_finish_on_a_task_with_no_tokio_budget_left", "test:crates/prkdb-verify/tests/checkpoint.rs::a_checkpoint_and_drop_finish_on_a_task_with_no_tokio_budget_left"]
+changes = ["b7a45cb", "4f1783e", "d192525", "9ce3462"]
 
 [[finding]]
 id = "STO-03"
@@ -42,9 +50,11 @@ title = "WAL append outside publish_barrier can leave the live index pointing at
 area = "storage"
 severity = "medium"
 phase = 2
-status = "open"
+status = "fixed"
 sources = ["audit-2026-09-23#17"]
 evidence = ["crates/prkdb/src/storage/wal_adapter.rs:478-509"]
+regression_tests = ["test:crates/prkdb/tests/durability.rs::concurrent_same_key_live_equals_recovered", "test:crates/prkdb-core/tests/wal_log.rs::commit_hooks_run_in_lsn_order", "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code"]
+changes = ["b7a45cb", "4f1783e"]
 
 [[finding]]
 id = "STO-04"
@@ -52,9 +62,11 @@ title = "scan_mmap skips CRC on open; torn records become invisible; directories
 area = "storage"
 severity = "medium"
 phase = 2
-status = "open"
+status = "fixed"
 sources = ["audit-2026-09-23#18"]
 evidence = ["crates/prkdb-core/src/wal/mmap_log_segment.rs:676-720"]
+regression_tests = ["test:crates/prkdb-verify/tests/wal_power_loss.rs::torn_tail_is_truncated_and_later_appends_survive", "test:crates/prkdb-verify/tests/wal_power_loss.rs::a_new_segment_is_durable_after_roll", "test:crates/prkdb-verify/tests/wal_power_loss.rs::corruption_in_a_sealed_segment_refuses_to_open", "test:crates/prkdb-verify/tests/wal_power_loss.rs::a_fresh_fast_log_survives_power_loss_before_any_sync", "test:crates/prkdb-verify/tests/power_loss.rs::a_torn_adapter_tail_keeps_earlier_keys_and_accepts_new_writes", "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code", "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_in_fast_mode"]
+changes = ["b7a45cb", "4f1783e"]
 
 [[finding]]
 id = "STO-05"
@@ -62,9 +74,11 @@ title = "WAL routing uses unstable DefaultHasher; replay ordered by segment id, 
 area = "storage"
 severity = "medium"
 phase = 2
-status = "open"
+status = "fixed"
 sources = ["audit-2026-09-23#19"]
 evidence = ["crates/prkdb-core/src/wal/mmap_parallel_wal.rs:407-418"]
+regression_tests = ["test:crates/prkdb-core/tests/wal_log.rs::replay_order_equals_append_order_across_segment_roll", "test:crates/prkdb/tests/durability.rs::concurrent_same_key_live_equals_recovered"]
+changes = ["b7a45cb"]
 
 [[finding]]
 id = "STO-06"
@@ -72,11 +86,13 @@ title = "Four WAL implementations in use; all data writes hash to one shard so f
 area = "storage"
 severity = "high"
 phase = 2
-status = "open"
+status = "fixed"
 evidence = [
   "crates/prkdb/src/storage/wal_adapter.rs:470",
   "crates/prkdb/src/storage/wal_adapter.rs:540",
 ]
+regression_tests = ["script:scripts/check_single_wal.sh", "test:crates/prkdb-core/tests/wal_log.rs::replay_order_equals_append_order_across_segment_roll", "test:crates/prkdb/src/storage/collection_partitioned_adapter.rs::a_partitioned_directory_has_one_wal"]
+changes = ["01caedd", "6fa063a"]
 
 [[finding]]
 id = "STO-07"
@@ -84,12 +100,14 @@ title = "BatchAccumulator::flush() sleeps and returns Ok while dropping executor
 area = "storage"
 severity = "high"
 phase = 2
-status = "open"
+status = "fixed"
 sources = ["review-2026-09-07#R06"]
 evidence = [
   "crates/prkdb/src/batch_accumulator.rs:49,81,92,131-135",
   "crates/prkdb/src/collection_handle.rs:177-187",
 ]
+regression_tests = ["test:crates/prkdb/src/batch_accumulator.rs::flush_stays_pending_while_the_executor_is_blocked", "test:crates/prkdb/src/batch_accumulator.rs::flush_returns_the_executor_error", "test:crates/prkdb/tests/batch_accumulator_flush.rs::a_batched_handle_flush_reports_failed_writes", "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code"]
+changes = ["e41a32d", "c0dfa84"]
 
 # ---------------------------------------------------------------------------
 # 3.2 Keys, indexes, partitioning (KEY)
@@ -101,10 +119,11 @@ title = "Primary keys not namespaced by collection; different types can overwrit
 area = "keys"
 severity = "high"
 phase = 2
-status = "open"
+status = "fixed"
 sources = ["audit-2026-09-23#13", "review-2026-09-07#R01"]
 evidence = ["crates/prkdb/src/indexed_storage.rs:4280-4287,5273-5276"]
-tripwire = "test:crates/prkdb/tests/tripwires.rs::key01_collections_share_primary_keys_tripwire"
+regression_tests = ["test:crates/prkdb/tests/tripwires.rs::key01_collections_with_same_id_are_independent", "test:crates/prkdb/tests/key_codec.rs::catalog_ids_survive_restart", "test:crates/prkdb/tests/key_codec.rs::concurrent_first_use_from_two_catalogs_allocates_each_name_once", "test:crates/prkdb/tests/key_codec.rs::a_second_type_for_a_pinned_name_is_refused", "test:crates/prkdb/tests/key_codec.rs::generic_instantiations_sharing_a_default_name_are_refused", "test:crates/prkdb/tests/key_codec.rs::a_record_written_by_name_is_read_by_type_and_vice_versa", "test:crates/prkdb/tests/key_codec.rs::a_range_scan_returns_exactly_the_id_range_in_order", "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code"]
+changes = ["3c47a77", "35c9c39", "608e9bf", "d362199"]
 
 [[finding]]
 id = "KEY-02"
@@ -122,14 +141,28 @@ title = "AHasher::default() is randomly seeded per process; a key's partition ch
 area = "keys"
 severity = "high"
 phase = 2
-status = "open"
+status = "fixed"
 sources = ["audit-2026-09-23#12"]
 evidence = ["crates/prkdb/src/partitioning.rs:51"]
+regression_tests = ["test:crates/prkdb/tests/tripwires.rs::key03_partition_is_stable_across_processes", "test:crates/prkdb/tests/partitioning_tests.rs::default_partitioner_golden_vectors"]
+changes = ["8da967f"]
+
+[[finding]]
+id = "KEY-05"
+title = "Multi-raft collection catalog is node-local; name-addressed records on multi-raft use raw name:id keys"
+area = "keys"
+severity = "medium"
+phase = 4
+status = "open"
+sources = ["task-2.12-review-2026-10-01"]
+evidence = [
+  "crates/prkdb/src/db.rs:652-668",
+  "crates/prkdb/src/raft/grpc_service.rs:310",
+]
 
 # ---------------------------------------------------------------------------
 # 3.3 Events, outbox, consumers (EVT)
 # ---------------------------------------------------------------------------
-tripwire = "test:crates/prkdb/tests/tripwires.rs::key03_partition_differs_across_processes_tripwire"
 
 [[finding]]
 id = "EVT-01"
@@ -137,10 +170,20 @@ title = "static OUTBOX_SEQ resets on restart; persisted consumer offsets skip ne
 area = "events"
 severity = "critical"
 phase = 2
-status = "open"
+status = "fixed"
 sources = ["audit-2026-09-23#9"]
-evidence = ["crates/prkdb/src/outbox.rs:118"]
-tripwire = "test:crates/prkdb/tests/tripwires.rs::evt01_outbox_sequence_restarts_per_process_tripwire"
+evidence = ["crates/prkdb/src/outbox.rs:116", "crates/prkdb/src/storage/wal_adapter.rs:998"]
+regression_tests = [
+  "test:crates/prkdb/tests/tripwires.rs::evt01_event_ids_do_not_repeat_across_processes",
+  "test:crates/prkdb/tests/consumer_tests.rs::a_committed_consumer_sees_new_events_after_restart",
+  "test:crates/prkdb/tests/compaction_test.rs::event_ids_survive_compaction_and_reopen",
+  "test:crates/prkdb-verify/tests/power_loss.rs::fast_event_sequence_is_durable_before_ack",
+  "test:crates/prkdb-core/src/wal/log.rs::fast_write_ahead_of_event_does_not_inherit_its_sync_failure",
+  "test:crates/prkdb-core/src/wal/batch.rs::event_idx_is_stored_not_positional",
+  "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code",
+  "test:crates/prkdb-verify/tests/power_loss.rs::event_ids_never_repeat_after_drain_compact_and_power_loss",
+]
+changes = ["f875b1ca884cc0acdad418dd439b5a24d8352c75"]
 
 [[finding]]
 id = "EVT-02"
@@ -148,12 +191,23 @@ title = "Default WAL adapter keeps outbox in memory only; partitioned adapter di
 area = "events"
 severity = "high"
 phase = 2
-status = "open"
+status = "fixed"
 sources = ["audit-2026-09-23#10"]
 evidence = [
   "crates/prkdb/src/storage/wal_adapter.rs:2482",
   "crates/prkdb/src/storage/collection_partitioned_adapter.rs:525",
 ]
+regression_tests = [
+  "test:crates/prkdb/tests/outbox_cdc_tests.rs::wal_outbox_survives_restart",
+  "test:crates/prkdb/tests/outbox_cdc_tests.rs::partitioned_outbox_survives_restart_with_its_data",
+  "test:crates/prkdb/tests/outbox_cdc_tests.rs::changes_since_skips_outbox_ops",
+  "test:crates/prkdb/tests/outbox_cdc_tests.rs::checkpoint_preserves_outbox_and_replays_later_changes",
+  "test:crates/prkdb-verify/tests/power_loss.rs::put_with_outbox_is_atomic_under_power_loss",
+  "test:crates/prkdb-verify/tests/power_loss.rs::outbox_replacement_is_durable_before_compaction_swap",
+  "test:crates/prkdb/tests/compaction_test.rs::compaction_keeps_live_outbox_entries",
+  "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code",
+]
+changes = ["acd3e84bfc74d276082e4682e85a35ee04f38cc3"]
 
 [[finding]]
 id = "EVT-03"
@@ -197,6 +251,31 @@ phase = 3
 status = "open"
 sources = ["audit-2026-09-23#16"]
 evidence = ["crates/prkdb/src/consumer.rs:71,422,435,667"]
+
+[[finding]]
+id = "EVT-07"
+title = "Fast-mode power loss reissues acked LSNs; a change-feed consumer that committed past them silently skips the new records"
+area = "events"
+severity = "medium"
+phase = 2
+status = "fixed"
+changes = ["4d3c650", "fb2b415", "ce2cf2f", "8c3d0e4"]
+sources = ["task-2.15b-design-2026-10-02"]
+evidence = [
+  "crates/prkdb/src/storage/wal_adapter.rs:1739-1741",
+  "crates/prkdb/src/storage/collection_partitioned_adapter.rs:457-460",
+  "crates/prkdb-core/src/wal/log.rs:790-792",
+  "docs/superpowers/specs/2026-10-02-streaming-log-design.md",
+]
+regression_tests = [
+  "test:crates/prkdb-verify/tests/power_loss.rs::fast_power_loss_under_a_committed_cursor_is_detected",
+  "test:crates/prkdb-verify/tests/stream_resume.rs::fast_refill_diverges_even_when_bytes_are_identical",
+  "test:crates/prkdb-verify/tests/stream_resume.rs::durable_resume_after_power_loss_keeps_the_next_record",
+  "test:crates/prkdb-verify/tests/stream_resume.rs::synced_fast_prefix_survives_two_lossy_restarts",
+  "test:crates/prkdb/tests/stream_consumer.rs::resume_after_retention_removes_last_consumed_frame",
+  "test:crates/prkdb-verify/src/sut.rs::change_feed_catches_hidden_divergence",
+  "test:crates/prkdb-verify/tests/harness.rs::blocking_checks_both_feeds_across_fast_power_loss",
+]
 
 # ---------------------------------------------------------------------------
 # 3.4 Transactions and TTL (TXN, TTL)
@@ -287,10 +366,11 @@ title = "Commit index computed by ascending sort()/indices[len/2]; wrong majorit
 area = "raft"
 severity = "critical"
 phase = 4
-status = "open"
+status = "fixed"
 sources = ["audit-2026-09-23#4"]
 evidence = ["crates/prkdb/src/raft/node.rs:144", "crates/prkdb/src/raft/node.rs:833"]
-tripwire = "test:crates/prkdb/src/raft/node.rs::rft03_even_cluster_commits_without_majority_tripwire"
+regression_tests = ["test:crates/prkdb/src/raft/node.rs::rft03_even_cluster_requires_a_strict_majority", "test:crates/prkdb/src/raft/node.rs::quorum_boundary_matches_distinct_vote_count", "test:crates/prkdb/src/raft/node.rs::absent_voters_and_outsiders_cannot_supply_a_majority"]
+changes = ["be071c6"]
 
 [[finding]]
 id = "RFT-04"
@@ -373,7 +453,7 @@ security = true
 sources = ["review-2026-09-07#R09"]
 evidence = ["crates/prkdb-schema/src/storage.rs:240-245,295-307"]
 regression_tests = ["test:crates/prkdb-schema/tests/collection_names.rs::sch01_traversal_names_are_rejected_before_any_write", "test:crates/prkdb-schema/tests/collection_names.rs::sch01_malformed_descriptor_is_rejected_before_any_write", "test:crates/prkdb-schema/tests/collection_names.rs::sch01_case_insensitive_collision_is_rejected_before_any_write", "test:crates/prkdb-schema/tests/collection_names.rs::sch01_storage_level_put_rejects_unsafe_names_before_any_write", "test:crates/prkdb-schema/tests/collection_names.rs::sch01_load_fails_closed_on_corrupt_index_with_unsafe_name"]
-changes = ["87efc53", "82f3351", "fd83391"]
+changes = ["87efc53", "82f3351", "fd83391", "https://github.com/prk-Jr/prkdb/pull/79"]
 ci_evidence = "https://github.com/prk-Jr/prkdb/actions/runs/35883454867"
 
 [[finding]]
@@ -382,9 +462,11 @@ title = "Schema reload accepts missing descriptors; non-atomic writes; concurren
 area = "schema"
 severity = "high"
 phase = 2
-status = "open"
+status = "fixed"
 sources = ["review-2026-09-07#R10"]
 evidence = ["crates/prkdb-schema/src/storage.rs:198-222,283-319"]
+regression_tests = ["test:crates/prkdb-schema/tests/schema_persistence.rs::a_missing_descriptor_fails_the_load", "test:crates/prkdb-schema/tests/schema_persistence.rs::a_corrupt_descriptor_fails_the_load", "test:crates/prkdb-schema/tests/schema_persistence.rs::concurrent_registrations_never_reuse_a_version", "test:crates/prkdb-schema/tests/schema_persistence.rs::a_leftover_temp_index_is_ignored", "test:crates/prkdb/tests/security_tests.rs::a_damaged_schema_registry_fails_service_startup", "test:crates/prkdb-schema/tests/schema_persistence.rs::a_cancelled_registration_still_completes_before_the_next_one", "test:crates/prkdb-schema/tests/schema_persistence.rs::a_cancelled_put_still_completes_before_the_next_one", "test:crates/prkdb-schema/tests/schema_persistence.rs::put_refuses_to_overwrite_an_existing_version", "test:crates/prkdb-schema/tests/schema_persistence.rs::an_index_written_before_checksums_still_loads", "test:crates/prkdb-schema/tests/schema_persistence.rs::register_returns_the_descriptor_checksum", "test:crates/prkdb-schema/tests/schema_persistence.rs::write_errors_do_not_reveal_the_storage_path", "test:crates/prkdb-schema/tests/schema_persistence.rs::a_failed_index_write_leaves_the_version_unallocated"]
+changes = ["5d4ac7c", "288ec97", "7371d0d"]
 
 [[finding]]
 id = "REL-01"
@@ -428,7 +510,7 @@ regression_tests = [
   "test:crates/prkdb-verify/tests/harness.rs::meta_harness_catches_a_lossy_sut",
   "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code",
 ]
-changes = ["61cde01f69ff8ed1a2718a856c55e437fee38b85"]
+changes = ["61cde01f69ff8ed1a2718a856c55e437fee38b85", "https://github.com/prk-Jr/prkdb/pull/80"]
 ci_evidence = "https://github.com/prk-Jr/prkdb/actions/runs/35961505905"
 
 [[finding]]
@@ -439,7 +521,7 @@ severity = "low"
 phase = 1
 status = "verified"
 regression_tests = ["script:scripts/check_bench_harness.sh"]
-changes = ["67e1308"]
+changes = ["67e1308", "https://github.com/prk-Jr/prkdb/pull/80"]
 ci_evidence = "https://github.com/prk-Jr/prkdb/actions/runs/35961505905"
 
 [[finding]]
@@ -448,7 +530,9 @@ title = "No power-loss (unsynced-data) testing; needs the WAL routed through Vfs
 area = "tests"
 severity = "medium"
 phase = 2
-status = "open"
+status = "fixed"
+regression_tests = ["test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_on_current_code", "test:crates/prkdb-verify/tests/harness.rs::blocking_profile_is_green_in_fast_mode", "test:crates/prkdb-verify/tests/harness.rs::fast_mode_checker_catches_lost_synced_data", "test:crates/prkdb-verify/tests/harness.rs::a_default_length_seed_rolls_segments"]
+changes = ["1197abe", "977c79b"]
 
 [[finding]]
 id = "TST-06"
@@ -464,7 +548,9 @@ title = "No fuzzing of WAL record, segment, snapshot, and proto decoding"
 area = "tests"
 severity = "low"
 phase = 2
-status = "open"
+status = "fixed"
+regression_tests = ["test:crates/prkdb-verify/tests/fuzz_corpus.rs::fuzz_entries_accept_their_seed_corpus", "ci-job:ci.yml/fuzz", "test:crates/prkdb-verify/tests/fuzz_corpus.rs::consumer_position_fuzz_decoder_exercises_actual_legacy_and_versioned_storage", "test:crates/prkdb-verify/tests/fuzz_corpus.rs::consumer_position_fuzz_decoder_refuses_malformed_positions", "test:crates/prkdb-verify/tests/fuzz_corpus.rs::nightly_fuzz_loop_covers_every_registered_target"]
+changes = ["62f6ef9", "0c863fe5b459113e2b7d13517ce962304bc7810b"]
 
 # ---------------------------------------------------------------------------
 # 3.8 Documentation (DOC)
@@ -479,7 +565,7 @@ phase = 0
 status = "verified"
 sources = ["docs-audit-2026-09-23"]
 regression_tests = ["script:scripts/check_doc_claims.sh"]
-changes = ["27bd816", "6ebaaf5", "dcd2a6b"]
+changes = ["27bd816", "6ebaaf5", "dcd2a6b", "https://github.com/prk-Jr/prkdb/pull/79"]
 ci_evidence = "https://github.com/prk-Jr/prkdb/actions/runs/35883454867"
 
 [[finding]]
@@ -531,7 +617,7 @@ phase = 0
 status = "verified"
 sources = ["docs-audit-2026-09-23"]
 regression_tests = ["script:scripts/check_doc_claims.sh"]
-changes = ["27bd816", "6ebaaf5"]
+changes = ["27bd816", "6ebaaf5", "https://github.com/prk-Jr/prkdb/pull/79"]
 ci_evidence = "https://github.com/prk-Jr/prkdb/actions/runs/35883454867"
 
 [[finding]]
@@ -561,7 +647,7 @@ phase = 0
 status = "verified"
 sources = ["docs-audit-2026-09-23"]
 regression_tests = ["script:scripts/check_doc_claims.sh"]
-changes = ["27bd816", "6ebaaf5"]
+changes = ["27bd816", "6ebaaf5", "https://github.com/prk-Jr/prkdb/pull/79"]
 ci_evidence = "https://github.com/prk-Jr/prkdb/actions/runs/35883454867"
 
 [[finding]]
@@ -582,7 +668,7 @@ phase = 0
 status = "verified"
 sources = ["docs-audit-2026-09-23"]
 regression_tests = ["script:scripts/check_doc_claims.sh"]
-changes = ["27bd816", "6ebaaf5"]
+changes = ["27bd816", "6ebaaf5", "https://github.com/prk-Jr/prkdb/pull/79"]
 ci_evidence = "https://github.com/prk-Jr/prkdb/actions/runs/35883454867"
 
 [[finding]]
@@ -609,6 +695,35 @@ sources = ["batch-e-review-2026-09-23"]
 evidence = ["crates/prkdb/src/bin/prkdb-server.rs:366"]
 
 [[finding]]
+id = "RFT-11"
+title = "Peer- or disk-supplied lengths trusted: unbounded bincode decodes, InstallSnapshot length overflow, unbounded snapshot entries"
+area = "raft"
+severity = "high"
+phase = 2
+status = "fixed"
+security = true
+sources = ["task-2.23-fuzz-2026-10-01"]
+evidence = [
+  "crates/prkdb/src/raft/command.rs:51-55",
+  "crates/prkdb/src/raft/state_machine.rs:65",
+  "crates/prkdb/src/raft/node.rs:252-255",
+  "crates/prkdb/src/storage/snapshot.rs:96-106,124-137",
+  "crates/prkdb-core/src/wal/log_record.rs:311-313",
+  "crates/prkdb/src/indexed_storage.rs:3751,4056",
+  "crates/prkdb-storage-segmented/src/lib.rs:143-146",
+  "crates/prkdb/src/collection_handle.rs:502,688,714,737",
+  "crates/prkdb/src/consumer.rs:63,112,332,335",
+  "crates/prkdb/src/outbox.rs:188,192,311,372,452,576",
+  "crates/prkdb/src/retention.rs:88",
+  "crates/prkdb-cli/src/storage_keys.rs:115",
+  "crates/prkdb-cli/src/commands/collection.rs:919",
+  "crates/prkdb/src/raft/state_machine.rs:233-285",
+  "crates/prkdb/src/raft/node.rs:1078",
+]
+regression_tests = ["test:crates/prkdb/tests/bounded_decode.rs::rft11_command_declaring_a_u64_max_length_is_rejected", "test:crates/prkdb/tests/bounded_decode.rs::rft11_command_declaring_a_2_pow_62_length_is_rejected", "test:crates/prkdb/tests/bounded_decode.rs::rft11_snapshot_header_declaring_an_oversized_length_is_refused", "test:crates/prkdb/tests/bounded_decode.rs::rft11_snapshot_entry_declaring_an_oversized_length_is_refused", "test:crates/prkdb-core/src/wal/log_record.rs::rft11_a_payload_declaring_an_oversized_length_is_an_error", "test:crates/prkdb-storage-segmented/src/lib.rs::rft11_an_oversized_index_snapshot_falls_back_to_replay", "test:crates/prkdb-types/src/codec.rs::an_oversized_declared_length_is_an_error_not_an_allocation", "test:crates/prkdb-types/src/codec.rs::claims_are_in_memory_size_and_the_scaled_limit_covers_them", "test:crates/prkdb/src/raft/state_machine.rs::rft11_a_snapshot_length_of_u64_max_is_an_error", "test:crates/prkdb/src/raft/state_machine.rs::rft11_truncated_and_overcounted_snapshots_are_errors", "test:crates/prkdb/src/raft/node.rs::rft11_install_snapshot_at_u64_max_is_refused", "test:crates/prkdb/tests/bounded_decode.rs::rft11_gzip_snapshot_entry_declaring_u32_max_is_refused", "test:crates/prkdb/tests/bounded_decode.rs::rft11_snapshot_with_more_entries_than_declared_is_refused", "test:crates/prkdb-verify/tests/fuzz_corpus.rs::fuzz_entries_accept_their_seed_corpus"]
+changes = ["0ecfe43", "3ab84c7", "6135090", "03260bd", "1fe1423"]
+
+[[finding]]
 id = "TST-08"
 title = "replication_tests binds fixed port 13197 and fails under parallel nextest runs"
 area = "tests"
@@ -618,7 +733,7 @@ status = "verified"
 sources = ["batch-f-2026-09-23"]
 evidence = ["crates/prkdb/tests/replication_tests.rs:477"]
 regression_tests = ["test:crates/prkdb/tests/replication_tests.rs::test_replication_state_tracking"]
-changes = ["b6a6675"]
+changes = ["b6a6675", "https://github.com/prk-Jr/prkdb/pull/79"]
 ci_evidence = "https://github.com/prk-Jr/prkdb/actions/runs/35883454867"
 
 [[finding]]
@@ -627,9 +742,23 @@ title = "WalConfig::segment_bytes ignored by the mmap WAL (segment size hardcode
 area = "storage"
 severity = "low"
 phase = 2
-status = "open"
+status = "fixed"
 sources = ["task-1.10-2026-09-24"]
 evidence = ["crates/prkdb-core/src/wal/mmap_log_segment.rs:50", "crates/prkdb-core/src/wal/write_ahead_log.rs:115"]
+regression_tests = ["test:crates/prkdb/tests/durability.rs::segment_bytes_is_honored"]
+changes = ["b7a45cb"]
+
+[[finding]]
+id = "STO-09"
+title = "WalStorageAdapter::new_with_config ignores StorageConfig::cache_capacity (hard-coded 100,000 entries)"
+area = "storage"
+severity = "low"
+phase = 2
+status = "fixed"
+sources = ["task-2.1-spike-2026-09-24"]
+evidence = ["crates/prkdb/src/storage/wal_adapter.rs:630", "docs/remediation/decisions/2026-09-24-single-log-spike.md"]
+regression_tests = ["test:crates/prkdb/src/storage/wal_adapter.rs::new_with_config_honors_cache_capacity"]
+changes = ["9c9e00a"]
 
 [[finding]]
 id = "TST-09"
@@ -639,9 +768,361 @@ severity = "high"
 phase = 2
 status = "in_progress"
 sources = ["pr-80-perf-gate-first-run"]
-evidence = ["crates/prkdb/benches/iai_hot_paths.rs", "scripts/perf_measurement_run.py", "https://github.com/prk-Jr/prkdb/actions/runs/35961505566", "https://github.com/prk-Jr/prkdb/actions/runs/40823663027", "https://github.com/prk-Jr/prkdb/actions/runs/40838719175"]
-regression_tests = ["test:crates/prkdb/tests/perf_measurement_contract.rs::benchmark_controls_require_explicit_environment_values", "test:crates/prkdb/tests/perf_measurement_contract.rs::canary_returns_the_number_of_volatile_updates", "test:crates/prkdb/tests/perf_measurement_contract.rs::skipped_indexed_insert_fails_record_and_index_postconditions", "script:scripts/test_perf_measurement_gate.py", "script:scripts/test_perf_measurement_run.py"]
+evidence = ["crates/prkdb/benches/iai_hot_paths.rs", "https://github.com/prk-Jr/prkdb/actions/runs/35961505566", "https://github.com/prk-Jr/prkdb/actions/runs/36029778339", "https://github.com/prk-Jr/prkdb/actions/runs/36072484141", "https://github.com/prk-Jr/prkdb/actions/runs/36074847032", "scripts/perf_measurement_run.py", "https://github.com/prk-Jr/prkdb/actions/runs/40823663027", "https://github.com/prk-Jr/prkdb/actions/runs/40838719175"]
+regression_tests = ["script:scripts/check_perf_gate_floors.sh", "ci-job:perf-gate.yml/instruction-count-gate", "ci-job:ci.yml/perf-gate-floors", "test:crates/prkdb/tests/perf_measurement_contract.rs::benchmark_controls_require_explicit_environment_values", "test:crates/prkdb/tests/perf_measurement_contract.rs::canary_returns_the_number_of_volatile_updates", "test:crates/prkdb/tests/perf_measurement_contract.rs::skipped_indexed_insert_fails_record_and_index_postconditions", "script:scripts/test_perf_measurement_gate.py", "script:scripts/test_perf_measurement_run.py"]
+# Earlier WAL and floor repairs remain recorded below. Linux qualification of
+# the expanded async WAL and indexed-insert measurements is outstanding.
+# fb44332: the three bench_encode_record_key_* floors were 0.005x (29 Ir, printed "0.0x")
+# and could never fail; floors under 0.01x are now refused, and the floors check runs in
+# CI and pre-push instead of nowhere.
+changes = ["ac19322", "b4cc02c", "77b5e3f", "fef4ebc", "fb44332"]
 
+[[finding]]
+id = "TST-10"
+title = "mTLS cluster test intermittently misses its 15 s replication deadline"
+area = "tests"
+severity = "medium"
+phase = 4
+status = "open"
+sources = ["scheduled-ci-2026-09-25"]
+evidence = ["crates/prkdb/tests/peer_mtls.rs:438", "https://github.com/prk-Jr/prkdb/actions/runs/36118013335"]
+
+[[finding]]
+id = "TST-11"
+title = "FaultFs::power_loss keeps the pre-crash synced baseline: a second power loss can resurrect data the first one lost"
+area = "tests"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["external-review-2026-10-02"]
+evidence = ["crates/prkdb-verify/src/faultfs.rs:313-368"]
+regression_tests = ["test:crates/prkdb-verify/src/faultfs.rs::tst11_a_persisted_truncation_survives_a_second_power_loss", "test:crates/prkdb-verify/src/faultfs.rs::tst11_a_persisted_create_truncation_survives_a_second_power_loss", "test:crates/prkdb-verify/src/faultfs.rs::tst11_a_kept_overwrite_survives_a_second_power_loss", "test:crates/prkdb-verify/src/faultfs.rs::tst11_a_torn_tail_is_not_re_torn_by_a_second_power_loss", "test:crates/prkdb-verify/src/faultfs.rs::tst11_a_lost_subdirectory_does_not_resurrect_its_children", "test:crates/prkdb-verify/src/faultfs.rs::tst11_a_durably_removed_subdirectory_does_not_resurrect_its_children", "test:crates/prkdb-verify/src/faultfs.rs::tst11_unsynced_entry_changes_stay_resolved_across_a_second_power_loss", "test:crates/prkdb-verify/src/faultfs.rs::tst11_power_loss_is_idempotent_without_intervening_writes"]
+changes = ["38da2b8"]
+
+[[finding]]
+id = "TST-12"
+title = "Perf and CI gates pass vacuously: WAL bench rule fails open, compaction tail unenforced, blanket perf_note override, WAL core never mutated"
+area = "tests"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["external-review-2026-10-02"]
+evidence = [
+  "scripts/wal_fast_rule.py:65",
+  "crates/prkdb/benches/wal_write_path.rs:14",
+  ".github/workflows/perf-gate.yml:223",
+  ".github/workflows/ci.yml:995",
+  ".github/workflows/ci.yml:208",
+  ".github/workflows/ci.yml:353",
+]
+regression_tests = ["script:scripts/wal_fast_rule.py", "script:scripts/check_perf_gate_floors.sh", "ci-job:ci.yml/perf-gate-floors", "ci-job:remediation-gate.yml/probe-wal-bench", "ci-job:ci.yml/mutants-core", "test:crates/prkdb-core/tests/wal_shutdown.rs::close_syncs_acknowledged_fast_write_before_returning", "test:crates/prkdb-core/tests/wal_shutdown.rs::drop_waits_for_final_sync_of_acknowledged_fast_write", "test:crates/prkdb-core/tests/wal_shutdown.rs::close_returns_final_fast_sync_failure", "test:crates/prkdb-core/tests/wal_metadata.rs::log_bytes_counts_headers_and_payloads_across_every_segment_after_reopen", "test:crates/prkdb-core/tests/wal_metadata.rs::delete_compaction_floor_is_monotonic_and_persisted_before_reopen", "test:crates/prkdb-core/tests/wal_metadata.rs::subscribing_at_the_same_ack_does_not_wake_existing_receivers", "test:crates/prkdb-core/tests/wal_metadata.rs::advancing_log_start_persists_it_without_losing_the_compaction_floor", "test:crates/prkdb-core/tests/wal_codec_boundaries.rs::throughput_preset_keeps_its_higher_threshold_and_fast_level", "test:crates/prkdb-core/tests/wal_codec_boundaries.rs::compression_preset_uses_zstd_at_its_lower_threshold", "test:crates/prkdb-core/tests/wal_codec_boundaries.rs::compression_starts_at_the_threshold_inclusively", "test:crates/prkdb-core/tests/wal_codec_boundaries.rs::uncompressed_decompression_accepts_the_exact_bound_including_zero", "test:crates/prkdb-core/tests/wal_codec_boundaries.rs::a_tiny_batch_records_the_codec_actually_used", "test:crates/prkdb-core/tests/wal_codec_boundaries.rs::an_exact_limit_frame_length_is_validated_before_payload_completeness"]
+# 72d1c75 benchmark job built examples deleted in Task 2.9; a7a4c8c wal_fast_rule.py
+# compared only cells present on both sides, passed a zero reference as ratio inf and
+# ignored rep counts, and nothing enforced the compaction p99 the bench claimed was gated
+# (K = 50, uncalibrated until a probe runs the compaction cells); 5c83909 the full gate
+# run never ran these self-tests; 8474c33 any added perf_note waived every regression;
+# 5b0ac78 no mutation job covered prkdb-core's WAL. a1c13d6 closes a further
+# inventory hole: missing/malformed instruction summaries cannot silently mark an
+# existing benchmark new. extract --self-test covers empty and partial inventories.
+# Enabling mutation CI exposed 106 core survivors on d8248e5; its checks are working,
+# but those behavioral coverage gaps remain required work before Task 2.25's gate.
+# The ff5d993 run has 100 survivors. Metadata 4894e77 and codec 2d0bfb5 catch
+# thirteen/six exact scoped mutations; the assembled Linux inventory still needs
+# remeasurement. Neither these local replays nor the successful standalone
+# remediation gate establish that the programme phase gate is complete.
+changes = ["72d1c75", "a7a4c8c", "5c83909", "8474c33", "5b0ac78", "a1c13d6", "3443964", "4894e77", "2d0bfb5", "bbde1f1585cd2fe25b3cba0e162e14908c37c5cb"]
+
+[[finding]]
+id = "TST-13"
+title = "Wall-clock TTL and timeout tests flake when durable I/O or scheduling is slow"
+area = "tests"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["ci-2026-10-02"]
+evidence = ["crates/prkdb/src/ttl.rs:436", "https://github.com/prk-Jr/prkdb/actions/runs/36982178554"]
+regression_tests = [
+  "test:crates/prkdb/src/ttl.rs::test_ttl_expiration",
+  "test:crates/prkdb/src/ttl.rs::expiry_survives_a_fresh_wrapper_via_persisted_metadata",
+  "test:crates/prkdb/src/rate_limit.rs::test_rate_limiter_refill",
+  "test:crates/prkdb-core/src/batching/accumulator.rs::test_accumulator_flush_on_timeout",
+]
+changes = ["78263e2"]
+
+[[finding]]
+id = "STO-10"
+title = "No data-directory lock: two processes can open and corrupt the same WAL"
+area = "storage"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["task-2.12-review-2026-10-01"]
+evidence = ["crates/prkdb/src/storage/wal_adapter.rs"]
+regression_tests = ["test:crates/prkdb-verify/tests/data_dir_lock.rs::a_second_open_in_process_is_locked", "test:crates/prkdb-verify/tests/data_dir_lock.rs::a_second_open_from_a_child_process_is_locked", "test:crates/prkdb-verify/tests/data_dir_lock.rs::the_lock_is_released_on_drop", "test:crates/prkdb-verify/tests/data_dir_lock.rs::the_lock_is_released_when_the_holder_is_sigkilled", "test:crates/prkdb-verify/tests/data_dir_lock.rs::every_multi_raft_data_directory_is_locked_while_open", "test:crates/prkdb-verify/tests/data_dir_lock.rs::faultfs_models_the_lock", "test:crates/prkdb-cli/tests/migrate.rs::migrate_on_a_locked_directory_refuses", "test:crates/prkdb-cli/tests/migrate.rs::migrate_on_a_live_multi_raft_root_refuses_each_member"]
+changes = ["75db3d6"]
+
+[[finding]]
+id = "STO-11"
+title = "decode_frame checks the frame kind before the CRC: a valid frame of an unknown kind is treated as a torn tail and the active segment is truncated"
+area = "storage"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["task-2.15b-design-2026-10-02"]
+evidence = [
+  "crates/prkdb-core/src/wal/frame.rs:132-135",
+  "crates/prkdb-core/src/wal/log.rs:514-524",
+  "docs/superpowers/specs/2026-10-02-streaming-log-design.md",
+]
+regression_tests = ["test:crates/prkdb-core/tests/wal_log.rs::an_unknown_frame_kind_with_a_valid_crc_refuses_and_never_truncates", "test:crates/prkdb-core/tests/wal_log.rs::an_unknown_frame_kind_in_a_sealed_segment_is_unsupported_format", "test:crates/prkdb-core/tests/wal_log.rs::a_bad_crc_at_the_end_of_the_last_segment_is_still_a_torn_tail", "test:crates/prkdb-core/tests/wal_log.rs::scan_from_refuses_a_valid_frame_of_an_unknown_kind", "test:crates/prkdb/tests/tripwires.rs::sto11_valid_frame_of_unknown_kind_refuses_and_is_never_truncated", "test:crates/prkdb-core/src/wal/frame.rs::a_valid_frame_of_an_unknown_kind_is_unsupported_kind", "test:crates/prkdb-core/src/wal/frame.rs::an_unknown_kind_with_a_bad_crc_is_bad_crc"]
+changes = ["c4b2db5"]
+
+[[finding]]
+id = "STO-12"
+title = "Batch::encode accepts an uncompressed batch over MAX_PAYLOAD_LEN when it compresses small; the write is acknowledged and the next open fails with ReplayFailed"
+area = "storage"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["external-review-2026-10-02"]
+evidence = [
+  "crates/prkdb-core/src/wal/batch.rs:124-150",
+  "crates/prkdb-core/src/wal/batch.rs:172-176",
+  "crates/prkdb-core/src/wal/log.rs:688-695",
+]
+regression_tests = ["test:crates/prkdb/tests/batch_size_limit.rs::sto12_a_batch_over_the_limit_is_refused_at_write_even_when_it_compresses_small", "test:crates/prkdb/tests/batch_size_limit.rs::sto12_a_batch_of_exactly_the_limit_round_trips_through_reopen", "test:crates/prkdb-core/src/wal/batch.rs::encode_refuses_a_raw_batch_the_decoder_would_refuse", "test:crates/prkdb-core/src/wal/batch.rs::a_raw_batch_of_exactly_the_limit_round_trips"]
+changes = ["7d823db"]
+
+[[finding]]
+id = "STO-18"
+title = "RecordBatch has no aggregate decoded-header limit: a 64 MiB body can allocate about 535 MB of empty header tuples"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["task-2.15b.2-review-carried-into-2.15b.3-2026-10-02"]
+evidence = [
+  "crates/prkdb-core/src/wal/records.rs",
+  "docs/superpowers/specs/2026-10-02-streaming-log-design.md",
+]
+regression_tests = [
+  "test:crates/prkdb-core/src/wal/records.rs::a_batch_over_the_header_budget_is_refused_at_encode_and_decode",
+  "test:crates/prkdb-core/src/wal/records.rs::compressed_batches_cannot_bypass_the_header_budget",
+  "test:crates/prkdb-core/src/wal/records.rs::an_exhausted_header_budget_is_checked_before_header_body_parsing",
+]
+changes = ["7330fc890f67279b8d446ada1649a77e808ac5b2"]
+
+[[finding]]
+id = "STO-13"
+title = "Dropping the last handle does not release the data-directory lock: a reopen right after the drop is refused as Locked"
+area = "storage"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["remediation-gate-ci-2026-10-02"]
+evidence = [
+  "https://github.com/prk-Jr/prkdb/actions/runs/36982186870",
+  "crates/prkdb-core/src/vfs/std_vfs.rs:84-91",
+  "crates/prkdb/src/batch_accumulator.rs:151",
+  "crates/prkdb/src/ttl.rs:180-184",
+]
+regression_tests = ["test:crates/prkdb-core/src/vfs/std_vfs.rs::dropping_the_guard_releases_the_lock_while_a_duplicate_descriptor_is_open", "test:crates/prkdb/tests/reopen_after_drop.rs::a_wal_adapter_reopens_right_after_its_drop_with_compaction_running", "test:crates/prkdb/tests/reopen_after_drop.rs::a_prkdb_reopens_right_after_its_drop", "test:crates/prkdb/tests/reopen_after_drop.rs::a_flushed_batching_handle_releases_the_directory_when_dropped", "test:crates/prkdb/tests/reopen_after_drop.rs::ttl_storage_releases_the_directory_when_dropped", "test:crates/prkdb/tests/reopen_after_drop.rs::ttl_storage_dropped_mid_tick_stops_at_the_next_key_and_releases_the_adapter", "test:crates/prkdb/tests/reopen_after_drop.rs::ttl_storage_dropped_during_a_parked_delete_releases_the_adapter", "test:crates/prkdb-cli/tests/backup_restore.rs::backup_then_restore_preserves_every_value", "test:crates/prkdb-core/src/vfs/std_vfs.rs::a_reused_file_identity_is_not_refused_while_the_old_guard_retires", "test:crates/prkdb/src/indexed_storage.rs::the_test_directory_outlives_its_open_adapter"]
+changes = ["c6a93e5", "8bf7c25", "0d3bfbe", "3307b28", "704cea9", "9b7bbdb", "bdb707c", "dc4588f"]
+
+[[finding]]
+id = "STO-14"
+title = "A runtime WAL scan silently skips the tail of a sealed segment cut exactly between two frames"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["external-review-2026-10-02"]
+evidence = ["crates/prkdb-core/src/wal/log.rs:947-990"]
+regression_tests = ["test:crates/prkdb-core/tests/wal_scan_edges.rs::scan_from_refuses_a_sealed_segment_cut_at_a_frame_boundary", "test:crates/prkdb-core/tests/wal_scan_edges.rs::scan_durable_from_flow_refuses_a_sealed_segment_cut_at_a_frame_boundary", "test:crates/prkdb-core/tests/wal_scan_edges.rs::a_scan_that_never_reaches_the_cut_end_is_unaffected", "test:crates/prkdb-core/tests/wal_scan_edges.rs::an_intact_log_scans_every_frame"]
+changes = ["5bc24ad", "24c967d"]
+
+[[finding]]
+id = "STO-15"
+title = "A roll between sampling a scan's cap and listing the segments lets the scan visit frames above the cap"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["external-review-2026-10-02"]
+evidence = ["crates/prkdb-core/src/wal/log.rs:947-990"]
+regression_tests = ["test:crates/prkdb-core/src/wal/log.rs::a_cap_sampled_before_a_roll_still_bounds_the_rolled_segment"]
+changes = ["5bc24ad", "24c967d"]
+
+[[finding]]
+id = "STO-16"
+title = "Opening a data directory under several missing directories syncs only the immediate parent: a power cut can drop the ancestors and an acknowledged Durable write"
+area = "storage"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["external-review-2026-10-02"]
+evidence = [
+  "crates/prkdb-core/src/wal/log.rs:470-476",
+  "crates/prkdb/src/storage/wal_adapter.rs:686-688",
+  "crates/prkdb/src/raft/partition_manager.rs:71",
+]
+regression_tests = ["test:crates/prkdb-core/tests/wal_durable_dirs.rs::every_missing_ancestor_is_durable_before_the_first_durable_ack", "test:crates/prkdb-core/tests/wal_durable_dirs.rs::create_dir_all_durable_syncs_the_parent_of_every_directory_it_creates", "test:crates/prkdb/tests/durable_data_dir.rs::every_missing_ancestor_of_the_data_directory_is_durable", "test:crates/prkdb-core/tests/wal_durable_dirs.rs::a_relative_path_syncs_the_working_directory_for_its_outermost_new_directory", "test:crates/prkdb-core/tests/wal_durable_dirs.rs::retry_after_parent_sync_failure_makes_existing_ancestors_durable", "test:crates/prkdb-core/tests/wal_durable_dirs.rs::another_open_under_an_unsynced_existing_ancestor_cannot_ack_durable", "test:crates/prkdb-core/tests/wal_durable_dirs.rs::std_vfs_empty_directory_sync_uses_the_working_directory_anchor", "test:crates/prkdb/tests/durable_data_dir.rs::every_missing_ancestor_of_a_durable_stream_is_durable"]
+changes = ["cd12b10", "6e7c9bf", "4d725cd", "041f991", "9b7bbdb"]
+
+[[finding]]
+id = "STO-17"
+title = "The WAL accepts an empty payload and writes a 0-length frame that recovery truncates together with every later acknowledged frame"
+area = "storage"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["external-review-2026-10-02"]
+evidence = ["crates/prkdb-core/src/wal/log.rs:688-697"]
+regression_tests = ["test:crates/prkdb-core/tests/wal_log.rs::an_empty_record_is_refused_before_queueing_and_later_writes_survive_a_reopen"]
+changes = ["095a58b", "b746113"]
+
+
+[[finding]]
+id = "STO-19"
+title = "WAL short reads expose fabricated bytes and recovery truncates acknowledged Durable frames"
+area = "storage"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["ci-mutation-review-2026-10-02"]
+evidence = ["crates/prkdb-core/src/wal/segment.rs:95", "crates/prkdb-core/src/wal/segment.rs:154", "https://github.com/prk-Jr/prkdb/actions/runs/37029506251"]
+# A valid seven-byte read sequence after full segment-header reads caused recovery
+# to truncate a 97-byte Durable WAL to its 24-byte header, losing two acknowledged
+# writes. Header reads also ignored the byte count and could falsely refuse opens.
+regression_tests = [
+  "test:crates/prkdb-core/tests/wal_short_reads.rs::seven_byte_reads_scan_every_frame_without_a_false_torn_tail",
+  "test:crates/prkdb-core/tests/wal_short_reads.rs::durable_recovery_through_short_reads_keeps_acknowledged_frames",
+  "test:crates/prkdb-core/tests/wal_short_reads.rs::short_reads_fill_a_frame_spanning_scan_chunks",
+  "test:crates/prkdb-core/tests/wal_short_reads.rs::short_reads_preserve_real_torn_tail_boundaries",
+  "test:crates/prkdb-core/tests/wal_short_reads.rs::a_failure_after_a_short_read_is_reported_as_io",
+  "test:crates/prkdb-core/tests/wal_short_reads.rs::completed_reads_do_not_issue_an_empty_follow_up_read",
+  "test:crates/prkdb-core/tests/wal_short_reads.rs::premature_eof_reports_the_actual_segment_header_length",
+]
+changes = ["d688c82c3bd06b3ee7d6ff97914375678c737b8e"]
+
+[[finding]]
+id = "TST-14"
+title = "CLI startup reports success before both transports bind; port fixtures race and can leak failed startup children"
+area = "testing"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["ci-startup-review-2026-10-03"]
+evidence = [
+  "https://github.com/prk-Jr/prkdb/actions/runs/37044717598",
+  "https://github.com/prk-Jr/prkdb/actions/runs/37104586743",
+  "https://github.com/prk-Jr/prkdb/actions/runs/37104588854",
+  "crates/prkdb-cli/src/commands/serve.rs",
+  "crates/prkdb-cli/tests/websocket_integration.rs",
+]
+regression_tests = [
+  "test:crates/prkdb-cli/tests/http_authz.rs::accepts_the_bootstrap_credential",
+  "test:crates/prkdb-cli/tests/http_authz.rs::probe_endpoints_stay_public",
+  "test:crates/prkdb-cli/tests/listener_startup.rs::occupied_http_port_fails_without_reporting_startup_success",
+  "test:crates/prkdb-cli/tests/listener_startup.rs::occupied_grpc_port_terminates_instead_of_serving_http",
+  "test:crates/prkdb-cli/tests/listener_startup.rs::invalid_tls_material_fails_without_reporting_startup_success",
+  "test:crates/prkdb-cli/tests/listener_startup.rs::ephemeral_ports_report_serving_endpoints_and_drop_closes_them",
+  "test:crates/prkdb-cli/tests/listener_startup.rs::simultaneous_servers_own_distinct_endpoints_and_directories",
+  "test:crates/prkdb-cli/tests/listener_startup.rs::cancelling_startup_owner_reaps_child_before_removing_its_directory",
+  "test:crates/prkdb-cli/tests/listener_startup.rs::sigterm_immediately_after_listening_record_exits_gracefully",
+  "test:crates/prkdb-cli/tests/tls_integration.rs::the_https_listener_serves_tls_and_refuses_plaintext",
+]
+changes = ["5cc9a721abd23c140cc0eb52a48f9e0a3c038757", "6caf56c43f792409c51555c64cc99ddbdd6830af"]
+
+[[finding]]
+id = "STO-20"
+title = "A stream directory's kind is unprotected: one flipped bit in FORMAT opens a stream as key/value, and migrations cannot see the kind"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["claude-stream-format-review-2026-10-03"]
+evidence = ["crates/prkdb/src/storage/format.rs:126-164", "crates/prkdb/src/storage/migrations.rs:13-19", "crates/prkdb-cli/src/commands/migrate.rs:80-92"]
+# A newline flipped to another character merged `kind = "stream"` into the line before;
+# the marker parsed as kv and an empty stream directory opened as a key/value store. A
+# future migration had only a kv marker to rewrite FORMAT with.
+regression_tests = [
+  "test:crates/prkdb/src/storage/format.rs::no_single_bit_flip_turns_a_stream_marker_into_a_kv_marker",
+  "test:crates/prkdb/src/storage/format.rs::a_stream_marker_without_its_checksum_is_refused",
+  "test:crates/prkdb/src/storage/format.rs::a_checksum_that_is_wrong_or_not_last_is_refused",
+  "test:crates/prkdb/src/storage/format.rs::a_stream_marker_ends_with_a_checksum_of_everything_before_it",
+  "test:crates/prkdb-cli/tests/migrate.rs::migrate_on_a_stream_directory_reports_its_kind",
+  "test:crates/prkdb-cli/tests/migrate.rs::migrate_on_a_partitioned_stream_reports_each_partition_as_a_stream",
+]
+changes = ["131599a", "981afe6"]
+
+[[finding]]
+id = "STO-21"
+title = "Unbounded stream partition counts amplify manifests into OS writer threads and file handles"
+area = "streams"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["claude-stream-format-review-2026-10-03"]
+evidence = ["crates/prkdb/src/stream_log/manifest.rs", "crates/prkdb/src/stream_log/partitioned.rs"]
+regression_tests = [
+  "test:crates/prkdb/src/stream_log/manifest.rs::partition_count_cap_applies_to_encode_and_crc_valid_decode",
+  "test:crates/prkdb/tests/stream_partitions.rs::excessive_partition_counts_refuse_before_filesystem_access",
+  "test:crates/prkdb/tests/stream_partitions.rs::excessive_persisted_partition_count_reports_limit_without_modification",
+]
+changes = ["f58781de3cbcc242a82bc6bd11dd80c10839aaa8"]
+
+[[finding]]
+id = "STO-22"
+title = "Published stream partitions can be recreated at LSN 1 after identity or WAL loss, while extra numeric directories are ignored"
+area = "streams"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["claude-stream-format-review-2026-10-03", "codex-independent-format-review-2026-10-03"]
+evidence = ["crates/prkdb/src/stream_log/partitioned.rs", "crates/prkdb-core/src/wal/log.rs"]
+regression_tests = [
+  "test:crates/prkdb/tests/stream_partitions.rs::published_wiped_partition_refuses_before_any_partition_recovery",
+  "test:crates/prkdb/tests/stream_partitions.rs::published_partition_requires_a_stream_marker_before_recovery",
+  "test:crates/prkdb/tests/stream_partitions.rs::published_partition_with_only_format_refuses_before_any_recovery",
+  "test:crates/prkdb/tests/stream_partitions.rs::out_of_range_partition_directories_are_refused_without_provisioning",
+  "test:crates/prkdb/tests/stream_partitions.rs::numeric_partition_aliases_are_refused_without_recovery_or_data_loss",
+  "test:crates/prkdb/tests/stream_partitions.rs::retained_empty_partition_cannot_finish_manifest_creation",
+]
+changes = ["995407cfbc7ac17aaefec0c2e5e20b69879499ed"]
+
+[[finding]]
+id = "STO-23"
+title = "Unknown stream and Records versions are classified as corruption, and future FORMAT markers are parsed using the current checksum schema"
+area = "streams"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["claude-stream-format-review-2026-10-03", "codex-independent-format-review-2026-10-03"]
+evidence = ["crates/prkdb/src/stream_log/partitioned.rs", "crates/prkdb-core/src/wal/records.rs", "crates/prkdb/src/storage/format.rs"]
+regression_tests = [
+  "test:crates/prkdb/tests/stream_partitions.rs::crc_valid_future_manifest_is_unsupported_and_preserved",
+  "test:crates/prkdb/tests/stream_log.rs::future_records_version_is_unsupported_on_open_without_truncation",
+  "test:crates/prkdb/tests/stream_log.rs::future_records_version_is_unsupported_on_live_read",
+  "test:crates/prkdb/tests/format_v2.rs::future_stream_marker_schema_is_refused_by_version_without_recovery",
+  "test:crates/prkdb/tests/format_v2.rs::an_ambiguous_future_format_number_remains_corruption",
+  "test:crates/prkdb/src/storage/format.rs::a_quoted_integer_format_parses",
+]
+changes = ["d3ae8c98b748b26c2af9d2828beb05c63cf80a15", "123e4c27df26b5469a6a1d8a5e70921b3a8e30b0", "4a6aee9866f713bd0749bec4ae2ff27a66affa0d", "24bef40b7a195cb4a935576d14c090fca4364090"]
+
+[[finding]]
+id = "STO-24"
+title = "The kind-aware migration marker writer advertises the build's final version instead of each completed step's target"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["codex-independent-format-review-2026-10-03"]
+evidence = ["crates/prkdb/src/storage/format.rs", "crates/prkdb/src/storage/migrations.rs"]
+regression_tests = ["test:crates/prkdb/src/storage/migrations.rs::migration_marker_records_each_step_target_and_preserves_kind"]
+changes = ["6e9c783f1288917a53754ca201bba1641dea7e2e"]
+
+# PR #96 landed the three fixes below as 9c4345a (original commit bcdddca367c58bcd120f4c45663c143946204d76).
 [[finding]]
 id = "EVT-09"
 title = "WebSocket client announces readiness before the server captures the latest offset"
@@ -652,7 +1133,7 @@ status = "fixed"
 sources = ["ci-43588912071-2026-11-18"]
 evidence = ["crates/prkdb-client/src/ws.rs", "crates/prkdb-cli/src/commands/serve.rs", "https://github.com/prk-Jr/prkdb/actions/runs/43588912071"]
 regression_tests = ["test:crates/prkdb-client/src/ws.rs::connected_is_emitted_once_from_the_server_acknowledgement", "test:crates/prkdb-client/src/ws.rs::an_error_before_subscription_readiness_does_not_emit_connected"]
-changes = ["bcdddca367c58bcd120f4c45663c143946204d76"]
+changes = ["9c4345a0636a7aaca08f3b9a28c9a12e3a0a445b"]
 
 [[finding]]
 id = "TST-15"
@@ -664,7 +1145,7 @@ status = "fixed"
 sources = ["ci-43710386790-2026-11-18"]
 evidence = ["crates/prkdb/src/storage/collection_partitioned_adapter.rs", "https://github.com/prk-Jr/prkdb/actions/runs/43710386790"]
 regression_tests = ["test:crates/prkdb/src/storage/collection_partitioned_adapter.rs::the_aggregate_publish_total_sums_across_collections"]
-changes = ["bcdddca367c58bcd120f4c45663c143946204d76"]
+changes = ["9c4345a0636a7aaca08f3b9a28c9a12e3a0a445b"]
 
 [[finding]]
 id = "TST-16"
@@ -676,7 +1157,7 @@ status = "fixed"
 sources = ["ci-43588912071-2026-11-18"]
 evidence = ["crates/prkdb-cli/tests/websocket_integration.rs", "https://github.com/prk-Jr/prkdb/actions/runs/43588912071"]
 regression_tests = ["test:crates/prkdb-cli/tests/websocket_integration.rs::parallel_websocket_servers_keep_their_databases_isolated", "test:crates/prkdb-cli/tests/websocket_integration.rs::test_websocket_streaming_flow", "test:crates/prkdb-cli/tests/websocket_integration.rs::test_websocket_resume_from_offset"]
-changes = ["bcdddca367c58bcd120f4c45663c143946204d76"]
+changes = ["9c4345a0636a7aaca08f3b9a28c9a12e3a0a445b"]
 
 [[phase]]
 id = 0
@@ -707,7 +1188,7 @@ gate_evidence = ["https://github.com/prk-Jr/prkdb/actions/runs/35961505905", "ht
 [[phase]]
 id = 2
 title = "Format v2 and single-node root fixes"
-status = "not_started"
+status = "in_progress"
 gate = [
   "all Phase 2 findings verified",
   "Phase 2 blocking profile (§7.1) at 10k seeds green in both modes",
@@ -747,3 +1228,26 @@ gate = [
   "docs build strict",
   "compose smoke green",
 ]
+
+[[finding]]
+id = "KEY-09"
+title = "Stream key routing uses platform-sized Rust Hash framing"
+area = "streams"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["stream-format-review-b107521"]
+evidence = ["crates/prkdb/src/stream_log/partitioned.rs", "crates/prkdb/src/stream_log/manifest.rs"]
+regression_tests = ["test:crates/prkdb/tests/stream_partitions.rs::raw_byte_routing_golden_vectors_survive_reopen", "test:crates/prkdb/tests/stream_partitions.rs::legacy_routing_manifest_is_refused_before_partition_recovery"]
+changes = ["d3ae8c98b748b26c2af9d2828beb05c63cf80a15"]
+
+
+[[finding]]
+id = "EVT-08"
+title = "Versioned group offset decoding changed the public error classification"
+area = "events"
+severity = "low"
+phase = 2
+status = "fixed"
+regression_tests = ["test:crates/prkdb/tests/consumer_tests.rs::offset_group_decode_errors_preserve_deserialization_classification", "test:crates/prkdb/tests/consumer_tests.rs::offset_group_backend_scan_errors_preserve_storage_classification"]
+changes = ["9ff52fda117c3944deac1b0c88f5bd8b9d4f42ad"]

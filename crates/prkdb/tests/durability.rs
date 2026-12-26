@@ -8,8 +8,9 @@
 //! holds your data tomorrow — completely unverified, and it was in fact broken by three
 //! independent defects at once:
 //!
-//! 1. **`MmapLogSegment::create` truncates.** Opening a data directory called `create`,
-//!    which passes `truncate(true)`, so the log was zeroed on open. `open` existed and was
+//! 1. **The mmap log segment's `create` truncated** (that WAL is deleted since Task 2.9).
+//!    Opening a data directory called `create`, which passes `truncate(true)`, so the log
+//!    was zeroed on open. `open` existed and was
 //!    correct; the path a user reaches never called it. Fixed by `open_or_create`.
 //! 2. **`WalStorageAdapter::new_with_config` never rebuilt the index.** `open` and
 //!    `open_async` both did, but the constructor `PrkDb::builder().with_data_dir()` reaches
@@ -24,8 +25,12 @@
 //! These tests deliberately use the public `PrkDb` API through a real data directory,
 //! because that is the combination that was broken while every layer looked fine alone.
 
+use prkdb::storage::WalStorageAdapter;
 use prkdb::PrkDb;
+use prkdb_core::wal::{SyncMode, WalConfig};
+use prkdb_types::storage::StorageAdapter;
 use std::path::Path;
+use std::sync::Arc;
 
 fn open(dir: &Path) -> PrkDb {
     PrkDb::builder()
@@ -289,7 +294,7 @@ async fn get_changes_since_works_for_a_single_collection() {
         .storage()
         .get_changes_since(0)
         .await
-        .expect("one collection means one WAL, so the offset is unambiguous");
+        .expect("one WAL, so the offset is unambiguous");
     assert!(
         changes.len() >= 2,
         "expected both writes in the change stream, got {}",
@@ -297,49 +302,76 @@ async fn get_changes_since_works_for_a_single_collection() {
     );
 }
 
-/// A multi-collection database can be replicated, one collection at a time (S-09).
+#[derive(
+    prkdb_macros::Collection, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize,
+)]
+struct ReplUser {
+    #[id]
+    id: String,
+}
+
+#[derive(
+    prkdb_macros::Collection, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize,
+)]
+struct ReplOrder {
+    #[id]
+    id: String,
+}
+
+/// A multi-collection database can be replicated one collection at a time (S-09).
 ///
-/// `get_changes_since` takes a bare offset and cannot address a position across
-/// independent per-collection logs. `changes_in_collection` names the collection, which
-/// makes the pair a real cursor — and `fetch_segment` carries that name for exactly this
-/// reason, having previously ignored the `segment_id` it already had.
+/// `fetch_segment` carries the collection's persisted name, and `changes_in_collection`
+/// returns that collection's changes after the (global, since D11) log offset, keys
+/// intact: the key codec's collection id is what selects them (KEY-01), never a parsed
+/// `collection:` prefix.
 #[tokio::test(flavor = "multi_thread")]
 async fn changes_can_be_read_per_collection() {
+    use prkdb::keys::decode_key;
     use prkdb_types::replication::Change;
 
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
 
-    db.storage().put(b"users:alice", b"1").await.unwrap();
-    db.storage().put(b"users:bob", b"2").await.unwrap();
-    db.storage().put(b"orders:x", b"3").await.unwrap();
+    for id in ["alice", "bob"] {
+        db.collection::<ReplUser>()
+            .put(ReplUser { id: id.into() })
+            .await
+            .unwrap();
+    }
+    db.collection::<ReplOrder>()
+        .put(ReplOrder { id: "x".into() })
+        .await
+        .unwrap();
 
+    let key_of = |change: &Change| match change {
+        Change::Put { key, .. } | Change::Delete { key, .. } => key.clone(),
+    };
     let users = db
         .storage()
-        .changes_in_collection("users", 0)
+        .changes_in_collection("repl_user", 0)
         .await
         .expect("naming the collection makes the cursor unambiguous");
     assert_eq!(users.len(), 2, "expected both users writes, got {users:?}");
 
-    // Keys must come back in the form a consumer can replay through `put`, not the
-    // collection-stripped form the inner adapter stores.
-    for change in &users {
-        let key = match change {
-            Change::Put { key, .. } | Change::Delete { key, .. } => key,
-        };
-        assert!(
-            key.starts_with(b"users:"),
-            "a replicated key must carry its collection, got {:?}",
-            String::from_utf8_lossy(key)
-        );
-    }
+    // Keys come back as stored, so a consumer can replay them through `put`, and every
+    // one carries the collection's id.
+    let ids: Vec<_> = users
+        .iter()
+        .map(|c| decode_key(&key_of(c)).expect("a codec key").1)
+        .collect();
+    assert_eq!(ids[0], ids[1], "both users changes are one collection's");
 
     let orders = db
         .storage()
-        .changes_in_collection("orders", 0)
+        .changes_in_collection("repl_order", 0)
         .await
         .expect("the other collection reads independently");
     assert_eq!(orders.len(), 1);
+    assert_ne!(
+        decode_key(&key_of(&orders[0])).unwrap().1,
+        ids[0],
+        "two collections, two ids"
+    );
 
     // A collection that does not exist yet is early, not wrong.
     assert!(db
@@ -350,38 +382,134 @@ async fn changes_can_be_read_per_collection() {
         .is_empty());
 }
 
-/// `fetch_segment` must not report success while streaming nothing (S-09).
+/// A multi-collection database replicates through one cursor (S-09, inverted by D11).
 ///
-/// `CollectionPartitionedAdapter` does not implement `get_changes_since` — merging N
-/// independent WALs into one ordered change stream is a design decision, not a forwarding
-/// fix, because offsets are not comparable across collections.
+/// Before D11 this adapter held one WAL per collection, each numbering its records from
+/// 1, so a bare offset could not address a position across them and `get_changes_since`
+/// refused. Since Task 2.9b every collection is in the one WAL at the data directory
+/// root: one log has one order, and the change stream spans collections in commit order.
 ///
-/// What *was* fixable, and is fixed, is the failure mode: the RPC logged the error and
-/// ended the stream, so the caller received a successful response carrying no data and
-/// concluded there was nothing to replicate. An empty log and an unreadable one must not
-/// look the same.
-///
-/// This test pins the adapter-level behaviour. When a cross-collection change stream is
-/// designed, invert it.
+/// (The S-09 fix in `FetchSegment` stays: an unreadable log must still not look empty.)
 #[tokio::test(flavor = "multi_thread")]
-async fn get_changes_since_is_unsupported_and_says_so() {
+async fn get_changes_since_spans_collections_in_commit_order() {
+    use prkdb_types::replication::Change;
+
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     db.storage().put(b"users:a", b"1").await.unwrap();
+    db.storage().put(b"orders:x", b"2").await.unwrap();
+    db.storage().put(b"users:b", b"3").await.unwrap();
 
-    // A second collection makes the cursor ambiguous.
-    db.storage().put(b"orders:x", b"1").await.unwrap();
-
-    let err = db
+    let keys: Vec<Vec<u8>> = db
         .storage()
         .get_changes_since(0)
         .await
-        .expect_err("the partitioned adapter cannot merge per-collection change streams");
-
-    let text = err.to_string();
-    assert!(
-        text.contains("independent WAL") && text.contains("orders") && text.contains("users"),
-        "the refusal must name the collections and the reason, not just say \"not \
-         supported\": {text}"
+        .expect("one WAL, so the offset is unambiguous across collections")
+        .into_iter()
+        .map(|c| match c {
+            Change::Put { key, .. } | Change::Delete { key, .. } => key,
+        })
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            b"users:a".to_vec(),
+            b"orders:x".to_vec(),
+            b"users:b".to_vec()
+        ],
+        "every collection's changes, in the order they were committed"
     );
+}
+
+fn wal_config(dir: &Path, segment_bytes: u64) -> WalConfig {
+    WalConfig {
+        log_dir: dir.to_path_buf(),
+        segment_bytes,
+        sync_mode: SyncMode::Fast, // concurrency test: sync cost is not what is measured
+        ..WalConfig::test_config()
+    }
+}
+
+/// STO-03 + STO-05: with many writers racing on the same keys, the value a reader sees
+/// before a restart is the value recovery produces after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_same_key_live_equals_recovered() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = {
+        let db = Arc::new(WalStorageAdapter::new(wal_config(dir.path(), 8 * 1024)).unwrap());
+        let mut tasks = Vec::new();
+        for w in 0..8u32 {
+            let db = db.clone();
+            tasks.push(tokio::spawn(async move {
+                for round in 0..300u32 {
+                    let key = format!("hot-{}", round % 4);
+                    if round % 17 == w {
+                        db.delete(key.as_bytes()).await.unwrap();
+                    } else {
+                        db.put(key.as_bytes(), format!("w{w}-r{round}").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let mut live = Vec::new();
+        for k in 0..4 {
+            live.push(db.get(format!("hot-{k}").as_bytes()).await.unwrap());
+        }
+        db.flush().await.unwrap();
+        live
+    };
+    let db = WalStorageAdapter::open_async(wal_config(dir.path(), 8 * 1024))
+        .await
+        .unwrap();
+    for (k, want) in live.iter().enumerate() {
+        assert_eq!(
+            &db.get(format!("hot-{k}").as_bytes()).await.unwrap(),
+            want,
+            "hot-{k}"
+        );
+    }
+}
+
+/// STO-08: `WalConfig::segment_bytes` decides when a segment rolls.
+#[tokio::test(flavor = "multi_thread")]
+async fn segment_bytes_is_honored() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = WalStorageAdapter::new(wal_config(dir.path(), 64 * 1024)).unwrap();
+    for i in 0..256u32 {
+        db.put(format!("k{i}").as_bytes(), &vec![b'v'; 4096])
+            .await
+            .unwrap();
+    }
+    db.flush().await.unwrap();
+    let segments: Vec<u64> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "wal"))
+        .map(|p| std::fs::metadata(p).unwrap().len())
+        .collect();
+    assert!(
+        segments.len() >= 16,
+        "1 MiB of writes in 64 KiB segments: {segments:?}"
+    );
+    assert!(
+        segments.iter().all(|&len| len <= 64 * 1024),
+        "a segment overran: {segments:?}"
+    );
+}
+
+/// A format-1 directory (old files, no `FORMAT` marker) is refused by name, never opened
+/// as an empty database next to the old log (Task 2.11's open rules).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_format_1_directory_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("mmap_segment_0")).unwrap();
+    let err = WalStorageAdapter::new(wal_config(dir.path(), 1 << 20))
+        .err()
+        .expect("must refuse");
+    assert!(err.to_string().contains("format 1"), "{err}");
 }

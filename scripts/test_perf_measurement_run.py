@@ -34,6 +34,18 @@ class OverlayTests(unittest.TestCase):
         self.assertFalse(run.needs_legacy(Path(run.BENCH).read_bytes()))
         with self.assertRaises(gate.GateError): run.needs_legacy(b'unknown benchmark definition')
 
+    def test_historical_overlay_is_exact_and_separate_from_phase_two(self):
+        measured = Path(run.MEASURED).read_bytes()
+        self.assertEqual(run.checked_harness(measured), measured)
+        self.assertFalse(run.needs_legacy(measured))
+        phase_two = Path(run.BENCH).read_bytes()
+        self.assertIn(b'fn bench_stream_append_100(', phase_two)
+        for bad in (measured + b' ', phase_two):
+            with self.assertRaises(gate.GateError):
+                run.checked_harness(bad)
+        with self.assertRaises(gate.GateError):
+            run.needs_legacy(phase_two.replace(b'bench_stream_append_100', b'renamed'))
+
     def test_controls_work_in_clean_history_without_original_pr_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -100,6 +112,26 @@ version = "0.2.2"
         gate.lock_overlay(before, actual)
         self.assertEqual(gate.lock_packages(actual), gate.lock_packages(repaired))
         with self.assertRaises(gate.GateError): run.overlay_lock_text(before, overlay.replace("valgrind-requests", "unrelated"))
+
+    def test_existing_client_request_edges_preserve_exact_source_lock(self):
+        # The two revisions can already depend on different client versions.
+        source = """version = 4
+[[package]]
+name = "gungraun"
+version = "0.19.4"
+dependencies = [
+ "cty",
+ "valgrind-requests",
+]
+[[package]]
+name = "cty"
+version = "0.2.2"
+[[package]]
+name = "valgrind-requests"
+version = "1.1.0"
+"""
+        overlay = source.replace('"1.1.0"', '"1.2.0"')
+        self.assertEqual(run.overlay_lock_text(source, overlay), source)
 
     def test_later_source_dependency_change_is_not_rejected_by_frozen_origin(self):
         repaired = Path('Cargo.lock').read_text()

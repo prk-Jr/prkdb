@@ -38,6 +38,9 @@ pub enum Error {
 /// Storage-specific errors
 #[derive(Error, Debug, PartialEq, Eq, Clone)]
 pub enum StorageError {
+    #[error("unsupported: {0}")]
+    UnsupportedCapability(String),
+
     #[error("Failed to access underlying store: {0}")]
     BackendError(String),
 
@@ -138,6 +141,40 @@ pub enum StorageError {
 
     #[error("Validation failed: {0}")]
     Validation(String),
+
+    /// The data directory is at a format this build does not read (spec 2b, D3): no
+    /// `FORMAT` file on a non-empty directory (format 1), or a `FORMAT` naming another
+    /// version. The text names the format found and points at the upgrade guide; nothing
+    /// was written to the directory.
+    #[error("{0}")]
+    UnsupportedFormat(String),
+
+    /// The data directory is open in another process, or already open in this one (its
+    /// `LOCK` is held, STO-10). Nothing was read or written; retry once the holder has
+    /// closed it. The text names the directory and, when known, the holder's pid.
+    #[error("{0}")]
+    Locked(String),
+
+    /// A change-stream cursor is below the compaction floor (Task 2.15): compaction has
+    /// rewritten or removed frames above the cursor, so the changes after it are no longer
+    /// complete (dropped deletes and overwritten values are gone). Reading on would
+    /// silently diverge; the consumer must resynchronise from a snapshot and continue
+    /// from an offset at or above `floor`.
+    #[error(
+        "change cursor {cursor} is below the compaction floor {floor}: the changes after it \
+         were compacted away; resynchronise from a snapshot and resume at or above {floor}"
+    )]
+    CompactedCursor { cursor: u64, floor: u64 },
+
+    #[error("offset {requested} is outside the stream [{floor}, {end}]: records below {floor} were removed by retention; resume at or above {floor}")]
+    OffsetOutOfRange {
+        requested: u64,
+        floor: u64,
+        end: u64,
+    },
+
+    #[error("committed offset {committed} diverged from the stream: {reason}")]
+    OffsetDiverged { committed: u64, reason: String },
 }
 
 /// Compute handler errors

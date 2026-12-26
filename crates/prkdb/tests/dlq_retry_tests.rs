@@ -1,8 +1,5 @@
 use prkdb::compute::Context;
-use prkdb::outbox::{
-    dlq_is_empty_for, drain_dlq_for, make_dlq_id_for_type, save_dlq_event_for, DlqRecord,
-    OutboxRecord,
-};
+use prkdb::outbox::{dlq_is_empty_for, drain_dlq_for, save_dlq_event_for, DlqRecord, OutboxRecord};
 use prkdb::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -54,13 +51,12 @@ async fn dlq_retry_flow() {
 
     // Put an event, then manually place a DLQ record simulating a previous failure
     db.collection::<Ev>().put(Ev { id: 1 }).await.unwrap();
-    let dlq_id = make_dlq_id_for_type::<Ev>();
     let rec = DlqRecord {
         event: OutboxRecord::Put(Ev { id: 1 }),
         attempts: 0,
         last_error: None,
     };
-    save_dlq_event_for::<Ev>(&db, &dlq_id, &rec).await.unwrap();
+    save_dlq_event_for::<Ev>(&db, &rec).await.unwrap();
 
     // Retry twice; first will re-enqueue with attempts=1, second should succeed and remove
     drain_dlq_for::<Ev>(&db, 3).await.unwrap();

@@ -1,3 +1,6 @@
+// Spec §8. Discarded results on durability and commit paths must be justified.
+#![deny(clippy::let_underscore_must_use, clippy::let_underscore_future)]
+
 // PERFORMANCE OPTIMIZATION: Use mimalloc for 10-15% faster allocations
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -14,6 +17,7 @@ pub mod authz; // Principals, roles and grants (spec R12)
 mod batch_accumulator;
 pub mod builder;
 pub mod cache; // LRU cache layer
+pub mod catalog; // Collection catalog: persisted name -> collection id (KEY-01)
 pub mod collection_handle;
 pub mod compute; // Stub module
 pub mod consumer;
@@ -23,6 +27,7 @@ pub mod dlq; // Dead Letter Queue support
 mod error;
 pub mod indexed_storage; // Secondary index support
 pub mod joins;
+pub mod keys; // Key codec: [ns_len][ns][collection id][key] (KEY-01)
 mod metrics;
 pub mod observability;
 pub mod outbox;
@@ -34,6 +39,7 @@ pub mod rate_limit; // Rate limiting for operations
 pub mod replication;
 pub mod scheduler;
 pub mod storage;
+pub mod stream_log;
 pub mod streaming;
 pub mod transaction;
 pub mod ttl;

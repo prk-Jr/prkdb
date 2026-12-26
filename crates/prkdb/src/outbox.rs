@@ -1,14 +1,12 @@
 use crate::compute::{ComputeHandler, Context, StatefulCompute};
-use bincode::{
-    config,
-    serde::{decode_from_slice, encode_to_vec},
-};
+use bincode::{config, serde::encode_to_vec};
+use prkdb_types::codec::decode_serde;
 use prkdb_types::collection::{ChangeEvent, Collection};
 use prkdb_types::error::StorageError;
+use prkdb_types::event::EventSeq;
 use prkdb_types::storage::StorageAdapter;
 use serde::{de::DeserializeOwned, Serialize};
 use std::any::TypeId;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{info, instrument, warn};
@@ -46,16 +44,16 @@ impl<C: Collection> From<ChangeEvent<C>> for OutboxRecord<C> {
 
 pub async fn save_outbox_event<C: Collection + Serialize + DeserializeOwned>(
     storage: &dyn StorageAdapter,
-    id: &str,
+    stream: &str,
     event: &OutboxRecord<C>,
-) -> Result<(), StorageError> {
+) -> Result<EventSeq, StorageError> {
     let env = OutboxEnvelope {
         ts_millis: prkdb_types::clock::unix_millis(),
         event: event.clone(),
     };
     let bytes = encode_to_vec(&env, config::standard())
         .map_err(|e| StorageError::Serialization(e.to_string()))?;
-    storage.outbox_save(id, &bytes).await
+    storage.event_append(stream, &bytes).await
 }
 
 /// Save a batch of outbox events as a single record (Phase 4 optimization)
@@ -63,10 +61,10 @@ pub async fn save_outbox_event<C: Collection + Serialize + DeserializeOwned>(
 pub async fn outbox_save_batch<C: Collection + Serialize + DeserializeOwned>(
     storage: &dyn StorageAdapter,
     events: Vec<OutboxRecord<C>>,
-    partition: Option<u32>,
-) -> Result<(), StorageError> {
+    stream: &str,
+) -> Result<EventSeq, StorageError> {
     if events.is_empty() {
-        return Ok(());
+        return Err(StorageError::Validation("Empty outbox batch".to_string()));
     }
 
     // Determine batch type from first event
@@ -111,23 +109,12 @@ pub async fn outbox_save_batch<C: Collection + Serialize + DeserializeOwned>(
         }
     };
 
-    let id = make_outbox_id_for_type::<C>(partition);
-    save_outbox_event(storage, &id, &batch_record).await
+    save_outbox_event(storage, stream, &batch_record).await
 }
 
-static OUTBOX_SEQ: AtomicU64 = AtomicU64::new(1);
-
-pub fn make_outbox_id_for_type<C: Collection>(partition: Option<u32>) -> String {
-    // type_prefix:partition:id where id is a monotonic counter for ordering
-    // Including partition enables efficient filtering by consumers
-    let seq = OUTBOX_SEQ.fetch_add(1, Ordering::SeqCst);
-    let partition_id = partition.unwrap_or(0);
-    format!(
-        "{}:{}:{:020}",
-        std::any::type_name::<C>(),
-        partition_id,
-        seq
-    )
+/// The stream prefix shared by all events in a collection partition.
+pub fn event_stream<C: Collection>(partition: Option<u32>) -> String {
+    format!("{}:{}", C::persisted_name(), partition.unwrap_or(0))
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -145,31 +132,26 @@ where
     pub last_error: Option<String>,
 }
 
-pub fn make_dlq_id_for_type<C: Collection>() -> String {
-    let seq = OUTBOX_SEQ.fetch_add(1, Ordering::SeqCst);
-    format!("dlq:{}:{:020}", std::any::type_name::<C>(), seq)
-}
-
 pub async fn save_dlq_event<C: Collection + Serialize + DeserializeOwned>(
     storage: &dyn StorageAdapter,
-    id: &str,
     record: &DlqRecord<C>,
-) -> Result<(), StorageError> {
+) -> Result<EventSeq, StorageError> {
     let bytes = encode_to_vec(record, config::standard())
         .map_err(|e| StorageError::Serialization(e.to_string()))?;
-    storage.outbox_save(id, &bytes).await
+    storage
+        .event_append(&format!("dlq:{}", C::persisted_name()), &bytes)
+        .await
 }
 
 pub async fn save_dlq_event_for<C: Collection + Serialize + DeserializeOwned>(
     db: &PrkDb,
-    id: &str,
     record: &DlqRecord<C>,
-) -> Result<(), StorageError> {
-    save_dlq_event::<C>(db.storage.as_ref(), id, record).await
+) -> Result<EventSeq, StorageError> {
+    save_dlq_event::<C>(db.storage.as_ref(), record).await
 }
 
 pub async fn dlq_is_empty_for<C: Collection>(db: &PrkDb) -> Result<bool, StorageError> {
-    let prefix = format!("dlq:{}:", std::any::type_name::<C>());
+    let prefix = format!("dlq:{}:", C::persisted_name());
     let entries = db.storage.outbox_list().await?;
     Ok(!entries.iter().any(|(k, _)| k.starts_with(&prefix)))
 }
@@ -181,7 +163,7 @@ where
     C::Id: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
     let entries = db.storage.outbox_list().await?;
-    let prefix = format!("{}:", std::any::type_name::<C>());
+    let prefix = format!("{}:", C::persisted_name());
     let mut ours: Vec<(String, Vec<u8>)> = entries
         .into_iter()
         .filter(|(k, _)| k.starts_with(&prefix))
@@ -189,16 +171,14 @@ where
     ours.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (id, bytes) in ours {
-        let rec: OutboxRecord<C> =
-            match decode_from_slice::<OutboxRecord<C>, _>(&bytes, config::standard()) {
-                Ok((r, _)) => r,
-                Err(_) => {
-                    let (env, _): (OutboxEnvelope<C>, _) =
-                        decode_from_slice(&bytes, config::standard())
-                            .map_err(|e| StorageError::Deserialization(e.to_string()))?;
-                    env.event
-                }
-            };
+        let rec: OutboxRecord<C> = match decode_serde::<OutboxRecord<C>>(&bytes) {
+            Ok((r, _)) => r,
+            Err(_) => {
+                let (env, _): (OutboxEnvelope<C>, _) = decode_serde(&bytes)
+                    .map_err(|e| StorageError::Deserialization(e.to_string()))?;
+                env.event
+            }
+        };
 
         // Publish to event bus and trigger compute handlers, mirroring live behavior
         match rec.clone() {
@@ -210,9 +190,9 @@ where
                             handler_any.downcast_ref::<Arc<dyn ComputeHandler<C, PrkDb>>>()
                         {
                             let ctx = Context { db: db.clone() };
-                            if let Err(e) = concrete_handler.on_put(&item, &ctx).await {
-                                warn!(error = %e, "handler put failed");
-                            }
+                            concrete_handler.on_put(&item, &ctx).await.map_err(|e| {
+                                StorageError::Internal(format!("outbox handler failed: {e}"))
+                            })?;
                         }
                     }
                 }
@@ -220,6 +200,10 @@ where
                     if let Some(sender) =
                         sender_any.downcast_ref::<broadcast::Sender<ChangeEvent<C>>>()
                     {
+                        #[allow(
+                            clippy::let_underscore_must_use,
+                            reason = "Broadcast is optional when there are no live subscribers"
+                        )]
                         let _ = sender.send(ChangeEvent::Put(item));
                     }
                 }
@@ -232,9 +216,12 @@ where
                             handler_any.downcast_ref::<Arc<dyn ComputeHandler<C, PrkDb>>>()
                         {
                             let ctx = Context { db: db.clone() };
-                            if let Err(e) = concrete_handler.on_delete(&id_val, &ctx).await {
-                                warn!(error = %e, "handler delete failed");
-                            }
+                            concrete_handler
+                                .on_delete(&id_val, &ctx)
+                                .await
+                                .map_err(|e| {
+                                    StorageError::Internal(format!("outbox handler failed: {e}"))
+                                })?;
                         }
                     }
                 }
@@ -242,6 +229,10 @@ where
                     if let Some(sender) =
                         sender_any.downcast_ref::<broadcast::Sender<ChangeEvent<C>>>()
                     {
+                        #[allow(
+                            clippy::let_underscore_must_use,
+                            reason = "Broadcast is optional when there are no live subscribers"
+                        )]
                         let _ = sender.send(ChangeEvent::Delete(id_val));
                     }
                 }
@@ -256,9 +247,9 @@ where
                                 handler_any.downcast_ref::<Arc<dyn ComputeHandler<C, PrkDb>>>()
                             {
                                 let ctx = Context { db: db.clone() };
-                                if let Err(e) = concrete_handler.on_put(item, &ctx).await {
-                                    warn!(error = %e, "handler put failed");
-                                }
+                                concrete_handler.on_put(item, &ctx).await.map_err(|e| {
+                                    StorageError::Internal(format!("outbox handler failed: {e}"))
+                                })?;
                             }
                         }
                     }
@@ -268,6 +259,10 @@ where
                     if let Some(sender) =
                         sender_any.downcast_ref::<broadcast::Sender<ChangeEvent<C>>>()
                     {
+                        #[allow(
+                            clippy::let_underscore_must_use,
+                            reason = "Broadcast is optional when there are no live subscribers"
+                        )]
                         let _ = sender.send(ChangeEvent::PutBatch(items));
                     }
                 }
@@ -282,9 +277,14 @@ where
                                 handler_any.downcast_ref::<Arc<dyn ComputeHandler<C, PrkDb>>>()
                             {
                                 let ctx = Context { db: db.clone() };
-                                if let Err(e) = concrete_handler.on_delete(id_val, &ctx).await {
-                                    warn!(error = %e, "handler delete failed");
-                                }
+                                concrete_handler
+                                    .on_delete(id_val, &ctx)
+                                    .await
+                                    .map_err(|e| {
+                                        StorageError::Internal(format!(
+                                            "outbox handler failed: {e}"
+                                        ))
+                                    })?;
                             }
                         }
                     }
@@ -294,6 +294,10 @@ where
                     if let Some(sender) =
                         sender_any.downcast_ref::<broadcast::Sender<ChangeEvent<C>>>()
                     {
+                        #[allow(
+                            clippy::let_underscore_must_use,
+                            reason = "Broadcast is optional when there are no live subscribers"
+                        )]
                         let _ = sender.send(ChangeEvent::DeleteBatch(ids));
                     }
                 }
@@ -313,8 +317,8 @@ where
     C: Collection,
 {
     if let Some(bytes) = db.storage.get(handler.state_key().as_bytes()).await? {
-        let (state, _): (H::State, _) = decode_from_slice(&bytes, config::standard())
-            .map_err(|e| StorageError::Deserialization(e.to_string()))?;
+        let (state, _): (H::State, _) =
+            decode_serde(&bytes).map_err(|e| StorageError::Deserialization(e.to_string()))?;
         Ok(state)
     } else {
         Ok(handler.init_state())
@@ -341,7 +345,7 @@ where
     let mut state = load_state::<H, C>(db, handler).await?;
 
     let entries = db.storage.outbox_list().await?;
-    let prefix = format!("{}:", std::any::type_name::<C>());
+    let prefix = format!("{}:", C::persisted_name());
     let mut ours: Vec<(String, Vec<u8>)> = entries
         .into_iter()
         .filter_map(|(k, v)| {
@@ -374,26 +378,39 @@ where
     let ctx = Context { db: db.clone() };
 
     for (_key, val) in ours {
-        let (record, _): (OutboxRecord<C>, _) = decode_from_slice(&val, config::standard())
-            .map_err(|e| StorageError::Deserialization(e.to_string()))?;
+        let (record, _): (OutboxRecord<C>, _) =
+            decode_serde(&val).map_err(|e| StorageError::Deserialization(e.to_string()))?;
 
         match record {
             OutboxRecord::Put(item) => {
-                let _ = handler.on_put(&item, &mut state, &ctx).await;
+                handler
+                    .on_put(&item, &mut state, &ctx)
+                    .await
+                    .map_err(|e| StorageError::Internal(format!("outbox handler failed: {e}")))?;
             }
             OutboxRecord::Delete(id) => {
-                let _ = handler.on_delete(&id, &mut state, &ctx).await;
+                handler
+                    .on_delete(&id, &mut state, &ctx)
+                    .await
+                    .map_err(|e| StorageError::Internal(format!("outbox handler failed: {e}")))?;
             }
             OutboxRecord::PutBatch(items) => {
                 // Process each item in batch
                 for item in items {
-                    let _ = handler.on_put(&item, &mut state, &ctx).await;
+                    handler.on_put(&item, &mut state, &ctx).await.map_err(|e| {
+                        StorageError::Internal(format!("outbox handler failed: {e}"))
+                    })?;
                 }
             }
             OutboxRecord::DeleteBatch(ids) => {
                 // Process each id in batch
                 for id in ids {
-                    let _ = handler.on_delete(&id, &mut state, &ctx).await;
+                    handler
+                        .on_delete(&id, &mut state, &ctx)
+                        .await
+                        .map_err(|e| {
+                            StorageError::Internal(format!("outbox handler failed: {e}"))
+                        })?;
                 }
             }
         }
@@ -446,7 +463,7 @@ where
     C::Id: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
     let entries = db.storage.outbox_list().await?;
-    let prefix = format!("{}:", std::any::type_name::<C>());
+    let prefix = format!("{}:", C::persisted_name());
     let mut ours: Vec<(String, Vec<u8>)> = entries
         .into_iter()
         .filter(|(k, _)| k.starts_with(&prefix))
@@ -454,8 +471,8 @@ where
     ours.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (id, bytes) in ours {
-        let (env, _): (OutboxEnvelope<C>, _) = decode_from_slice(&bytes, config::standard())
-            .map_err(|e| StorageError::Deserialization(e.to_string()))?;
+        let (env, _): (OutboxEnvelope<C>, _) =
+            decode_serde(&bytes).map_err(|e| StorageError::Deserialization(e.to_string()))?;
         if env.ts_millis < since_millis {
             continue;
         }
@@ -469,7 +486,9 @@ where
                             handler_any.downcast_ref::<Arc<dyn ComputeHandler<C, PrkDb>>>()
                         {
                             let ctx = Context { db: db.clone() };
-                            let _ = concrete_handler.on_put(&item, &ctx).await;
+                            concrete_handler.on_put(&item, &ctx).await.map_err(|e| {
+                                StorageError::Internal(format!("outbox handler failed: {e}"))
+                            })?;
                         }
                     }
                 }
@@ -481,7 +500,12 @@ where
                             handler_any.downcast_ref::<Arc<dyn ComputeHandler<C, PrkDb>>>()
                         {
                             let ctx = Context { db: db.clone() };
-                            let _ = concrete_handler.on_delete(&id_val, &ctx).await;
+                            concrete_handler
+                                .on_delete(&id_val, &ctx)
+                                .await
+                                .map_err(|e| {
+                                    StorageError::Internal(format!("outbox handler failed: {e}"))
+                                })?;
                         }
                     }
                 }
@@ -494,7 +518,9 @@ where
                                 handler_any.downcast_ref::<Arc<dyn ComputeHandler<C, PrkDb>>>()
                             {
                                 let ctx = Context { db: db.clone() };
-                                let _ = concrete_handler.on_put(item, &ctx).await;
+                                concrete_handler.on_put(item, &ctx).await.map_err(|e| {
+                                    StorageError::Internal(format!("outbox handler failed: {e}"))
+                                })?;
                             }
                         }
                     }
@@ -508,7 +534,14 @@ where
                                 handler_any.downcast_ref::<Arc<dyn ComputeHandler<C, PrkDb>>>()
                             {
                                 let ctx = Context { db: db.clone() };
-                                let _ = concrete_handler.on_delete(id_val, &ctx).await;
+                                concrete_handler
+                                    .on_delete(id_val, &ctx)
+                                    .await
+                                    .map_err(|e| {
+                                        StorageError::Internal(format!(
+                                            "outbox handler failed: {e}"
+                                        ))
+                                    })?;
                             }
                         }
                     }
@@ -537,7 +570,7 @@ where
         return Ok(());
     }
 
-    let prefix = format!("{}:", std::any::type_name::<C>());
+    let prefix = format!("{}:", C::persisted_name());
     let entries = db.storage.outbox_list().await?;
     let mut to_delete: Vec<String> = entries
         .into_iter()
@@ -570,7 +603,7 @@ where
     C::Id: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
     let entries = db.storage.outbox_list().await?;
-    let prefix = format!("dlq:{}:", std::any::type_name::<C>());
+    let prefix = format!("dlq:{}:", C::persisted_name());
     let mut ours: Vec<(String, Vec<u8>)> = entries
         .into_iter()
         .filter(|(k, _)| k.starts_with(&prefix))
@@ -578,8 +611,8 @@ where
     ours.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (id, bytes) in ours {
-        let (mut rec, _): (DlqRecord<C>, _) = decode_from_slice(&bytes, config::standard())
-            .map_err(|e| StorageError::Deserialization(e.to_string()))?;
+        let (mut rec, _): (DlqRecord<C>, _) =
+            decode_serde(&bytes).map_err(|e| StorageError::Deserialization(e.to_string()))?;
         let ctx = Context { db: db.clone() };
         let res = match &rec.event {
             OutboxRecord::Put(item) => {
@@ -687,4 +720,50 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod discard_tests {
+    use super::*;
+    use crate::storage::InMemoryAdapter;
+    use prkdb_macros::Collection;
+    use prkdb_types::error::ComputeError;
+    #[derive(Collection, Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+    struct Message {
+        #[id]
+        id: u32,
+    }
+
+    struct Reject;
+    #[async_trait::async_trait]
+    impl ComputeHandler<Message, PrkDb> for Reject {
+        async fn on_put(&self, _: &Message, _: &Context<PrkDb>) -> Result<(), ComputeError> {
+            Err(ComputeError::Handler("injected handler failure".into()))
+        }
+        async fn on_delete(&self, _: &u32, _: &Context<PrkDb>) -> Result<(), ComputeError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_handler_cannot_remove_the_outbox_entry() {
+        let db = PrkDb::builder()
+            .with_storage(InMemoryAdapter::new())
+            .register_collection::<Message>()
+            .with_compute_handler::<Message, _>(Reject)
+            .build()
+            .unwrap();
+        save_outbox_event(
+            db.storage.as_ref(),
+            &event_stream::<Message>(Some(0)),
+            &OutboxRecord::Put(Message { id: 7 }),
+        )
+        .await
+        .unwrap();
+        let before = db.storage.outbox_list().await.unwrap();
+        assert_eq!(before.len(), 1);
+        let err = drain_outbox_since::<Message>(&db, 0).await.unwrap_err();
+        assert!(err.to_string().contains("injected handler failure"));
+        assert_eq!(db.storage.outbox_list().await.unwrap(), before);
+    }
 }

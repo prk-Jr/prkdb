@@ -36,6 +36,13 @@ pub trait VfsFile: Send + Sync {
 }
 
 pub trait Vfs: Send + Sync {
+    /// Directory identity for disjoint backup paths. The default models an
+    /// alias-free virtual namespace. Filesystems with aliases must resolve
+    /// existing ancestors, including a relative working directory.
+    fn directory_identity(&self, path: &Path) -> io::Result<PathBuf> {
+        Ok(path.components().collect())
+    }
+
     /// Opens an existing file. A `Read`-mode handle must reject writes.
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Arc<dyn VfsFile>>;
     /// Create or truncate, for read-write access. The new directory entry is not
@@ -54,8 +61,50 @@ pub trait Vfs: Send + Sync {
     fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>>;
     fn exists(&self, path: &Path) -> io::Result<bool>;
     /// Durably persists directory entry changes (creates, renames, removes) in
-    /// `dir`. Best-effort no-op on non-Unix platforms.
+    /// `dir`. An empty path denotes the VFS working directory (the parent of a
+    /// relative single-component path). Best-effort no-op on non-Unix platforms.
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
+    /// Takes an exclusive advisory lock on `path`, creating the file if it is missing
+    /// (its parent must exist), without blocking. The lock excludes every other
+    /// `lock_exclusive` on the same path, from this process or another, until the
+    /// returned guard drops or the holding process dies.
+    ///
+    /// A lock held elsewhere is `Err` with [`io::ErrorKind::WouldBlock`]. The file's
+    /// contents are the implementation's business (`StdVfs` writes the holder's pid).
+    ///
+    /// For `StdVfs` this holds across processes only on a local filesystem. On Linux NFS
+    /// `flock` is emulated with per-process `fcntl` locks, and SMB/CIFS semantics vary
+    /// with the server and mount options, so another process may be let in. Within one
+    /// process `StdVfs` still refuses a second lock, through a process-wide registry.
+    fn lock_exclusive(&self, path: &Path) -> io::Result<Box<dyn LockGuard>>;
+}
+
+/// Holds a [`Vfs::lock_exclusive`] lock; dropping it releases the lock.
+pub trait LockGuard: Send + Sync {}
+
+/// Creates `dir` and missing ancestors, then persists every ancestor entry.
+///
+/// Existence is not proof of durability: an earlier open may have failed after mkdir
+/// but before its parent sync, or a concurrent opener may still be between those steps.
+/// Therefore existing entries need the same parent barriers as newly created ones
+/// (STO-16). Absolute paths are anchored at the filesystem root; relative paths at the
+/// VFS working directory, represented by the empty parent path. All errors propagate,
+/// including errors syncing an existing ancestor. This may require readable ancestors
+/// on `StdVfs`. No append is acknowledged by an opener before these barriers succeed.
+pub fn create_dir_all_durable(vfs: &dyn Vfs, dir: &Path) -> io::Result<()> {
+    let ancestors: Vec<_> = dir
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    for entry in ancestors.into_iter().rev() {
+        if !vfs.exists(entry)? {
+            vfs.create_dir_all(entry)?;
+        }
+        if let Some(parent) = entry.parent() {
+            vfs.sync_dir(parent)?;
+        }
+    }
+    Ok(())
 }
 
 /// Shared conformance tests; every `Vfs` implementation must pass them.
@@ -99,6 +148,15 @@ pub mod conformance {
         assert_eq!(vfs.read_dir(&dir).unwrap(), vec![q.clone()]);
         vfs.remove(&q).unwrap();
         assert!(!vfs.exists(&q).unwrap());
+
+        // An exclusive lock excludes a second one until it is dropped.
+        let lock = dir.join("LOCK");
+        let held = vfs.lock_exclusive(&lock).unwrap();
+        assert!(vfs.exists(&lock).unwrap(), "the lock file is created");
+        let refused = vfs.lock_exclusive(&lock).err().expect("held elsewhere");
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+        drop(vfs.lock_exclusive(&lock).unwrap());
     }
 }
 

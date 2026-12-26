@@ -7,6 +7,15 @@ use crate::error::StorageError;
 use crate::replication::Change;
 use async_trait::async_trait;
 
+/// Last completely consumed WAL frame and its restart session. Persist both
+/// values together and resume only against the original directory and feed.
+/// The default cursor rebuilds from an empty state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChangeCursor {
+    pub lsn: u64,
+    pub session: u64,
+}
+
 /// Whether an adapter's write path is still keeping the promises it has accepted.
 ///
 /// # Why this is not just a `bool`
@@ -34,20 +43,18 @@ pub struct WritePathHealth {
     /// Batches published since start, monotonic. Exported as a counter so the publish rate
     /// is derived by the scraper rather than computed in-process.
     ///
-    /// Counts writes the *background writer* published, and deliberately nothing else.
-    /// The stall detector asks whether this number moved between two observations, so a
-    /// second source incrementing it would mean a stalled writer never looks stalled for
-    /// as long as any other traffic continues. See [`Self::direct_appends_total`].
+    /// Counts frames the WAL writer completed. For `WalStorageAdapter` that is every write
+    /// (one frame per write since Task 2.8a); see [`Self::direct_appends_total`].
     pub publishes_total: u64,
-    /// Writes appended straight to the log by `put` and `delete`, monotonic.
+    /// Writes appended straight to the log, bypassing the background writer, monotonic.
     ///
-    /// A separate series rather than part of `publishes_total`, for the reason given
-    /// there. These writes never enter the queue: they are appended synchronously and are
-    /// durable by the time the call returns, so they have no window in which they are
-    /// accepted but unpublished and nothing about them can stall.
+    /// Always `0` for `WalStorageAdapter` since Task 2.8a: every write now goes through
+    /// the single WAL's writer thread, so there is one path and `publishes_total` counts
+    /// all of it. The field stays so the probe's schema does not change.
     ///
-    /// Reported so that a deployment whose traffic is single puts is not indistinguishable
-    /// from an idle one. Before this, such a database showed zero publishes forever.
+    /// It was a separate series from `publishes_total`, for the reason given there, when
+    /// `put` and `delete` appended synchronously while `put_many` queued for a background
+    /// flush loop; it kept a single-put workload from looking like an idle database.
     pub direct_appends_total: u64,
 }
 
@@ -139,6 +146,39 @@ pub trait StorageAdapter: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Append an event using a storage-assigned sequence. The outbox key is
+    /// the stream followed by a colon and the zero-padded sequence.
+    async fn event_append(
+        &self,
+        _stream: &str,
+        _payload: &[u8],
+    ) -> Result<crate::event::EventSeq, StorageError> {
+        Err(StorageError::UnsupportedCapability("event_append".into()))
+    }
+
+    /// Store a value and append its event. The default refuses before writing.
+    async fn put_with_event(
+        &self,
+        _key: &[u8],
+        _value: &[u8],
+        _stream: &str,
+        _payload: &[u8],
+    ) -> Result<crate::event::EventSeq, StorageError> {
+        Err(StorageError::UnsupportedCapability("put_with_event".into()))
+    }
+
+    /// Delete a key and append its event. The default refuses before writing.
+    async fn delete_with_event(
+        &self,
+        _key: &[u8],
+        _stream: &str,
+        _payload: &[u8],
+    ) -> Result<crate::event::EventSeq, StorageError> {
+        Err(StorageError::UnsupportedCapability(
+            "delete_with_event".into(),
+        ))
+    }
+
     /// Optional: persist an outbox event (id, payload) for later draining.
     async fn outbox_save(&self, _id: &str, _payload: &[u8]) -> Result<(), StorageError> {
         Err(StorageError::BackendError("outbox not supported".into()))
@@ -186,6 +226,15 @@ pub trait StorageAdapter: Send + Sync + 'static {
         Err(StorageError::BackendError(
             "scan_prefix not supported".into(),
         ))
+    }
+
+    /// How many live keys start with `prefix`, without reading their values.
+    ///
+    /// The default counts a [`scan_prefix`](Self::scan_prefix), which reads every value;
+    /// an adapter that can count from its keys alone (an in-memory index, `COUNT(*)`)
+    /// overrides it, because counting a collection must not cost a full read of it.
+    async fn count_prefix(&self, prefix: &[u8]) -> Result<usize, StorageError> {
+        Ok(self.scan_prefix(prefix).await?.len())
     }
 
     /// Optional: scan a half-open key range [start, end) (lexicographic).
@@ -237,9 +286,37 @@ pub trait StorageAdapter: Send + Sync + 'static {
 
     /// Optional: get changes since a specific offset/version.
     /// Used for replication.
+    ///
+    /// Offset 0 means "rebuild from an empty state". An adapter whose log is compacted
+    /// may refuse a non-zero offset below its compaction floor with
+    /// [`StorageError::CompactedCursor`]; the consumer must then clear its local state or
+    /// load a snapshot before resuming, never continue on its current state.
     async fn get_changes_since(&self, _offset: u64) -> Result<Vec<Change>, StorageError> {
         Err(StorageError::BackendError(
             "get_changes_since not supported".into(),
+        ))
+    }
+
+    /// Read complete frames after a checked cursor. Persist the returned
+    /// cursor only after applying every change. On OffsetDiverged discard the
+    /// local view and rebuild. The legacy u64 API cannot detect reused LSNs.
+    async fn get_changes_checked(
+        &self,
+        _cursor: ChangeCursor,
+    ) -> Result<(Vec<Change>, ChangeCursor), StorageError> {
+        Err(StorageError::BackendError(
+            "checked change cursors not supported".into(),
+        ))
+    }
+
+    /// Checked collection feed. Adapters without this contract fail closed.
+    async fn changes_in_collection_checked(
+        &self,
+        _collection: &str,
+        _cursor: ChangeCursor,
+    ) -> Result<(Vec<Change>, ChangeCursor), StorageError> {
+        Err(StorageError::BackendError(
+            "checked collection cursors not supported".into(),
         ))
     }
 
@@ -276,6 +353,19 @@ pub trait StorageAdapter: Send + Sync + 'static {
         Err(StorageError::BackendError(
             "take_snapshot not supported".into(),
         ))
+    }
+
+    /// The lock that serializes collection-id allocation on this storage (spec §7 2c).
+    ///
+    /// Several collection catalogs can sit over one storage (`PrkDb`'s, an
+    /// `IndexedStorage` wrapping `db.storage()`, `CollectionPartitionedAdapter`'s), and
+    /// allocation is read-counter, write-counter, write-entry: two catalogs with their own
+    /// locks could both read the same counter and hand one id to two names. The lock
+    /// therefore belongs to the storage, and every catalog over it allocates under this
+    /// one. An adapter that returns `None` (the default) gets a lock per catalog, so it
+    /// must be used through a single catalog. A wrapper returns its inner adapter's lock.
+    fn allocation_lock(&self) -> Option<std::sync::Arc<tokio::sync::Mutex<()>>> {
+        None
     }
 
     /// State of the adapter's asynchronous write path, for health and readiness probes.

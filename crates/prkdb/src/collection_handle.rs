@@ -2,13 +2,12 @@ use crate::batch_accumulator::BatchAccumulator;
 use crate::compute::{ComputeHandler, Context};
 use crate::db::PrkDb;
 use crate::error::DbError;
-use crate::outbox::{make_outbox_id_for_type, save_outbox_event, OutboxRecord};
+use crate::keys::{collection_prefix, encode_record_key, CollectionId};
+use crate::outbox::{event_stream, save_outbox_event, OutboxRecord};
 use crate::partitioning::{DefaultPartitioner, PartitionId, Partitioner};
-use bincode::{
-    config,
-    serde::{decode_from_slice, encode_to_vec},
-};
+use bincode::{config, serde::encode_to_vec};
 use futures::future;
+use prkdb_types::codec::decode_serde;
 use prkdb_types::collection::{ChangeEvent, Collection};
 use prkdb_types::error::StorageError;
 use serde::{de::DeserializeOwned, Serialize};
@@ -16,41 +15,6 @@ use std::any::TypeId;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use tokio::sync::broadcast;
-
-/// Build a namespaced key for the given collection `C` and id of that collection.
-/// This ensures keys for different collections don't collide.
-/// Optionally includes partition information for partitioned collections.
-fn get_namespaced_key<C: Collection>(
-    id: &C::Id,
-    partition: Option<PartitionId>,
-) -> Result<Vec<u8>, StorageError>
-where
-    C::Id: Serialize,
-{
-    // simple namespacing: type name + `:` + partition (if any) + `:` + serialized id
-    let id_bytes = encode_to_vec(id, config::standard())
-        .map_err(|e| StorageError::Serialization(e.to_string()))?;
-
-    let type_name = std::any::type_name::<C>();
-    let mut key = if let Some(p) = partition {
-        let partition_str = p.to_string();
-        let capacity = type_name.len() + 1 + partition_str.len() + 1 + id_bytes.len();
-        let mut k = Vec::with_capacity(capacity);
-        k.extend_from_slice(type_name.as_bytes());
-        k.push(b':');
-        k.extend_from_slice(partition_str.as_bytes());
-        k.push(b':');
-        k
-    } else {
-        let mut k = Vec::with_capacity(type_name.len() + 1 + id_bytes.len());
-        k.extend_from_slice(type_name.as_bytes());
-        k.push(b':');
-        k
-    };
-
-    key.extend_from_slice(&id_bytes);
-    Ok(key)
-}
 
 impl<C: Collection> CollectionHandle<C> {
     fn ensure_event_sender(&self) -> broadcast::Sender<ChangeEvent<C>>
@@ -74,15 +38,58 @@ impl<C: Collection> CollectionHandle<C> {
         sender
     }
 
-    fn apply_namespace(&self, key: Vec<u8>) -> Vec<u8> {
-        if let Some(ns) = &self.db.namespace {
-            let mut out = Vec::with_capacity(ns.len() + 1 + key.len());
-            out.extend_from_slice(ns);
-            out.push(b'|');
-            out.extend_from_slice(&key);
-            return out;
-        }
-        key
+    fn namespace(&self) -> &[u8] {
+        self.db.namespace.as_deref().unwrap_or_default()
+    }
+
+    /// The stored key of `id`: the key codec over this database's namespace and the
+    /// catalog id of `C::persisted_name()` (KEY-01). The partition is not part of the key
+    /// (D12): partitions are logical (spec 2c) and still route the outbox stream and the
+    /// metrics. Allocates the collection's id on first use, so it is for writes.
+    async fn record_key(&self, id: &C::Id) -> Result<Vec<u8>, StorageError> {
+        let coll = self
+            .db
+            .catalog()
+            .id_for_encoded::<C>(crate::catalog::ValueEncoding::Bincode)
+            .await?;
+        encode_record_key(self.namespace(), coll, id)
+    }
+
+    /// The collection's id if it was ever written; reads never allocate one.
+    async fn existing_collection(&self) -> Result<Option<CollectionId>, StorageError> {
+        self.db.catalog().lookup_for::<C>().await
+    }
+}
+
+/// The storage error inside `err`, or `Internal` with its text for the other kinds.
+fn into_storage_error(err: DbError) -> StorageError {
+    match err {
+        DbError::Storage(e) => e,
+        other => StorageError::Internal(other.to_string()),
+    }
+}
+
+/// `err` with `prefix` put in front of its message, keeping its variant (a caller matching
+/// on `BackendError` still sees `BackendError`). Variants without a message are returned
+/// unchanged.
+fn with_context(err: StorageError, prefix: &str) -> StorageError {
+    use StorageError as E;
+    let p = |m: String| format!("{prefix}{m}");
+    match err {
+        E::BackendError(m) => E::BackendError(p(m)),
+        E::Serialization(m) => E::Serialization(p(m)),
+        E::Deserialization(m) => E::Deserialization(p(m)),
+        E::TransactionFailed(m) => E::TransactionFailed(p(m)),
+        E::Replication(m) => E::Replication(p(m)),
+        E::Internal(m) => E::Internal(p(m)),
+        E::WriteNotConfirmed(m) => E::WriteNotConfirmed(p(m)),
+        E::WriteBackpressure(m) => E::WriteBackpressure(p(m)),
+        E::WriteAbandoned(m) => E::WriteAbandoned(p(m)),
+        E::Corruption(m) => E::Corruption(p(m)),
+        E::Recovery(m) => E::Recovery(p(m)),
+        E::Validation(m) => E::Validation(p(m)),
+        E::UnsupportedFormat(m) => E::UnsupportedFormat(p(m)),
+        other => other,
     }
 }
 
@@ -161,22 +168,21 @@ where
             async move {
                 // Get collection handle and call put_batch
                 let handle = db_clone.collection::<C>();
-                let results = handle
-                    .put_batch(items)
-                    .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))?;
+                let results = handle.put_batch(items).await.map_err(into_storage_error)?;
 
-                // Count failures and report if any occurred
-                let failed_count = results.iter().filter(|r| r.is_err()).count();
-                if failed_count > 0 {
-                    tracing::warn!(
-                        "Batch operation had {} failed items out of {}",
-                        failed_count,
-                        results.len()
-                    );
+                // Per-item failures reach the accumulator, which returns them from `flush`.
+                let n = results.len();
+                let mut failures = results.into_iter().filter_map(Result::err);
+                match failures.next() {
+                    None => Ok(()),
+                    Some(first) => {
+                        let failed = 1 + failures.count();
+                        Err(with_context(
+                            into_storage_error(first),
+                            &format!("{failed} of {n} batched writes failed; first: "),
+                        ))
+                    }
                 }
-
-                Ok(())
             }
         };
 
@@ -273,24 +279,24 @@ where
     /// Immediate put without batching (internal helper).
     async fn put_immediate(&self, item: C) -> Result<(), DbError> {
         let partition = self.get_partition(item.id());
-        let key = self.apply_namespace(get_namespaced_key::<C>(item.id(), partition)?);
+        let key = self.record_key(item.id()).await?;
         let item_bytes = encode_to_vec(&item, config::standard())
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
         // Persist item and outbox record. Prefer atomic path if adapter supports it.
-        let ob_id = make_outbox_id_for_type::<C>(partition);
+        let stream = event_stream::<C>(partition);
         let outbox_bytes = encode_to_vec(OutboxRecord::Put(item.clone()), config::standard())
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
         if self
             .db
             .storage
-            .put_with_outbox(&key, &item_bytes, &ob_id, &outbox_bytes)
+            .put_with_event(&key, &item_bytes, &stream, &outbox_bytes)
             .await
             .is_err()
         {
             self.db.storage.put(&key, &item_bytes).await?;
             save_outbox_event::<C>(
                 self.db.storage.as_ref(),
-                &ob_id,
+                &stream,
                 &OutboxRecord::Put(item.clone()),
             )
             .await?;
@@ -318,7 +324,7 @@ where
                         db: self.db.clone(),
                     };
                     futures_vec.push(async move {
-                        let _ = handler_clone.on_put(&item_clone, &ctx).await;
+                        if let Err(error)=handler_clone.on_put(&item_clone, &ctx).await { tracing::warn!(%error,"Post-commit handler failed. The write has already committed"); }
                     });
                 }
             }
@@ -327,6 +333,10 @@ where
 
         if let Some(sender_any) = self.db.event_bus.get(&TypeId::of::<C>()) {
             if let Some(sender) = sender_any.downcast_ref::<broadcast::Sender<ChangeEvent<C>>>() {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "Broadcast is optional when there are no live subscribers"
+                )]
                 let _ = sender.send(ChangeEvent::Put(item_arc.as_ref().clone()));
             }
         }
@@ -334,10 +344,11 @@ where
         Ok(())
     }
 
-    /// Flush any pending batched writes immediately.
+    /// Execute every batched write `put` accepted before this call and wait for it.
     ///
-    /// This is useful in tests or when you need to ensure all buffered data
-    /// is persisted before proceeding. Only has an effect if batching is enabled.
+    /// Returns the first write failure since the previous flush: with batching enabled,
+    /// `put` only queues the item, so this is where a failed write is reported. Without
+    /// batching it returns `Ok` at once.
     pub async fn flush(&self) -> Result<(), DbError> {
         if let Some(accumulator) = &self.accumulator {
             accumulator.flush().await?;
@@ -354,14 +365,19 @@ where
 
         let mut results = Vec::with_capacity(items.len());
         let mut storage_ops = Vec::with_capacity(items.len());
-        let mut outbox_ops = Vec::with_capacity(items.len());
         let mut serialized_items = Vec::with_capacity(items.len());
+
+        let coll = self
+            .db
+            .catalog()
+            .id_for_encoded::<C>(crate::catalog::ValueEncoding::Bincode)
+            .await?;
 
         // Phase 1: Serialize all items in batch (reduces overhead)
         for item in &items {
             let partition = self.get_partition(item.id());
-            let key = match get_namespaced_key::<C>(item.id(), partition) {
-                Ok(k) => self.apply_namespace(k),
+            let key = match encode_record_key(self.namespace(), coll, item.id()) {
+                Ok(k) => k,
                 Err(e) => {
                     results.push(Err(e.into()));
                     continue;
@@ -376,7 +392,6 @@ where
                 }
             };
 
-            let ob_id = make_outbox_id_for_type::<C>(partition);
             let outbox_bytes =
                 match encode_to_vec(OutboxRecord::Put(item.clone()), config::standard()) {
                     Ok(b) => b,
@@ -387,7 +402,6 @@ where
                 };
 
             storage_ops.push((key.clone(), item_bytes.clone()));
-            outbox_ops.push((ob_id, outbox_bytes.clone()));
             serialized_items.push((
                 item.clone(),
                 partition,
@@ -410,8 +424,8 @@ where
         } else {
             None
         };
-        crate::outbox::outbox_save_batch(self.db.storage.as_ref(), outbox_records, partition)
-            .await?;
+        let stream = event_stream::<C>(partition);
+        crate::outbox::outbox_save_batch(self.db.storage.as_ref(), outbox_records, &stream).await?;
 
         // Phase 3: Update metrics (batched)
         self.db.metrics().add_puts(items.len() as u64);
@@ -440,7 +454,7 @@ where
                             db: self.db.clone(),
                         };
                         futures_vec.push(async move {
-                            let _ = handler_clone.on_put(&item_clone, &ctx).await;
+                            if let Err(error)=handler_clone.on_put(&item_clone, &ctx).await { tracing::warn!(%error,"Post-commit handler failed. The write has already committed"); }
                         });
                     }
                 }
@@ -452,6 +466,10 @@ where
         if let Some(sender_any) = self.db.event_bus.get(&TypeId::of::<C>()) {
             if let Some(sender) = sender_any.downcast_ref::<broadcast::Sender<ChangeEvent<C>>>() {
                 // Send single batch event instead of N individual events
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "Broadcast is optional when there are no live subscribers"
+                )]
                 let _ = sender.send(ChangeEvent::PutBatch(items));
             }
         }
@@ -468,12 +486,13 @@ where
 
         let mut results = Vec::with_capacity(ids.len());
         let mut keys = Vec::with_capacity(ids.len());
+        let Some(coll) = self.existing_collection().await? else {
+            return Ok(vec![None; ids.len()]);
+        };
 
         // Phase 1: Build all keys
         for id in &ids {
-            let partition = self.get_partition(id);
-            let key = self.apply_namespace(get_namespaced_key::<C>(id, partition)?);
-            keys.push(key);
+            keys.push(encode_record_key(self.namespace(), coll, id)?);
         }
 
         // Phase 2: Fetch all values with bulk API
@@ -483,7 +502,7 @@ where
         for value_opt in values {
             match value_opt {
                 Some(item_bytes) => {
-                    let item: C = decode_from_slice::<C, _>(&item_bytes, config::standard())
+                    let item: C = decode_serde::<C>(&item_bytes)
                         .map_err(|e| StorageError::Deserialization(e.to_string()))?
                         .0;
                     results.push(Some(item));
@@ -504,11 +523,14 @@ where
 
         let mut results = Vec::with_capacity(ids.len());
         let mut delete_ops = Vec::new();
+        let Some(coll) = self.existing_collection().await? else {
+            // Never written: every id is already absent.
+            return Ok(ids.iter().map(|_| Ok(())).collect());
+        };
 
         // Phase 1: Verify items exist and prepare delete operations
         for id in &ids {
-            let partition = self.get_partition(id);
-            let key = self.apply_namespace(get_namespaced_key::<C>(id, partition)?);
+            let key = encode_record_key(self.namespace(), coll, id)?;
 
             let maybe_item_bytes = self.db.storage.get(&key).await?;
             if maybe_item_bytes.is_none() {
@@ -516,38 +538,30 @@ where
                 continue;
             }
 
-            let ob_id = make_outbox_id_for_type::<C>(partition);
-            let outbox_bytes =
-                match encode_to_vec(OutboxRecord::<C>::Delete(id.clone()), config::standard()) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        results.push(Err(StorageError::Serialization(e.to_string()).into()));
-                        continue;
-                    }
-                };
+            if let Err(e) = encode_to_vec(OutboxRecord::<C>::Delete(id.clone()), config::standard())
+            {
+                results.push(Err(StorageError::Serialization(e.to_string()).into()));
+                continue;
+            }
 
-            delete_ops.push((key, id.clone(), ob_id, outbox_bytes));
+            delete_ops.push((key, id.clone()));
             results.push(Ok(()));
         }
 
         // Phase 2: Execute delete operations with bulk API
-        let keys_to_delete: Vec<Vec<u8>> =
-            delete_ops.iter().map(|(k, _, _, _)| k.clone()).collect();
+        let keys_to_delete: Vec<Vec<u8>> = delete_ops.iter().map(|(k, _)| k.clone()).collect();
         self.db.storage.delete_many(keys_to_delete).await?;
 
         // Save outbox events with BATCH API (Phase 4 optimization: N → 1 WAL append)
         let outbox_records: Vec<OutboxRecord<C>> = delete_ops
             .iter()
-            .map(|(_, id, _, _)| OutboxRecord::Delete(id.clone()))
+            .map(|(_, id)| OutboxRecord::Delete(id.clone()))
             .collect();
-        let partition = if !delete_ops.is_empty() {
-            let (_, id, _, _) = &delete_ops[0];
-            self.get_partition(id)
-        } else {
-            None
-        };
-        crate::outbox::outbox_save_batch(self.db.storage.as_ref(), outbox_records, partition)
-            .await?;
+        if let Some((_, id)) = delete_ops.first() {
+            let stream = event_stream::<C>(self.get_partition(id));
+            crate::outbox::outbox_save_batch(self.db.storage.as_ref(), outbox_records, &stream)
+                .await?;
+        }
 
         // Phase 3: Update metrics (batched)
         self.db.metrics().add_deletes(delete_ops.len() as u64);
@@ -555,7 +569,7 @@ where
 
         // Phase 4: Run compute handlers
         if let Some(handlers) = self.db.compute_handlers.get(&TypeId::of::<C>()) {
-            for (_key, id, _ob_id, _outbox_bytes) in &delete_ops {
+            for (_key, id) in &delete_ops {
                 let id_arc = Arc::new(id.clone());
                 let mut futures_vec = Vec::new();
                 for handler_any in handlers.iter() {
@@ -568,7 +582,7 @@ where
                             db: self.db.clone(),
                         };
                         futures_vec.push(async move {
-                            let _ = handler_clone.on_delete(&id_clone, &ctx).await;
+                            if let Err(error)=handler_clone.on_delete(&id_clone, &ctx).await { tracing::warn!(%error,"Post-commit handler failed. The write has already committed"); }
                         });
                     }
                 }
@@ -580,7 +594,11 @@ where
         if let Some(sender_any) = self.db.event_bus.get(&TypeId::of::<C>()) {
             if let Some(sender) = sender_any.downcast_ref::<broadcast::Sender<ChangeEvent<C>>>() {
                 // Send single batch event instead of N individual events
-                let ids: Vec<C::Id> = delete_ops.iter().map(|(_, id, _, _)| id.clone()).collect();
+                let ids: Vec<C::Id> = delete_ops.iter().map(|(_, id)| id.clone()).collect();
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "Broadcast is optional when there are no live subscribers"
+                )]
                 let _ = sender.send(ChangeEvent::DeleteBatch(ids));
             }
         }
@@ -591,7 +609,10 @@ where
     /// Delete an item by the collection's Id type.
     pub async fn delete(&self, id: &C::Id) -> Result<(), DbError> {
         let partition = self.get_partition(id);
-        let key = self.apply_namespace(get_namespaced_key::<C>(id, partition)?);
+        let Some(coll) = self.existing_collection().await? else {
+            return Ok(());
+        };
+        let key = encode_record_key(self.namespace(), coll, id)?;
 
         let maybe_item_bytes = self.db.storage.get(&key).await?;
         if maybe_item_bytes.is_none() {
@@ -600,7 +621,7 @@ where
 
         // We only need the id for CDC; use provided id
         let owned_id = id.clone();
-        let ob_id = make_outbox_id_for_type::<C>(partition);
+        let stream = event_stream::<C>(partition);
         let outbox_bytes = encode_to_vec(
             OutboxRecord::<C>::Delete(owned_id.clone()),
             config::standard(),
@@ -609,14 +630,14 @@ where
         if self
             .db
             .storage
-            .delete_with_outbox(&key, &ob_id, &outbox_bytes)
+            .delete_with_event(&key, &stream, &outbox_bytes)
             .await
             .is_err()
         {
             self.db.storage.delete(&key).await?;
             save_outbox_event::<C>(
                 self.db.storage.as_ref(),
-                &ob_id,
+                &stream,
                 &OutboxRecord::Delete(owned_id.clone()),
             )
             .await?;
@@ -637,7 +658,7 @@ where
                         db: self.db.clone(),
                     };
                     futures_vec.push(async move {
-                        let _ = handler_clone.on_delete(&id_clone, &ctx).await;
+                        if let Err(error)=handler_clone.on_delete(&id_clone, &ctx).await { tracing::warn!(%error,"Post-commit handler failed. The write has already committed"); }
                     });
                 }
             }
@@ -646,6 +667,10 @@ where
 
         if let Some(sender_any) = self.db.event_bus.get(&TypeId::of::<C>()) {
             if let Some(sender) = sender_any.downcast_ref::<broadcast::Sender<ChangeEvent<C>>>() {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "Broadcast is optional when there are no live subscribers"
+                )]
                 let _ = sender.send(ChangeEvent::Delete(id_arc.as_ref().clone()));
             }
         }
@@ -655,12 +680,14 @@ where
 
     /// Get an item by the collection's Id type.
     pub async fn get(&self, id: &C::Id) -> Result<Option<C>, DbError> {
-        let partition = self.get_partition(id);
-        let key = self.apply_namespace(get_namespaced_key::<C>(id, partition)?);
+        let Some(coll) = self.existing_collection().await? else {
+            return Ok(None);
+        };
+        let key = encode_record_key(self.namespace(), coll, id)?;
 
         match self.db.storage.get(&key).await? {
             Some(item_bytes) => {
-                let item: C = decode_from_slice::<C, _>(&item_bytes, config::standard())
+                let item: C = decode_serde::<C>(&item_bytes)
                     .map_err(|e| StorageError::Deserialization(e.to_string()))?
                     .0;
                 Ok(Some(item))
@@ -673,37 +700,44 @@ where
         self.ensure_event_sender().subscribe()
     }
 
-    /// Iterate over keys with the collection prefix; yields deserialized items.
+    /// Every record of this collection whose stored key continues with `prefix` after the
+    /// collection prefix. The stored key's tail is the record's id as
+    /// [`encode_id`](crate::keys::encode_id) writes it (memcomparable), so `prefix` applies to
+    /// those encoded id bytes; `b""` yields the whole collection.
     pub async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<C>, DbError> {
-        let type_prefix = std::any::type_name::<C>().as_bytes().to_vec();
-        let mut key_prefix = type_prefix.clone();
-        key_prefix.push(b':');
+        let Some(coll) = self.existing_collection().await? else {
+            return Ok(Vec::new());
+        };
+        let mut key_prefix = collection_prefix(self.namespace(), coll);
         key_prefix.extend_from_slice(prefix);
         let rows = self.db.storage.scan_prefix(&key_prefix).await?;
         let mut out = Vec::with_capacity(rows.len());
         for (_k, v) in rows {
-            let (item, _): (C, _) = decode_from_slice(&v, config::standard())
-                .map_err(|e| StorageError::Deserialization(e.to_string()))?;
+            let (item, _): (C, _) =
+                decode_serde(&v).map_err(|e| StorageError::Deserialization(e.to_string()))?;
             out.push(item);
         }
         Ok(out)
     }
 
-    /// Range scan by encoded id bytes [start, end).
+    /// Every record whose id is in `[start_id, end_id)`, in id order. The id encoding is
+    /// order-preserving ([`crate::keys`]), so the stored keys of the two bounds delimit
+    /// exactly that id range.
     pub async fn scan_range_by_id_bytes(
         &self,
         start_id: &C::Id,
         end_id: &C::Id,
     ) -> Result<Vec<C>, DbError> {
-        let start_partition = self.get_partition(start_id);
-        let end_partition = self.get_partition(end_id);
-        let start_key = self.apply_namespace(get_namespaced_key::<C>(start_id, start_partition)?);
-        let end_key = self.apply_namespace(get_namespaced_key::<C>(end_id, end_partition)?);
+        let Some(coll) = self.existing_collection().await? else {
+            return Ok(Vec::new());
+        };
+        let start_key = encode_record_key(self.namespace(), coll, start_id)?;
+        let end_key = encode_record_key(self.namespace(), coll, end_id)?;
         let rows = self.db.storage.scan_range(&start_key, &end_key).await?;
         let mut out = Vec::with_capacity(rows.len());
         for (_k, v) in rows {
-            let (item, _): (C, _) = decode_from_slice(&v, config::standard())
-                .map_err(|e| StorageError::Deserialization(e.to_string()))?;
+            let (item, _): (C, _) =
+                decode_serde(&v).map_err(|e| StorageError::Deserialization(e.to_string()))?;
             out.push(item);
         }
         Ok(out)

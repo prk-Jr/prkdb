@@ -40,6 +40,7 @@ pub struct Builder {
     namespace: Option<Vec<u8>>,
     data_dir: Option<std::path::PathBuf>,
     optimized_storage_level: Option<OptimizationLevel>,
+    sync_mode: prkdb_core::wal::SyncMode,
     event_capacity: usize,
     schema_dialect: SqlDialect,
     schema_migrations: Vec<String>,
@@ -56,6 +57,8 @@ impl Default for Builder {
             namespace: None,
             data_dir: None,
             optimized_storage_level: None,
+            // Durable is the default everywhere (spec §6.2); `with_sync_mode` opts out.
+            sync_mode: prkdb_core::wal::SyncMode::Durable,
             event_capacity: 16,
             schema_dialect: DefaultDialect::current(),
             schema_migrations: Vec::new(),
@@ -95,6 +98,8 @@ impl Builder {
         self
     }
 
+    /// Namespace every collection record key (KEY-01) with `ns`, at most
+    /// [`MAX_NAMESPACE_LEN`](crate::keys::MAX_NAMESPACE_LEN) bytes (checked by `build`).
     pub fn with_namespace(mut self, ns: impl AsRef<[u8]>) -> Self {
         self.namespace = Some(ns.as_ref().to_vec());
         self
@@ -104,6 +109,19 @@ impl Builder {
         self.storage = None;
         self.data_dir = Some(path.as_ref().to_path_buf());
         self.optimized_storage_level = Some(OptimizationLevel::Legendary);
+        self
+    }
+
+    /// When a write is acknowledged, for the WAL a `with_data_dir` or
+    /// `with_optimized_storage` database builds. Default [`SyncMode::Durable`]; `Fast`
+    /// acknowledges once the write reaches the OS, and a power cut can lose any write
+    /// acknowledged since the last completed sync. Syncs start about every
+    /// `sync_interval_ms`, but that is a target, not a bound: see [`SyncMode::Fast`].
+    ///
+    /// [`SyncMode::Durable`]: prkdb_core::wal::SyncMode::Durable
+    /// [`SyncMode::Fast`]: prkdb_core::wal::SyncMode::Fast
+    pub fn with_sync_mode(mut self, mode: prkdb_core::wal::SyncMode) -> Self {
+        self.sync_mode = mode;
         self
     }
 
@@ -167,13 +185,14 @@ impl Builder {
             schema_migrations,
             data_dir,
             optimized_storage_level,
+            sync_mode,
             ..
         } = self;
 
         let has_migrations = !schema_migrations.is_empty();
         let ddls = schema_migrations;
 
-        let storage = Self::build_storage(storage, data_dir, optimized_storage_level)?;
+        let storage = Self::build_storage(storage, data_dir, optimized_storage_level, sync_mode)?;
 
         let db = Self::finish(
             storage,
@@ -208,10 +227,11 @@ impl Builder {
             schema_migrations,
             data_dir,
             optimized_storage_level,
+            sync_mode,
             ..
         } = self;
 
-        let storage = Self::build_storage(storage, data_dir, optimized_storage_level)?;
+        let storage = Self::build_storage(storage, data_dir, optimized_storage_level, sync_mode)?;
 
         let ddls = schema_migrations;
         let db = Self::finish(
@@ -232,6 +252,20 @@ impl Builder {
         namespace: Option<Vec<u8>>,
         collection_registry: crate::db::CollectionRegistry,
     ) -> Result<PrkDb, DbError> {
+        // The key codec carries the namespace behind a one-byte length (KEY-01): refuse a
+        // longer one here rather than on every first write.
+        if let Some(ns) = &namespace {
+            if ns.len() > crate::keys::MAX_NAMESPACE_LEN {
+                return Err(DbError::Storage(
+                    prkdb_types::error::StorageError::Validation(format!(
+                        "namespace of {} bytes exceeds the {}-byte limit",
+                        ns.len(),
+                        crate::keys::MAX_NAMESPACE_LEN
+                    )),
+                ));
+            }
+        }
+
         // Create consumer group coordinator with storage-based offset store
         let offset_store = Arc::new(StorageOffsetStore::new(storage.clone()));
         let consumer_coordinator = Arc::new(ConsumerGroupCoordinator::new(
@@ -239,7 +273,13 @@ impl Builder {
             AssignmentStrategy::RoundRobin,
         ));
 
+        let catalog = Arc::new(crate::catalog::Catalog::new(
+            storage.clone(),
+            namespace.clone().unwrap_or_default(),
+        ));
+
         Ok(PrkDb {
+            catalog,
             storage,
             event_bus: Arc::new(event_bus),
             compute_handlers: Arc::new(compute_handlers),
@@ -257,6 +297,7 @@ impl Builder {
         storage: Option<Arc<dyn StorageAdapter>>,
         data_dir: Option<std::path::PathBuf>,
         optimized_storage_level: Option<OptimizationLevel>,
+        sync_mode: prkdb_core::wal::SyncMode,
     ) -> Result<Arc<dyn StorageAdapter>, DbError> {
         if let Some(storage) = storage {
             return Ok(storage);
@@ -265,19 +306,23 @@ impl Builder {
         if let Some(path) = data_dir {
             if let Some(level) = optimized_storage_level {
                 let adapter = crate::storage::CollectionPartitionedAdapter::new(
-                    Self::optimized_wal_config(path, level),
+                    Self::optimized_wal_config(path, level, sync_mode),
                 )?;
                 return Ok(Arc::new(adapter) as Arc<dyn StorageAdapter>);
             }
 
-            let adapter = crate::storage::WalStorageAdapter::new(Self::default_wal_config(path))?;
+            let adapter =
+                crate::storage::WalStorageAdapter::new(Self::default_wal_config(path, sync_mode))?;
             return Ok(Arc::new(adapter) as Arc<dyn StorageAdapter>);
         }
 
         Ok(Arc::new(crate::storage::InMemoryAdapter::new()) as Arc<dyn StorageAdapter>)
     }
 
-    fn default_wal_config(path: std::path::PathBuf) -> prkdb_core::wal::WalConfig {
+    fn default_wal_config(
+        path: std::path::PathBuf,
+        sync_mode: prkdb_core::wal::SyncMode,
+    ) -> prkdb_core::wal::WalConfig {
         prkdb_core::wal::WalConfig {
             log_dir: path,
             segment_bytes: 64 * 1024 * 1024,
@@ -287,16 +332,22 @@ impl Builder {
             compression: prkdb_core::wal::CompressionConfig::default(),
             batch_size: 100,
             flush_interval_ms: 10,
-            segment_count: 4,
-            shard_count: Some(16),
             workload_profile: prkdb_core::wal::adaptive::WorkloadProfile::Balanced,
             adaptive_config: prkdb_core::wal::adaptive::AdaptiveBatchConfig::default(),
+            // Explicit so a later change to a preset cannot silently weaken this
+            // builder path (controller decision: Durable is the default everywhere,
+            // unless the caller chose otherwise with `with_sync_mode`).
+            sync_mode,
+            sync_interval_ms: 10,
+            max_batch_bytes: 16 * 1024 * 1024,
+            max_queued_bytes: 64 * 1024 * 1024,
         }
     }
 
     fn optimized_wal_config(
         path: std::path::PathBuf,
         level: OptimizationLevel,
+        sync_mode: prkdb_core::wal::SyncMode,
     ) -> prkdb_core::wal::WalConfig {
         let (segment_bytes, batch_size) = match level {
             OptimizationLevel::Balanced => (256 * 1024 * 1024, 300),
@@ -310,6 +361,10 @@ impl Builder {
             segment_bytes,
             batch_size,
             compression: prkdb_core::wal::CompressionConfig::none(),
+            // Explicit so a later change to a preset cannot silently weaken this
+            // builder path (controller decision: Durable is the default everywhere,
+            // unless the caller chose otherwise with `with_sync_mode`).
+            sync_mode,
             ..prkdb_core::wal::WalConfig::benchmark_config()
         }
     }
@@ -318,12 +373,9 @@ impl Builder {
         let (sender, _) = broadcast::channel::<ChangeEvent<C>>(self.event_capacity);
         self.event_bus.insert(TypeId::of::<C>(), Box::new(sender));
 
-        // Register the collection name in the registry
-        let collection_name = std::any::type_name::<C>()
-            .split("::")
-            .last()
-            .unwrap_or(std::any::type_name::<C>())
-            .to_string();
+        // Register the collection's persisted name: the dashboard and the admin calls look
+        // collections up by it in the catalog.
+        let collection_name = C::persisted_name().into_owned();
         self.collection_registry
             .insert(TypeId::of::<C>(), collection_name);
     }

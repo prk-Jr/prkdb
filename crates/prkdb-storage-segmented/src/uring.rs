@@ -4,6 +4,7 @@
 use crate::SegmentedLogAdapter;
 use async_trait::async_trait;
 use prkdb_types::error::StorageError;
+use prkdb_types::event::EventSeq;
 use prkdb_types::storage::StorageAdapter;
 use std::sync::Arc;
 
@@ -34,6 +35,10 @@ impl UringSegmentedAdapter {
 
 #[async_trait]
 impl StorageAdapter for UringSegmentedAdapter {
+    fn allocation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.inner.allocation_lock()
+    }
+
     async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
         self.inner.get(key).await
     }
@@ -44,6 +49,29 @@ impl StorageAdapter for UringSegmentedAdapter {
 
     async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
         self.inner.delete(key).await
+    }
+
+    async fn event_append(&self, stream: &str, payload: &[u8]) -> Result<EventSeq, StorageError> {
+        self.inner.event_append(stream, payload).await
+    }
+
+    async fn put_with_event(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        self.inner.put_with_event(key, value, stream, payload).await
+    }
+
+    async fn delete_with_event(
+        &self,
+        key: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        self.inner.delete_with_event(key, stream, payload).await
     }
 
     async fn outbox_save(&self, id: &str, payload: &[u8]) -> Result<(), StorageError> {
@@ -83,6 +111,10 @@ impl StorageAdapter for UringSegmentedAdapter {
 
     async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
         self.inner.scan_prefix(prefix).await
+    }
+
+    async fn count_prefix(&self, prefix: &[u8]) -> Result<usize, StorageError> {
+        self.inner.count_prefix(prefix).await
     }
 
     async fn scan_range(

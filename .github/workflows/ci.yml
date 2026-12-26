@@ -46,6 +46,7 @@ jobs:
           python-version: '3.12'
       - run: python3 -m pip install PyYAML==6.0.3
       - run: python3 -m unittest discover -s scripts -p test_ci_workflows.py -v
+      - run: python3 -m unittest discover -s scripts -p test_mutation_matrix.py -v
 
   repo-status-snapshot:
     name: Repo Status Snapshot
@@ -71,11 +72,13 @@ jobs:
       - name: Publish repo status summary
         if: always()
         run: |
-          echo "## Repo Status Snapshot" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo '```json' >> $GITHUB_STEP_SUMMARY
-          cat target/repo-status/repo-status.snapshot.json >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
+          {
+            echo "## Repo Status Snapshot"
+            echo ""
+            echo '```json'
+            cat target/repo-status/repo-status.snapshot.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   coverage:
     name: Coverage
@@ -249,6 +252,64 @@ jobs:
           path: mutants.out/
           if-no-files-found: warn
 
+  # The single WAL and its codecs (prkdb-core), mutated nightly like `mutants` above.
+  #
+  # Phase 2 moved the write path into `prkdb_core::wal` — the ordered log and its writer
+  # (log.rs), the frame format (frame.rs), segments (segment.rs), the batch codec
+  # (batch.rs), compression (compression.rs) and the LOG_STATE record (log_state.rs) —
+  # and no mutation job covered any of it: the file set above stops at the adapter. That
+  # is the same gap `wal_adapter.rs` was added to close, one crate further down.
+  #
+  # A separate job, not more `--file`s on the one above: cargo-mutants tests each mutant
+  # against the tests of its own package, and prkdb-core's are cheap — 114 tests in ~4s
+  # and a ~5s incremental rebuild locally, against prkdb's 62 integration binaries — so
+  # these mutants would distort the other job's per-shard timing. 476 mutants (measured
+  # with `cargo mutants --list`). At an assumed ~40s each on a CI runner (3-4x the local
+  # build+test), that is ~5.3 hours; ten shards is ~32 minutes each against a 60-minute
+  # limit. Two at a time so the two mutation jobs together stay within the six-runner
+  # budget the `max-parallel: 4` note above is protecting. Recalibrate from the first
+  # run's timings.
+  #
+  # Survivors here are found gaps in prkdb-core's own tests (the adapter- and
+  # harness-level tests in prkdb and prkdb-verify do not run against these mutants); the
+  # fix is a test in prkdb-core, or an entry in .cargo/mutants.toml under its two rules.
+  mutants-core:
+    name: "🧬 Mutation Testing (WAL core)"
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Protoc
+        run: sudo apt-get install -y protobuf-compiler
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+      - uses: Swatinem/rust-cache@v2
+      - name: Mutate the single WAL and its codecs
+        run: |
+          cargo mutants --no-shuffle --timeout 300 \
+            --shard ${{ matrix.shard }}/10 \
+            --package prkdb-core \
+            --file 'crates/prkdb-core/src/wal/log.rs' \
+            --file 'crates/prkdb-core/src/wal/frame.rs' \
+            --file 'crates/prkdb-core/src/wal/segment.rs' \
+            --file 'crates/prkdb-core/src/wal/batch.rs' \
+            --file 'crates/prkdb-core/src/wal/compression.rs' \
+            --file 'crates/prkdb-core/src/wal/log_state.rs'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-core-${{ github.run_number }}-shard-${{ matrix.shard }}
+          path: mutants.out/
+          if-no-files-found: warn
+
   # Mutation testing on the lines a pull request actually changed.
   #
   # # Why this exists
@@ -266,7 +327,30 @@ jobs:
   # The scope is deliberately *not* filtered by file. The nightly sweep is narrowed to the
   # modules where a silent wrong answer costs most; this one should look at whatever the
   # author actually wrote, which is the code least likely to be covered yet.
+  mutants-plan:
+    name: Plan PR mutations
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.inventory.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: taiki-e/install-action@nextest
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - id: inventory
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/mutation_matrix.py plan >> "$GITHUB_OUTPUT"
+
   mutants-diff:
+    needs: mutants-plan
     name: "🧬 Mutation Testing (diff) shard"
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -276,44 +360,13 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
-    # Every run on PR #55 timed out. Run 31566656408 measured 134 mutants at 78s build +
-    # 59s test each -- 5.1 hours of work in a 45-minute job, which got through 19 of them
-    # and was killed. The four MISSED results it printed were the front of an alphabetical
-    # list, not a finished sweep.
-    #
-    # The cost is not inherent to mutation testing. This workspace has 68 integration test
-    # binaries (62 in prkdb, 6 in prkdb-cli), and every mutant relinks all 68 and then
-    # launches all 68 processes. That is what the 78s and the 59s are.
-    #
-    # So reduce the cost before spreading it:
-    #
-    #   --test-tool nextest   one process supervising the binaries with real scheduling,
-    #                         instead of cargo running each in series
-    #   --jobs 2              mutants tested concurrently, on a 4-core runner that was
-    #                         using one.
-    #
-    # Run 31573318483 measured the first attempt at this and it was mostly wrong, so the
-    # numbers here are that run's, not an estimate:
-    #
-    #   nextest cut the baseline test from 62s to 43s, a real 31% and kept.
-    #   --jobs 3 tripled the per-mutant BUILD, 78s to 209-360s, because three concurrent
-    #   cargo builds contend on four cores. Effective throughput went from 137s to only
-    #   115s per mutant -- a 1.2x for what looked like a 3x.
-    #
-    # Hence --jobs 2, leaving each build about two cores, and eight shards rather than
-    # four: 129 mutants over eight is ~32 minutes a shard against the 45-minute bound,
-    # where four shards was 65 minutes and would have timed out again.
-    #
-    # The --jobs 2 figure is still an estimate; the shard count is sized so that being
-    # wrong about it does not blow the bound. If a shard still times out, the next lever is
-    # the 68 test binaries themselves -- consolidating them cuts every mutant, and every
-    # ordinary CI run with it.
+    # Large remediation PRs exceed the old eight-shard capacity. Keep the
+    # deadline and concurrency fixed and partition the complete inventory.
     timeout-minutes: 45
     strategy:
       fail-fast: false
       max-parallel: 4
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+      matrix: ${{ fromJSON(needs.mutants-plan.outputs.matrix) }}
     steps:
       - name: Free disk space
         run: |
@@ -325,85 +378,36 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: taiki-e/install-action@nextest
       - name: Install Protoc
         run: sudo apt-get install -y protobuf-compiler
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-mutants
+          tool: cargo-mutants@27.1.0
       - uses: Swatinem/rust-cache@v2
         with:
           # Isolate restore fallbacks from caches built with workspace debug info.
           prefix-key: v1-mutation-no-debug
 
-      # Three dots: the diff against the merge base, not against the current tip of the
-      # base branch. Two dots would include everything that landed on main since this
-      # branch started, and mutate code the author never touched.
-      - name: Diff against the merge base
-        run: |
-          # `--depth=0` is fatal here ("depth 0 is not a positive number"); the clone is
-          # already complete because of fetch-depth: 0 above, so a plain fetch of the base
-          # branch is all that is needed to name it.
-          git fetch --no-tags origin "${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
-          git diff "origin/${{ github.base_ref }}...HEAD" > /tmp/pr.diff
-          echo "changed lines: $(wc -l < /tmp/pr.diff)"
-
-          # An empty diff is the one outcome that cannot legitimately happen: a pull
-          # request changes something by definition. It means the merge base was not
-          # resolved — a shallow clone, a missing base ref, a fetch that failed — and the
-          # next step would then report "Diff changes no Rust source files" and pass,
-          # producing a green indistinguishable from a real one.
-          #
-          # This is the check that would have caught `git fetch --depth=0`, which is fatal
-          # and was in this job until it was tested by running it.
-          #
-          # Deliberately *not* "fail if the diff has .rs but zero mutants": test files and
-          # #[cfg(test)] code are not mutated, and neither are comment-only changes, so
-          # that rule fails honest pull requests. #41 changed two Rust files, both under
-          # tests/, and zero mutants was the correct answer.
-          if [ ! -s /tmp/pr.diff ]; then
-            echo "::error::The diff against origin/${{ github.base_ref }} is empty."
-            echo "A pull request always changes something, so this means the merge base"
-            echo "was not resolved and mutation testing would silently verify nothing."
-            exit 1
-          fi
-
-      # The outcome is written to the job summary so that "passed having tested 40
-      # mutants" and "passed having tested none" do not look identical. A check whose
-      # green means two different things is one people stop reading.
       - name: Mutate the changed lines
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SHARD: ${{ matrix.shard }}
+          TOTAL: ${{ matrix.total }}
+          DIGEST: ${{ matrix.digest }}
         run: |
           set -o pipefail
-          # `--features prkdb/chaos` because cargo-mutants mutates from the syntax tree,
-          # before `cfg` is evaluated: it generates mutants for `#[cfg(feature = ...)]`
-          # code whether or not that feature is on. With chaos off, the mutant is written
-          # into a function the compiler never sees, the suite passes unchanged, and the
-          # mutant is reported MISSED — unkillable by any test, because the test that
-          # kills it (`chaos_partition_rule_refuses_matching_peer`) is gated on the same
-          # feature and is not compiled either. That is what failed shard 2 of run
-          # 35327050707 on `RpcClientPool::check_chaos`.
-          #
-          # Package-qualified because multiple packages are selected; `prkdb-cli` and
-          # `prkdb-types` declare no features; a bare `--features chaos` is rejected in that shape.
-          # Baselines use the shard's mutated packages even with --test-package.
-          # Keep the chaos feature owner selected in every Cargo invocation.
-          cargo mutants --no-shuffle --timeout 300 \
-            --test-tool nextest --jobs 2 \
-            --cargo-arg=--package=prkdb \
-            --features prkdb/chaos \
-            --shard ${{ matrix.shard }}/8 \
-            --in-diff /tmp/pr.diff \
-            --test-package prkdb --test-package prkdb-cli --test-package prkdb-types \
-            --package prkdb --package prkdb-cli --package prkdb-types 2>&1 | tee /tmp/mutants.log
-          status=$?
+          status=0
+          python3 scripts/mutation_matrix.py run 2>&1 | tee /tmp/mutants.log || status=$?
 
           {
-            echo "### 🧬 Mutation testing (diff-scoped) — shard ${{ matrix.shard }}/8"
+            echo "### 🧬 Mutation testing (diff-scoped) — shard $SHARD/$TOTAL"
             echo
             if grep -q "no Rust source files" /tmp/mutants.log; then
               echo "**No mutants generated.** The diff touches no mutable Rust in"
-              echo '`prkdb`, `prkdb-cli`, or `prkdb-types` — test code, comments, or another package.'
+              echo "\`prkdb\`, \`prkdb-cli\`, \`prkdb-core\`, or \`prkdb-types\` — test code, comments, or another package."
               echo "Nothing was verified here, which is the correct outcome for this"
               echo "diff rather than a clean bill of health."
             elif grep -qE "[0-9]+ mutants? tested" /tmp/mutants.log; then
@@ -436,12 +440,13 @@ jobs:
   mutants-diff-result:
     name: "🧬 Mutation Testing (diff)"
     if: always() && github.event_name == 'pull_request'
-    needs: [mutants-diff]
+    needs: [mutants-plan, mutants-diff]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Report the sharded result
         run: |
+          test "${{ needs.mutants-plan.result }}" = success
           result="${{ needs.mutants-diff.result }}"
           echo "shards: $result"
           if [ "$result" != "success" ]; then
@@ -475,6 +480,26 @@ jobs:
       # correct, committed, and had never executed, while plan_status.sh reported 55/55.
       - name: Chaos-gated tests are run
         run: bash scripts/check_chaos_tests_run.sh
+
+  perf-gate-floors:
+    name: Perf Gate Self-Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12" # tomllib (>= 3.11) for the floors file
+      # The perf gate (perf-gate.yml) and the WAL bench probe only run on phase PRs and
+      # dispatch, so a broken floors file or parser would first show up there — or,
+      # worse, pass vacuously. TST-09: every WAL bench has a floor, every floor names a
+      # live bench, and every floor can fail (none under 0.01x of its reference).
+      - name: Instruction-count floors
+        run: bash scripts/check_perf_gate_floors.sh
+      # The WAL bench rules fail closed on missing cells, short reps and zero
+      # measurements; the self-test proves they still do.
+      - name: WAL bench rules
+        run: python3 scripts/wal_fast_rule.py --self-test
 
 
   remediation:
@@ -514,23 +539,17 @@ jobs:
       - run: cargo test -p prkdb --test chaos_tests chaos_test_memory_pressure -- --ignored --test-threads=1
 
   nightly-harness:
-    name: Nightly Crash/Restart Harness
+    name: Nightly Crash/Restart Harness (${{ matrix.mode }}, seed offset ${{ matrix.offset }})
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    # Measured locally: `time cargo xtask verify --profile blocking --seeds 200 --mode
-    # durable` is ~5s warm (debug profile), i.e. ~25ms/seed. Extrapolated to the 20k
-    # seeds run here that's ~500s (~8.3 min) of harness time; a cold GitHub-hosted
-    # runner also has to do a cold-cache debug build plus the discovery-profile step
-    # below, and none of that has been measured on the actual runner yet, so 40 minutes
-    # is a deliberately generous estimate rather than a tight one. Plan: after the first
-    # scheduled run reports its actual wall time, lower this to roughly 1.5x that
-    # observed figure instead of carrying the guess forward.
-    #
-    # Deliberately debug, not release: debug_assertions and overflow checks stay on,
-    # which is what a crash/restart harness is for, and a cold release build on a fresh
-    # runner is roughly break-even against a cold debug build anyway — release doesn't
-    # buy back enough compile time here to be worth losing those checks.
+    # Run 51627987817 spent 34 minutes on Durable alone. Give both modes
+    # disjoint ranges on independent runners, retaining debug assertions.
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [durable, fast]
+        offset: [0, 5000, 10000, 15000]
     timeout-minutes: 40
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
@@ -544,28 +563,68 @@ jobs:
         run: sudo apt-get install -y protobuf-compiler
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo xtask verify --profile blocking --seeds 20000 --mode durable
-      # profile=discovery currently and deliberately fails (it reproduces STO-01, see
-      # the ledger), so it must never gate the workflow. It stays here, non-blocking,
-      # as a standing repro/detection signal until STO-01 is fixed.
-      - name: Discovery profile (non-blocking; reproduces STO-01 by design)
+      - name: Run blocking crash and restart checks
+        run: cargo xtask verify --profile blocking --seeds 5000 --seed-offset ${{ matrix.offset }} --mode ${{ matrix.mode }}
+      # Discovery is a separate diagnostic. Run it once for each mode.
+      - name: Discovery profile (non-blocking)
         id: discovery
+        if: matrix.offset == 0
         continue-on-error: true
-        run: cargo xtask verify --profile discovery --seeds 2000 --mode durable
-      # Surfaces the outcome even though the step itself can't fail the job: a
-      # continue-on-error step that silently stays green forever is easy to forget
-      # about. Expected to say "failure" until STO-01 is fixed; once it starts
-      # reporting "success", remove continue-on-error above and update the ledger.
+        run: cargo xtask verify --profile discovery --seeds 2000 --mode ${{ matrix.mode }}
       - name: Publish discovery-profile outcome
-        if: always()
+        if: always() && matrix.offset == 0
         run: |
-          echo "Discovery profile outcome: ${{ steps.discovery.outcome }} (expected: failure, until STO-01 is fixed)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Discovery (${{ matrix.mode }}) outcome: ${{ steps.discovery.outcome }}" >> "$GITHUB_STEP_SUMMARY"
       # TODO(Task 1.12): once the §6.1 Criterion benches exist, add the nightly trend
       # step here — run them with `--output-format bencher` and publish via
       # `benchmark-action/github-action-benchmark@v1` (tool: cargo, gh-pages-branch:
       # bench-data, auto-push: true, fail-on-alert: false). That also needs
       # `permissions: contents: write` on this job for the auto-push to bench-data.
       # Skipped for now: the benches this plan (spec §6.1) refers to don't exist yet.
+
+  fuzz:
+    name: Fuzz (nightly)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # TST-07. cargo-fuzz needs a nightly compiler, so this is the one job that does not
+    # honour rust-toolchain.toml; it builds only the `fuzz/` crate (excluded from the
+    # workspace), never the gated workspace. The same entry points run on the pinned
+    # toolchain in every PR through `prkdb-verify`'s `fuzz_corpus` test, over the same
+    # seeds. Thirteen targets x 3 minutes plus a cold sanitizer build fits inside 60.
+    timeout-minutes: 60
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+      - uses: actions/checkout@v4
+      - name: Install Protoc
+        run: sudo apt-get install -y protobuf-compiler
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Install cargo-fuzz
+        run: cargo +nightly install cargo-fuzz --locked
+      # libFuzzer writes the inputs it finds into the first corpus directory, so a
+      # scratch directory goes first and the committed seeds are only read. A crash
+      # becomes a new seed (cargo run -p prkdb-verify --bin fuzz_seeds, or the artifact
+      # copied into fuzz/corpus/<target>/) plus a ledger finding.
+      - name: Run each target for 3 minutes
+        run: |
+          set -euo pipefail
+          for t in frame_decode batch_decode segment_scan checkpoint_load proto_decode key_decode format_parse snapshot_restore file_decode snapshot_entries records_decode stream_manifest_parse consumer_position log_state_decode; do
+            mkdir -p "$RUNNER_TEMP/corpus/$t"
+            cargo +nightly fuzz run "$t" "$RUNNER_TEMP/corpus/$t" "fuzz/corpus/$t" -- -max_total_time=180
+          done
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
 
   security-audit:
     name: Security Audit
@@ -746,8 +805,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       # 200 seeds measured at ~5s warm locally; well inside the 30-minute budget even
-      # accounting for a cold cache building the debug profile from scratch.
+      # accounting for a cold cache building the debug profile from scratch. Both sync
+      # modes (Task 2.10b): the blocking profile includes PowerLoss in each.
       - run: cargo xtask verify --profile blocking --seeds 200 --mode durable
+      - run: cargo xtask verify --profile blocking --seeds 200 --mode fast
 
   schema-integration:
     name: Schema E2E Integration
@@ -764,7 +825,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - name: Setup Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v6
         with:
           python-version: '3.10'
       - name: Install Python dependencies
@@ -792,7 +853,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - name: Setup Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v6
         with:
           python-version: '3.10'
       - name: Install Python dependencies
@@ -846,7 +907,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - name: Setup Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v6
         with:
           go-version: '1.21'
       - name: Build PrkDB CLI
@@ -872,7 +933,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - name: Setup Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v6
         with:
           python-version: '3.10'
       - name: Setup Node.js
@@ -880,7 +941,7 @@ jobs:
         with:
           node-version: '20'
       - name: Setup Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v6
         with:
           go-version: '1.21'
       - name: Install Python dependencies
@@ -959,7 +1020,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       
       - name: Setup Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v6
         with:
           python-version: '3.10'
           
@@ -969,7 +1030,7 @@ jobs:
           node-version: '20'
 
       - name: Setup Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v6
         with:
           go-version: '1.21'
           
@@ -997,7 +1058,7 @@ jobs:
               echo "PrkDB is ready!"
               break
             fi
-            if [ $i -eq 30 ]; then
+            if [ "$i" -eq 30 ]; then
               echo "PrkDB failed to become ready"
               exit 1
             fi

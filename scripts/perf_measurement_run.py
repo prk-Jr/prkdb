@@ -18,6 +18,12 @@ import tomllib
 import perf_measurement_gate as gate
 
 LEGACY_HASH = '98f6fb5d44cfc8ef358472794e4031b5a01f8c34e3f48ed925443283dd53612b'
+# The Phase 2 harness depends on the single WAL and StreamLog, absent on
+# historical trees. The independent six-case comparison always overlays the
+# reviewed c460581 harness on both sides, including on future Phase 2 bases.
+MEASURED = 'scripts/testdata/perf_measurement_fixed.rs.txt'
+MEASURED_HASH = '1c7f79ac615d31d41075ffd9a6b41b2a33b78f85820a1bd28e9a6de0ffbfc4ed'
+PHASE_TWO_HASH = 'ec4eb2d034a7096614fac95231c51a15999a6e9ab0d67a74f1ca2336da2c2ea4'
 BENCH = 'crates/prkdb/benches/iai_hot_paths.rs'
 SUPPORT = 'crates/prkdb/benches/support/perf_gate_measurement.rs'
 CONTRACT = 'crates/prkdb/tests/perf_measurement_contract.rs'
@@ -69,10 +75,15 @@ def control_receipts(stderr, expected_count):
     return receipts
 
 
+def checked_harness(source):
+    gate.require(hashlib.sha256(source).hexdigest() == MEASURED_HASH, 'unexpected fixed harness')
+    return source
+
+
 def needs_legacy(base_harness):
     if hashlib.sha256(base_harness).hexdigest() == LEGACY_HASH:
         return True
-    gate.require(all(('fn ' + name + '(').encode() in base_harness for name in gate.ASYNC_NAMES),
+    gate.require(hashlib.sha256(base_harness).hexdigest() in (MEASURED_HASH, PHASE_TWO_HASH),
                  'unknown baseline measurement definition requires explicit protocol review')
     return False
 
@@ -99,6 +110,12 @@ def overlay_lock_text(before, reviewed_overlay):
                  'unexpected reviewed gungraun version')
     gate.require(all(k[0] in gate.DEV_PACKAGES or k == gungraun[0] for k in reviewed),
                  'non-dev package in reviewed overlay')
+    existing = gate.canonical_dependencies(prior[gungraun[0]], prior)
+    if {'cty', 'valgrind-requests'} <= {edge[0] for edge in existing}:
+        # Already enabled. Adding unused versions from the historical overlay
+        # can force Cargo to rewrite a perfectly valid source lock under --locked.
+        gate.lock_overlay(before, before)
+        return before
     for key, block in reviewed.items():
         if key == gungraun[0]:
             continue
@@ -195,7 +212,9 @@ class PairedRun:
                        'gate_percent': 5, 'canary_iterations': [0, 4096], 'overlaid_comparison': True,
                        'clean_source_claim': False, 'sources': {}, 'production_code_changed_by_overlay': False}
         self.assets = {}
-        for path in (BENCH, SUPPORT, CONTRACT, DEV_OVERLAY):
+        fixed = subprocess.check_output(['git', '-C', str(self.repo), 'show', head + ':' + MEASURED])
+        self.assets[BENCH] = checked_harness(fixed)
+        for path in (SUPPORT, CONTRACT, DEV_OVERLAY):
             self.assets[path] = subprocess.check_output(['git', '-C', str(self.repo), 'show', head + ':' + path])
         base_harness = subprocess.check_output(['git', '-C', str(self.repo), 'show', base + ':' + BENCH])
         self.legacy_required = needs_legacy(base_harness)

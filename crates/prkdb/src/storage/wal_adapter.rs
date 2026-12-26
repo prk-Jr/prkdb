@@ -1,56 +1,30 @@
-#[allow(unused_imports)]
-use super::cache::LruCache;
+use super::cache::ShardedLruCache;
 use super::checkpoint;
-use super::config::{StorageConfig, SyncMode};
-use super::recovery::RecoveryManager;
+use super::compaction::{self, CompactionReport, CompactionStep};
+use super::config::{CompactionConfig, StorageConfig, SyncMode};
+use super::recovery::{open_and_recover, RecoveryManager, RecoveryStats};
 use super::snapshot::SnapshotWriter;
-use super::writer_liveness::{
-    unix_millis, LivenessBounds, SharedProgress, WritePathProgress, WriterFailure,
-};
+use super::writer_liveness::{unix_millis, LivenessBounds};
+use prkdb_types::event::EventSeq;
 use prkdb_types::snapshot::{CompressionType, SnapshotHeader};
 
-use papaya::HashMap as LockFreeHashMap; // Phase 5: Lock-free index
-use prkdb_core::batching::adaptive::{AdaptiveBatchAccumulator, AdaptiveBatchConfig};
-use prkdb_core::replication::{Change, ReplicationManager};
-use prkdb_core::wal::compaction::{CompactionConfig, Compactor};
-use prkdb_core::wal::mmap_parallel_wal::MmapParallelWal;
-use prkdb_core::wal::{LogOperation, LogRecord, WalConfig};
+use papaya::HashMap as LockFreeHashMap;
+use prkdb_core::batching::adaptive::AdaptiveBatchConfig;
+use prkdb_core::vfs::{LockGuard, StdVfs, Vfs};
+use prkdb_core::wal::batch::{Batch, BatchOp};
+use prkdb_core::wal::frame::FrameKind;
+use prkdb_core::wal::{
+    CommitHook, Lsn, RecordLoc, Wal, WalConfig, WalError, WalHealth, WalOptions,
+};
 use prkdb_metrics::storage::StorageMetrics;
 use prkdb_types::error::StorageError;
-use prkdb_types::storage::{StorageAdapter, WritePathHealth};
+use prkdb_types::replication::Change;
+use prkdb_types::storage::{ChangeCursor, StorageAdapter, WritePathHealth};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
-use std::time::Duration;
-use tokio::sync::{oneshot, Mutex, Notify, OwnedRwLockWriteGuard, RwLock};
-use tokio::task::{AbortHandle, JoinHandle};
-use tracing::{info, instrument, warn};
-
-// Phase 2: Dedicated Sync Writer Thread
-
-/// Configuration for the dedicated writer thread
-#[derive(Debug, Clone)]
-// The dedicated writer thread was removed here.
-//
-// `spawn_dedicated_writer`, `run_writer_loop` and `write_batch` implemented a batching
-// writer fed by a `crossbeam_channel`. Nothing ever sent on that channel: the sender was
-// held as `_write_tx` — underscore-prefixed, and commented "Phase 2: Writer queue
-// (disabled for now)" — and no call site anywhere constructed a `WriteRequest` for it.
-// `write_queue.rs` has its own separate channel and is unrelated.
-//
-// So the loop blocked on `rx.recv()` for the life of every adapter and its body never ran.
-// Mutation run 31411280726 reported 11 survivors inside it, which is what unreachable code
-// looks like from the outside: `batch_count -= 1` on a `usize` would panic on the first
-// iteration of a debug build, and it survived, because there is no first iteration.
-//
-// It was not free. Each constructor spawned one OS thread that then blocked forever, and
-// `CollectionPartitionedAdapter` builds one `WalStorageAdapter` per collection — so a
-// database with N collections carried N idle threads. That is the same thread pressure
-// that made the cluster suite starve itself and produce failures wearing the costume of
-// consensus bugs.
-//
-// Deleted rather than tested. Writing tests for code nothing calls would have turned the
-// mutation report green while changing nothing about the program.
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
+use tracing::{info, instrument};
 
 /// Builder for WalStorageAdapter
 pub struct WalStorageAdapterBuilder {
@@ -79,8 +53,9 @@ impl WalStorageAdapterBuilder {
         self
     }
 
+    /// Sets `WalConfig::sync_mode`, the one acknowledgement knob.
     pub fn with_sync_mode(mut self, mode: SyncMode) -> Self {
-        self.config.sync_mode = mode;
+        self.config.wal.sync_mode = mode;
         self
     }
 
@@ -93,7 +68,8 @@ impl WalStorageAdapterBuilder {
 ///
 /// # Why this exists
 ///
-/// `CollectionPartitionedAdapter::flush` forwards to each collection's adapter, and
+/// `CollectionPartitionedAdapter::flush` forwards to its inner adapter (one per collection
+/// before D11), and
 /// mutation testing replaced its whole body with `Ok(())` — a flush that flushes nothing
 /// and reports success — without a single test noticing (run 31358158012, shard 7). It
 /// was unkillable through the public surface: this adapter's `put` path writes through
@@ -113,27 +89,44 @@ impl WalStorageAdapterBuilder {
 ///
 /// Keyed by WAL directory rather than by a flag on the adapter, so no constructor
 /// changes. Tests use a unique `tempdir`, so parallel tests cannot collide.
+///
+/// # Writer faults go through `Vfs` (Task 2.8b)
+///
+/// `fail_flush_at` is checked at the top of `flush`, before the WAL: it tests that
+/// wrappers forward errors and must not poison the log. The writer faults
+/// (`fail_append_at`, `stall_writer_at`, `panic_writer_at`) are injected where a real disk
+/// fault reaches the log: `open_inner` wraps the adapter's `Vfs` in [`FaultInjectingVfs`],
+/// whose files consult this registry on every `write_at`.
+///
+/// [`FaultInjectingVfs`]: fault_injection::FaultInjectingVfs
 #[cfg(test)]
 pub(crate) mod fault_injection {
+    use prkdb_core::vfs::{LockGuard, OpenMode, Vfs, VfsFile};
     use std::collections::HashSet;
+    use std::io;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
     fn registry(kind: Fault) -> &'static Mutex<HashSet<PathBuf>> {
         static FLUSH_FAILURE: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
         static WRITER_STALL: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
         static WRITER_PANIC: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
         static APPEND_FAILURE: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-        static NO_WRITER: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
         let slot = match kind {
             Fault::FlushFailure => &FLUSH_FAILURE,
             Fault::WriterStall => &WRITER_STALL,
             Fault::WriterPanic => &WRITER_PANIC,
             Fault::AppendFailure => &APPEND_FAILURE,
-            Fault::WriterNeverStarted => &NO_WRITER,
         };
         slot.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    /// Notified whenever a stall is cleared; a stalled `write_at` waits on it with the
+    /// `WriterStall` registry's mutex.
+    fn stall_cleared() -> &'static Condvar {
+        static CLEARED: OnceLock<Condvar> = OnceLock::new();
+        CLEARED.get_or_init(Condvar::new)
     }
 
     #[derive(Clone, Copy)]
@@ -142,7 +135,6 @@ pub(crate) mod fault_injection {
         WriterStall,
         WriterPanic,
         AppendFailure,
-        WriterNeverStarted,
     }
 
     fn arm(kind: Fault, dir: impl Into<PathBuf>) {
@@ -157,6 +149,9 @@ pub(crate) mod fault_injection {
             .lock()
             .expect("fault registry lock")
             .remove(dir);
+        if matches!(kind, Fault::WriterStall) {
+            stall_cleared().notify_all();
+        }
     }
 
     fn armed(kind: Fault, dir: &Path) -> bool {
@@ -181,15 +176,11 @@ pub(crate) mod fault_injection {
         armed(Fault::FlushFailure, dir)
     }
 
-    /// Make the WAL append *inside the writer* fail for the adapter whose WAL lives at
-    /// `dir`.
+    /// Make the WAL writer's `write_at` fail for the adapter whose WAL lives at `dir`, as a
+    /// full disk or an I/O error would: the log is poisoned until reopen.
     ///
     /// Distinct from `fail_flush_at`, which fails the caller-facing `flush` and never
-    /// reaches the flush loop. This one reaches the branch where a batch was taken out of
-    /// the accumulator and none of it got to the log: the waiters are answered with an
-    /// error, the queue accounting still has to balance, and nothing may be reported as
-    /// published. Real causes are a full disk or a failing fsync, neither of which a test
-    /// can arrange portably.
+    /// reaches the writer.
     pub fn fail_append_at(dir: impl Into<PathBuf>) {
         arm(Fault::AppendFailure, dir);
     }
@@ -198,35 +189,17 @@ pub(crate) mod fault_injection {
         disarm(Fault::AppendFailure, dir);
     }
 
-    pub(super) fn append_should_fail(dir: &Path) -> bool {
+    fn append_should_fail(dir: &Path) -> bool {
         armed(Fault::AppendFailure, dir)
     }
 
-    /// Open an adapter whose writer subsystem never starts.
+    /// Make the writer's `write_at` block until [`clear_writer_stall`], with the writer
+    /// thread alive.
     ///
-    /// Every constructor calls `spawn_writer`, so this state is not reachable by
-    /// configuration — but cargo-mutants reaches it by deleting `spawn_writer`, and the
-    /// result was every write in the suite waiting out its client bound and the mutation
-    /// run timing out at 600s rather than reporting anything. The seam exists so the
-    /// refusal that now covers that case can be asserted directly.
-    pub fn never_start_writer_at(dir: impl Into<PathBuf>) {
-        arm(Fault::WriterNeverStarted, dir);
-    }
-
-    pub fn clear_never_start_writer(dir: &Path) {
-        disarm(Fault::WriterNeverStarted, dir);
-    }
-
-    pub(super) fn writer_should_not_start(dir: &Path) -> bool {
-        armed(Fault::WriterNeverStarted, dir)
-    }
-
-    /// Make the flush loop stop publishing while staying alive and looping.
-    ///
-    /// This is the failure the liveness spec exists for, and it is the one that cannot be
-    /// reached any other way: the task runs, its `JoinHandle` never resolves, and the only
-    /// evidence anything is wrong is that the queue stops moving. It reproduces exactly
-    /// what cargo-mutants produced by replacing `flush_accumulator_inner` with `()`.
+    /// This is the failure the liveness spec exists for: the writer runs, and the only
+    /// evidence anything is wrong is that the queue stops moving. Tests use [`StallGuard`],
+    /// which clears the stall even when an assertion fails: a stall left armed blocks the
+    /// writer, and with it the adapter's drop (which joins the writer), for good.
     pub fn stall_writer_at(dir: impl Into<PathBuf>) {
         arm(Fault::WriterStall, dir);
     }
@@ -235,11 +208,35 @@ pub(crate) mod fault_injection {
         disarm(Fault::WriterStall, dir);
     }
 
-    pub(super) fn writer_should_stall(dir: &Path) -> bool {
-        armed(Fault::WriterStall, dir)
+    /// Blocks while a stall is armed for `dir`.
+    fn wait_while_stalled(dir: &Path) {
+        let stalled = registry(Fault::WriterStall)
+            .lock()
+            .expect("fault registry lock");
+        let _released = stall_cleared()
+            .wait_while(stalled, |set| set.contains(dir))
+            .expect("fault registry lock");
     }
 
-    /// Make the flush loop panic on its next iteration.
+    /// Stalls the writer for `dir` while alive and clears the stall when dropped. Declare
+    /// it after the adapter, so it drops (and releases the writer) first.
+    pub struct StallGuard(PathBuf);
+
+    impl StallGuard {
+        pub fn new(dir: impl Into<PathBuf>) -> Self {
+            let dir = dir.into();
+            stall_writer_at(dir.clone());
+            Self(dir)
+        }
+    }
+
+    impl Drop for StallGuard {
+        fn drop(&mut self) {
+            clear_writer_stall(&self.0);
+        }
+    }
+
+    /// Make the writer's `write_at` panic.
     pub fn panic_writer_at(dir: impl Into<PathBuf>) {
         arm(Fault::WriterPanic, dir);
     }
@@ -248,200 +245,483 @@ pub(crate) mod fault_injection {
         disarm(Fault::WriterPanic, dir);
     }
 
-    pub(super) fn writer_should_panic(dir: &Path) -> bool {
+    fn writer_should_panic(dir: &Path) -> bool {
         armed(Fault::WriterPanic, dir)
     }
-}
 
-/// Storage adapter backed by Write-Ahead Log (Mmap Parallel)
-///
-/// Provides high-performance sequential write with memory-mapped I/O
-/// (throughput unverified; see `docs/benchmarks/methodology.md`)
-/// while maintaining an in-memory index for fast reads.
-#[derive(Clone)]
-
-pub struct WalStorageAdapter {
-    inner: Arc<WalStorageInner>,
-    // Phase 2: Dedicated sync writer
-}
-
-/// One client write waiting for the flush loop to publish it.
-///
-/// # Why both fields are `Option`
-///
-/// So that `Drop` can answer the caller. A `PendingWrite` destroyed without a result used
-/// to close its `oneshot` silently; the call sites did handle `RecvError`, but nothing in
-/// the program guaranteed a queued write was ever dropped *or* fired, so that handler was
-/// unreachable — written, correct, and dead. Firing the channel from `Drop` makes the
-/// obligation structural: there is no way to destroy a queued write without its caller
-/// learning something.
-///
-/// `Drop` types cannot be moved out of or destructured, hence
-/// [`into_parts`](PendingWrite::into_parts) and the `Option`s rather than a `mem::replace`
-/// with a synthetic `LogRecord` — building one costs a serialization pass, and this is the
-/// per-write hot path.
-struct PendingWrite {
-    record: Option<LogRecord>,
-    tx: Option<oneshot::Sender<Result<u64, StorageError>>>,
-}
-
-impl PendingWrite {
-    fn new(record: LogRecord) -> (Self, oneshot::Receiver<Result<u64, StorageError>>) {
-        let (tx, rx) = oneshot::channel();
-        (
-            Self {
-                record: Some(record),
-                tx: Some(tx),
-            },
-            rx,
-        )
+    /// A `Vfs` whose files consult the fault registry for `dir` on every `write_at`;
+    /// everything else is forwarded to `inner` unchanged.
+    pub(crate) struct FaultInjectingVfs {
+        inner: Arc<dyn Vfs>,
+        dir: PathBuf,
     }
 
-    /// The collection this write belongs to, for the flush loop's grouping pass.
-    fn operation(&self) -> &LogOperation {
-        &self
-            .record
-            .as_ref()
-            .expect("PendingWrite still holds its record until into_parts")
-            .operation
+    impl FaultInjectingVfs {
+        pub(crate) fn new(inner: Arc<dyn Vfs>, dir: PathBuf) -> Self {
+            Self { inner, dir }
+        }
+
+        fn wrap(&self, file: Arc<dyn VfsFile>) -> Arc<dyn VfsFile> {
+            Arc::new(FaultInjectingFile {
+                inner: file,
+                dir: self.dir.clone(),
+            })
+        }
     }
 
-    /// Split into the record to write and the sender to answer, disarming the drop guard.
-    ///
-    /// The sender is an `Option` on the way out too: the accumulator can hold a write whose
-    /// caller has already been answered — a backpressure refusal disarms one on the spot —
-    /// and the publish path must not care which.
-    fn into_parts(
-        mut self,
-    ) -> (
-        LogRecord,
-        Option<oneshot::Sender<Result<u64, StorageError>>>,
-    ) {
-        let record = self
-            .record
-            .take()
-            .expect("PendingWrite::into_parts called once");
-        (record, self.tx.take())
+    impl Vfs for FaultInjectingVfs {
+        fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Arc<dyn VfsFile>> {
+            Ok(self.wrap(self.inner.open(path, mode)?))
+        }
+        fn create(&self, path: &Path) -> io::Result<Arc<dyn VfsFile>> {
+            Ok(self.wrap(self.inner.create(path)?))
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn remove(&self, path: &Path) -> io::Result<()> {
+            self.inner.remove(path)
+        }
+        fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+            self.inner.create_dir_all(path)
+        }
+        fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+            self.inner.read_dir(path)
+        }
+        fn exists(&self, path: &Path) -> io::Result<bool> {
+            self.inner.exists(path)
+        }
+        fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+            self.inner.sync_dir(dir)
+        }
+        fn lock_exclusive(&self, path: &Path) -> io::Result<Box<dyn LockGuard>> {
+            self.inner.lock_exclusive(path)
+        }
     }
-}
 
-impl Drop for PendingWrite {
-    fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            // Deliberately *not confirmed* rather than an error naming a failure. A write
-            // can be dropped after its batch has already reached the log — a panic partway
-            // through publication is exactly that — so this cannot honestly claim the
-            // record did not land.
-            let _ = tx.send(Err(StorageError::WriteNotConfirmed(
-                "the queued write was discarded before its outcome was known".to_string(),
-            )));
+    struct FaultInjectingFile {
+        inner: Arc<dyn VfsFile>,
+        dir: PathBuf,
+    }
+
+    impl VfsFile for FaultInjectingFile {
+        fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+            if writer_should_panic(&self.dir) {
+                panic!("injected writer panic at {}", self.dir.display());
+            }
+            if append_should_fail(&self.dir) {
+                return Err(io::Error::other("injected append failure"));
+            }
+            wait_while_stalled(&self.dir);
+            self.inner.write_at(offset, buf)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read_at(offset, buf)
+        }
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.inner.set_len(len)
+        }
+        fn len(&self) -> io::Result<u64> {
+            self.inner.len()
+        }
+        fn sync_data(&self) -> io::Result<()> {
+            self.inner.sync_data()
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::let_underscore_must_use, reason = "test scaffolding")]
+    mod tests {
+        use super::super::{queued_wal_err, wal_err};
+        use super::*;
+        use prkdb_core::wal::WalError;
+        use prkdb_types::error::StorageError;
+
+        #[test]
+        fn invalid_record_batches_are_validation_errors() {
+            for queued in [false, true] {
+                let error = WalError::InvalidRecords("empty batch".into());
+                let mapped = if queued {
+                    queued_wal_err(error)
+                } else {
+                    wal_err(error)
+                };
+                assert!(matches!(mapped, StorageError::Validation(_)), "{mapped:?}");
+            }
+        }
+
+        #[test]
+        fn closed_errors_keep_their_submission_class() {
+            assert!(matches!(
+                wal_err(WalError::Closed),
+                StorageError::WriteAbandoned(_)
+            ));
+            assert!(matches!(
+                queued_wal_err(WalError::Closed),
+                StorageError::WriteNotConfirmed(_)
+            ));
+        }
+
+        use prkdb_core::vfs::StdVfs;
+        use std::time::Duration;
+
+        /// A file under `root`, created through a wrapper registered for `dir`.
+        fn file_for(root: &Path, name: &str, dir: &Path) -> Arc<dyn VfsFile> {
+            FaultInjectingVfs::new(Arc::new(StdVfs), dir.to_path_buf())
+                .create(&root.join(name))
+                .expect("create")
+        }
+
+        #[test]
+        fn a_registered_directory_fails_its_writes_and_an_unregistered_one_does_not() {
+            let root = tempfile::tempdir().unwrap();
+            let armed_dir = root.path().join("armed");
+            let armed_file = file_for(root.path(), "a", &armed_dir);
+            let other_file = file_for(root.path(), "b", &root.path().join("other"));
+
+            fail_append_at(&armed_dir);
+            let failed = armed_file.write_at(0, b"x");
+            let unaffected = other_file.write_at(0, b"y");
+            clear_append_failure(&armed_dir);
+
+            let error = failed.expect_err("an armed directory's write must fail");
+            assert!(error.to_string().contains("injected append failure"));
+            unaffected.expect("another directory's writes are untouched");
+            armed_file
+                .write_at(0, b"z")
+                .expect("once cleared, writes pass again");
+        }
+
+        #[test]
+        fn a_registered_directory_stalls_its_writes_until_cleared() {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("stalled");
+            let file = file_for(root.path(), "a", &dir);
+            let other_file = file_for(root.path(), "b", &root.path().join("free"));
+
+            let guard = StallGuard::new(&dir);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                tx.send(file.write_at(0, b"x").is_ok()).unwrap();
+            });
+            assert!(
+                rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                "the write must block while the stall is armed"
+            );
+            other_file
+                .write_at(0, b"y")
+                .expect("an unregistered directory does not stall");
+
+            drop(guard);
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(5)),
+                Ok(true),
+                "clearing the stall must release the blocked write"
+            );
+            writer.join().unwrap();
+        }
+
+        #[test]
+        fn a_registered_directory_panics_on_write_and_an_unregistered_one_does_not() {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("panics");
+            let file = file_for(root.path(), "a", &dir);
+            let other_file = file_for(root.path(), "b", &root.path().join("calm"));
+
+            panic_writer_at(&dir);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = file.write_at(0, b"x");
+            }));
+            let unaffected = other_file.write_at(0, b"y");
+            clear_writer_panic(&dir);
+
+            assert!(outcome.is_err(), "an armed directory's write must panic");
+            unaffected.expect("another directory's writes are untouched");
+            file.write_at(0, b"x")
+                .expect("once cleared, writes pass again");
         }
     }
 }
 
-/// Handles for the flush loop and the task that supervises it.
+/// Storage adapter backed by the single, globally ordered write-ahead log
+/// ([`prkdb_core::wal::Wal`]).
 ///
-/// Retained rather than discarded. All four constructors used to end with
-/// `tokio::spawn(async move { Self::run_flush_loop(weak).await; });` and throw the
-/// `JoinHandle` away — the struct below even carried the comment
-/// "Phase 2: Writer thread handle (stored here for Drop)" with no field under it. That
-/// hole is why a writer that panicked was indistinguishable from one that was idle:
-/// nothing observed the task, so nothing discharged the writes it was holding.
-///
-/// Both tasks hold a `Weak<WalStorageInner>`, so keeping their handles on the strong side
-/// creates no cycle.
-struct WriterTasks {
-    /// Stops the flush loop when the adapter goes away.
-    ///
-    /// An `AbortHandle` and not the `JoinHandle`, because the supervisor owns that one:
-    /// learning *how* the writer exited means `await`ing it, and a handle cannot be both
-    /// awaited there and kept here.
-    flush_loop: AbortHandle,
-    supervisor: AbortHandle,
+/// Every mutating call encodes one [`Batch`] and appends it as one frame: one LSN, one
+/// sync in `SyncMode::Durable`. The frame's keys are published into the in-memory index
+/// by a commit hook that the WAL's writer thread runs in LSN order, after the frame is
+/// durable (`Durable`) or written (`Fast`), so the live index always equals what recovery
+/// would rebuild from the same log (STO-03). Recovery loads the newest valid index
+/// checkpoint ([`Self::save_checkpoint`]) and replays the frames after it, or replays the
+/// whole log when there is none ([`Self::last_recovery`] says which).
+#[derive(Clone)]
+pub struct WalStorageAdapter {
+    /// Every handle a caller holds carries this; the background compaction task's never
+    /// does. Declared before `inner` so it drops first: the last caller's handle waits
+    /// here for a background run to let go of the adapter, and the log and its directory
+    /// lock are released as that handle's drop returns.
+    _guard: Option<Arc<HandleGuard>>,
+    inner: Arc<WalStorageInner>,
 }
+
+/// What the background compaction task and the callers' handles share. Lives outside
+/// `WalStorageInner`, so the task can consult it without keeping the adapter alive.
+#[derive(Default)]
+struct BackgroundGate {
+    state: parking_lot::Mutex<GateState>,
+    idle: parking_lot::Condvar,
+    /// `state.closing`, for the per-frame poll in a running compaction.
+    closing: AtomicBool,
+}
+
+#[derive(Default)]
+struct GateState {
+    closing: bool,
+    /// A background pass holds a strong reference to the adapter.
+    running: bool,
+}
+
+/// Dropped with the last handle a caller holds: stops the background task and waits for
+/// a pass in progress to drop its reference (a run stops within a frame of noticing).
+struct HandleGuard(Arc<BackgroundGate>);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock();
+        state.closing = true;
+        self.0.closing.store(true, Ordering::Release);
+        while state.running {
+            self.0.idle.wait(&mut state);
+        }
+    }
+}
+
+/// Marks a background pass finished when dropped, even if the pass never ran (its
+/// blocking task dropped unrun at runtime shutdown) or panicked.
+struct PassDone(Arc<BackgroundGate>);
+
+impl Drop for PassDone {
+    fn drop(&mut self) {
+        self.0.state.lock().running = false;
+        self.0.idle.notify_all();
+    }
+}
+
+/// Write-path accounting for [`WalStorageAdapter::write_path_health`], updated by the
+/// commit hooks on the WAL writer thread (atomics only: a hook must not block).
+#[derive(Debug, Default)]
+struct PublishProgress {
+    /// Appends handed to the writer and not yet disposed of by it (answered or dropped).
+    in_flight: AtomicU64,
+    /// Frames whose commit hook has run.
+    frames: AtomicU64,
+    /// Wall-clock millis of the last completed frame; 0 = never.
+    last_publish_ms: AtomicU64,
+    /// Whether the last health observation saw a stall, so `writer_stalls_total` counts
+    /// each stall once, on the observation that first sees it.
+    stall_observed: AtomicBool,
+}
+
+/// Counts one append as in flight from its admission until the writer is done with it.
+/// Moved into the commit hook, so it is released when the hook runs or, if the writer
+/// answers the request with an error instead, when the request is dropped.
+struct InFlight(Arc<PublishProgress>);
+
+impl InFlight {
+    fn new(progress: Arc<PublishProgress>) -> Self {
+        progress.in_flight.fetch_add(1, Ordering::AcqRel);
+        Self(progress)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// key -> (LSN of the frame the value was read from, value).
+type ValueCache = ShardedLruCache<Vec<u8>, (Lsn, Vec<u8>)>;
 
 struct WalStorageInner {
-    _config: StorageConfig,
-    wal: Arc<MmapParallelWal>,
-    index: Arc<LockFreeHashMap<Vec<u8>, u64>>, // Phase 5: Lock-free index (papaya)
-    cache: Arc<super::cache::ShardedLruCache<Vec<u8>, Vec<u8>>>, // Sharded for concurrent access!
-    outbox: Arc<LockFreeHashMap<String, Vec<u8>>>,
-    replication: Option<tokio::sync::Mutex<ReplicationManager>>,
-    compactor: Option<Arc<Compactor>>,
-    recovery: Arc<RecoveryManager>,
+    config: StorageConfig,
+    wal: Wal,
+    /// key -> location of the frame holding its latest put. Written only by commit hooks,
+    /// which the WAL writer runs in LSN order (STO-03).
+    index: Arc<LockFreeHashMap<Vec<u8>, RecordLoc>>,
+    /// Held for write by a commit hook while it publishes one batch; for read while
+    /// `snapshot_get_many` resolves its keys. Never held across an await.
+    publish: Arc<parking_lot::RwLock<()>>,
+    /// Highest LSN whose hook has run.
+    applied_lsn: Arc<AtomicU64>,
+    /// A validated memo: an entry is used only when its LSN equals the index's.
+    cache: Arc<ValueCache>,
+    outbox: Arc<LockFreeHashMap<String, RecordLoc>>,
+    /// Collection-id allocation lock (`StorageAdapter::allocation_lock`), created at open.
+    allocation: Arc<tokio::sync::Mutex<()>>,
     metrics: Arc<StorageMetrics>,
-    accumulator: Mutex<AdaptiveBatchAccumulator<PendingWrite>>,
-    flush_notify: Arc<Notify>,
-    /// Wakes the stall watchdog when a queue that was empty stops being empty.
-    ///
-    /// Separate from `flush_notify` because `notify_one` wakes exactly one waiter, and the
-    /// flush loop and the watchdog both need the signal — sharing one would have them
-    /// stealing wakeups from each other.
-    writer_notify: Arc<Notify>,
-    /// How many times the watchdog has looked at the write path.
-    ///
-    /// Test-only. Acceptance 1 of the liveness spec is that an idle adapter performs *no*
-    /// periodic wakeups, and "none" has no observable unless something counts them —
-    /// asserting it beats eyeballing a log.
-    #[cfg(test)]
-    supervisor_checks: AtomicU64,
     transaction_barrier: Arc<RwLock<()>>,
-    /// Guards the moment a batch becomes *visible*, as opposed to the moment it is durable.
-    ///
-    /// A batch is appended to the WAL as a unit but published into the index one key at a
-    /// time, so without this a reader could observe half of a multi-key commit (spec
-    /// S-03). Writers take it exclusively while publishing; `snapshot_get_many` takes it
-    /// shared for the whole read.
-    ///
-    /// Deliberately separate from `transaction_barrier`: writers already hold that lock
-    /// for reading when they publish, and re-entering it for writing would deadlock.
-    /// Nothing acquires this lock and then `transaction_barrier`, so the order is acyclic.
-    publish_barrier: Arc<RwLock<()>>,
-    // Phase 8: Track max offset for compaction and change detection
-    max_offset: AtomicU64,
-    // Phase 9: Checkpoint path for fast recovery
-    checkpoint_path: PathBuf,
-    /// Monotonic accounting for writes between the accumulator and the log.
-    ///
-    /// The only thing in the process that can tell a writer which is alive and publishing
-    /// from one which is alive and publishing nothing. See `storage::writer_liveness`.
-    progress: SharedProgress,
-    /// Stall and client-wait bounds, derived once from the configured flush interval.
     bounds: LivenessBounds,
-    /// Phase 2: writer task handles, stored here for `Drop` — the field the original
-    /// comment promised and never had.
-    ///
-    /// `OnceLock` because both tasks need a `Weak<WalStorageInner>` and so cannot be
-    /// spawned until this struct exists. Set once, immediately after construction.
-    writer: OnceLock<WriterTasks>,
+    recovery: Arc<RecoveryManager>,
+    /// The filesystem the log lives on; checkpoints are written through it too.
+    vfs: Arc<dyn Vfs>,
+    /// One `save_checkpoint` at a time (they share the temp file name for a given LSN).
+    /// A compaction run holds it from its first checkpoint deletion to its fresh
+    /// checkpoint, so no checkpoint is written in between (Task 2.15).
+    checkpointing: parking_lot::Mutex<()>,
+    /// One compaction run at a time. Taken before `checkpointing`.
+    compacting: parking_lot::Mutex<()>,
+    /// What the open that created this adapter did to rebuild the index.
+    last_recovery: RecoveryStats,
+    progress: Arc<PublishProgress>,
+    /// The data-directory lock (STO-10). Last, so it drops after `wal`, whose drop closes
+    /// the log and joins its writer: nothing writes the directory once it is released.
+    _lock: Box<dyn LockGuard>,
 }
 
-impl Drop for WalStorageInner {
-    fn drop(&mut self) {
-        self.flush_notify.notify_one();
+fn dir_err(dir: &Path, e: std::io::Error) -> StorageError {
+    StorageError::Internal(format!("{}: {e}", dir.display()))
+}
 
-        // Stop the background tasks rather than leaving them to notice on their next tick
-        // that `Weak::upgrade` fails. Both already exit on their own once this struct is
-        // gone; aborting makes it immediate, which matters most in tests, where hundreds of
-        // adapters are opened and dropped inside one runtime.
-        if let Some(tasks) = self.writer.get() {
-            tasks.flush_loop.abort();
-            tasks.supervisor.abort();
+/// Maps a WAL error onto the storage error a caller can act on (D12).
+pub(crate) fn wal_err(e: WalError) -> StorageError {
+    match e {
+        WalError::Poisoned(reason) => StorageError::Internal(format!(
+            "WAL poisoned: {reason}; reopen the database. The outcome of the write that \
+                 failed is unknown: its frame may have reached the disk and reappear after \
+                 the reopen"
+        )),
+        WalError::Closed => {
+            StorageError::WriteAbandoned("the WAL is closed and accepts no more writes".to_string())
         }
+        e @ (WalError::RecordTooLarge { .. }
+        | WalError::EmptyRecord { .. }
+        | WalError::InvalidRecords(_)) => StorageError::Validation(e.to_string()),
+        e @ (WalError::CorruptSegment { .. }
+        | WalError::ReplayFailed { .. }
+        | WalError::UnsupportedFormat { .. }
+        | WalError::Corruption(_)
+        | WalError::ChecksumMismatch { .. }
+        | WalError::Moved { .. }) => StorageError::Corruption(e.to_string()),
+        e => StorageError::Internal(e.to_string()),
     }
 }
 
-impl Drop for WalStorageAdapter {
-    fn drop(&mut self) {
-        if Arc::strong_count(&self.inner) != 1 {
-            return;
-        }
-
-        Self::flush_on_last_handle_drop(self.inner.clone());
+/// Maps an error from awaiting an append the writer already owns (after
+/// `append_reserved` returned `Ok`).
+///
+/// `Closed` here does not mean "nothing was written": the request's reply is dropped
+/// unanswered when the writer thread dies outside the hook's `catch_unwind`, possibly
+/// after `write_at` succeeded, and that frame replays on reopen. So it is
+/// `WriteNotConfirmed`, never the definite `WriteAbandoned` that `wal_err` gives a
+/// refusal before queueing.
+pub(crate) fn queued_wal_err(e: WalError) -> StorageError {
+    match e {
+        WalError::Closed => StorageError::WriteNotConfirmed(
+            "the WAL writer stopped before answering; the write may have landed".to_string(),
+        ),
+        e => wal_err(e),
     }
+}
+
+/// Event identity is independent of the operation position after compaction.
+pub(super) fn event_id(lsn: Lsn, idx: u16, stream: &str) -> Result<String, WalError> {
+    let seq = EventSeq::try_from_wal(lsn, idx)
+        .ok_or_else(|| WalError::Corruption("event sequence out of range".into()))?;
+    Ok(format!("{stream}:{seq}"))
+}
+
+/// The value a batch holds for `key`: the last op for it wins; `None` if the last op is a
+/// delete or the batch never mentions the key (a stale location).
+fn value_in_batch(ops: Vec<BatchOp>, key: &[u8]) -> Option<Vec<u8>> {
+    ops.into_iter()
+        .rev()
+        .find_map(|op| match op {
+            BatchOp::Put { key: k, value } if k == key => Some(Some(value)),
+            BatchOp::Delete { key: k } if k == key => Some(None),
+            _ => None,
+        })
+        .flatten()
+}
+
+/// How many times a read re-resolves a key whose frame compaction moved under it.
+const STALE_READ_RETRIES: usize = 3;
+
+/// One attempt at reading a key from a location (see `WalStorageAdapter::read_at`).
+enum ReadAt {
+    Value(Option<Vec<u8>>),
+    /// Compaction moved the frame: re-resolve the key and try again.
+    Stale,
+}
+
+fn raft_key() -> Vec<u8> {
+    let mut key = b"__raft_log/".to_vec();
+    key.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+    key
 }
 
 impl WalStorageAdapter {
+    /// Return the exact scan limit, including a trailing run of dropped
+    /// deletes. Never advance over an unreadable acknowledged frame.
+    fn scan_changes(&self, offset: Lsn) -> Result<(Vec<Change>, Lsn), StorageError> {
+        let below_floor = |floor: u64| offset != 0 && offset < floor;
+        let floor = self.inner.wal.deletes_compacted_through();
+        if below_floor(floor) {
+            return Err(StorageError::CompactedCursor {
+                cursor: offset,
+                floor,
+            });
+        }
+        let mut changes = Vec::new();
+        let cap = self.inner.wal.acked_lsn();
+        let mut visited = offset;
+        let _flow = self
+            .inner
+            .wal
+            .scan_from_loc_capped(
+                offset.saturating_add(1),
+                cap,
+                None,
+                &mut |loc, kind, payload| {
+                    // Elided frames advance the cursor even though they have no operations.
+                    visited = loc.lsn;
+                    if kind != FrameKind::Batch {
+                        return Ok(std::ops::ControlFlow::Continue(()));
+                    }
+                    for op in Batch::decode(payload)?.ops {
+                        changes.push(match op {
+                            BatchOp::OutboxPut { .. }
+                            | BatchOp::OutboxRemove { .. }
+                            | BatchOp::Event { .. } => continue,
+                            BatchOp::Put { key, value } => Change::Put {
+                                key,
+                                value,
+                                version: loc.lsn,
+                            },
+                            BatchOp::Delete { key } => Change::Delete {
+                                key,
+                                version: loc.lsn,
+                            },
+                        });
+                    }
+                    Ok(std::ops::ControlFlow::Continue(()))
+                },
+            )
+            .map_err(wal_err)?;
+        let floor = self.inner.wal.deletes_compacted_through();
+        if below_floor(floor) {
+            return Err(StorageError::CompactedCursor {
+                cursor: offset,
+                floor,
+            });
+        }
+        if visited < cap && self.inner.wal.log_state().log_start <= cap {
+            return Err(StorageError::Corruption(format!(
+                "change scan ended at {visited} before acknowledged LSN {cap}"
+            )));
+        }
+        Ok((changes, cap))
+    }
+
     pub(crate) async fn acquire_transaction_write_guard(&self) -> OwnedRwLockWriteGuard<()> {
         self.inner.transaction_barrier.clone().write_owned().await
     }
@@ -451,123 +731,322 @@ impl WalStorageAdapter {
         WalStorageAdapterBuilder::new(log_dir)
     }
 
+    /// Create a new WAL storage adapter with default configuration. Creates the directory
+    /// if it is missing and recovers whatever log it holds.
+    #[instrument(skip(config), fields(log_dir = %config.log_dir.display()))]
+    pub fn new(config: WalConfig) -> Result<Self, StorageError> {
+        Self::new_with_config(StorageConfig {
+            wal: config,
+            ..StorageConfig::default()
+        })
+    }
+
+    /// Create a new WAL storage adapter with custom configuration. Creates the directory
+    /// if it is missing and recovers whatever log it holds.
+    #[instrument(skip(config), fields(log_dir = %config.wal.log_dir.display()))]
+    pub fn new_with_config(config: StorageConfig) -> Result<Self, StorageError> {
+        Self::open_inner(config, Arc::new(StdVfs))
+    }
+
+    /// Open a WAL storage adapter and rebuild its index by replaying the log.
+    ///
+    /// Creates the directory if it is missing, like every other constructor (it used to
+    /// fail instead; nothing depended on that).
+    #[instrument(skip(config), fields(log_dir = %config.log_dir.display()))]
+    pub fn open(config: WalConfig) -> Result<Self, StorageError> {
+        Self::new(config)
+    }
+
+    /// [`Self::open`], run on the blocking pool so a long replay does not stall a runtime
+    /// worker.
+    #[instrument(skip(config), fields(log_dir = %config.log_dir.display()))]
+    pub async fn open_async(config: WalConfig) -> Result<Self, StorageError> {
+        tokio::task::spawn_blocking(move || Self::open(config))
+            .await
+            .map_err(|e| StorageError::Internal(format!("WAL open task failed: {e}")))?
+    }
+
+    /// Opens on any `Vfs`: the harness passes `FaultFs`.
+    pub fn open_with_vfs(config: StorageConfig, vfs: Arc<dyn Vfs>) -> Result<Self, StorageError> {
+        Self::open_inner(config, vfs)
+    }
+
+    /// The one open path. Synchronous: `Wal::open` needs no runtime.
+    fn open_inner(config: StorageConfig, vfs: Arc<dyn Vfs>) -> Result<Self, StorageError> {
+        let log_dir = config.wal.log_dir.clone();
+        info!("Opening WalStorageAdapter at {}", log_dir.display());
+        #[cfg(test)]
+        let vfs: Arc<dyn Vfs> = Arc::new(fault_injection::FaultInjectingVfs::new(
+            vfs,
+            log_dir.clone(),
+        ));
+
+        // The data-directory lock (STO-10), before anything else reads or writes the
+        // directory, held until the last clone of this adapter drops (a refused open drops
+        // it on return). The directory must exist to hold `LOCK`. It and every missing
+        // ancestor are created durably (the parent of each synced), so nothing written
+        // under them can be lost with an unsynced directory entry (STO-15).
+        prkdb_core::vfs::create_dir_all_durable(vfs.as_ref(), &log_dir)
+            .map_err(|e| dir_err(&log_dir, e))?;
+        let lock = super::lock::lock_data_dir(vfs.as_ref(), &log_dir)?;
+
+        // The open rules (spec 2b, D3): before `Wal::open`, so `FORMAT` exists before the
+        // first segment, and a format-1 directory (no `FORMAT`, old files) is refused
+        // before an empty log could be opened next to it and make the database look wiped.
+        super::format::ensure_format(vfs.as_ref(), &log_dir, super::format::Kind::Kv)?;
+
+        // Recovery (Task 2.14): the newest valid index checkpoint, then the frames after it;
+        // a full replay when there is none or it does not fit the log.
+        let start = std::time::Instant::now();
+        let index: LockFreeHashMap<Vec<u8>, RecordLoc> = LockFreeHashMap::new();
+        let outbox = LockFreeHashMap::new();
+        let (wal, recovered) = open_and_recover(
+            vfs.clone(),
+            &log_dir,
+            WalOptions::from_config(&config.wal),
+            &index,
+            &outbox,
+        )
+        .map_err(wal_err)?;
+        info!(
+            checkpoint_lsn = ?recovered.checkpoint_lsn,
+            checkpoint_entries = recovered.checkpoint_entries,
+            frames_replayed = recovered.frames_replayed,
+            frames_scanned = recovered.frames_scanned,
+            truncated = ?recovered.truncated,
+            rejected_checkpoints = recovered.rejected_checkpoints.len(),
+            "recovered {} in {:?}",
+            log_dir.display(),
+            start.elapsed()
+        );
+
+        let metrics = Arc::new(StorageMetrics::new());
+        let applied_lsn = wal.next_lsn().saturating_sub(1);
+        let inner = WalStorageInner {
+            wal,
+            index: Arc::new(index),
+            publish: Arc::new(parking_lot::RwLock::new(())),
+            applied_lsn: Arc::new(AtomicU64::new(applied_lsn)),
+            cache: Arc::new(ShardedLruCache::with_metrics(
+                config.cache_capacity,
+                metrics.clone(),
+            )),
+            outbox: Arc::new(outbox),
+            allocation: Arc::new(tokio::sync::Mutex::new(())),
+            metrics,
+            transaction_barrier: Arc::new(RwLock::new(())),
+            bounds: LivenessBounds::from_max_flush_ms(config.batching.max_flush_ms),
+            recovery: Arc::new(RecoveryManager::new(vfs.clone(), log_dir)),
+            vfs,
+            checkpointing: parking_lot::Mutex::new(()),
+            compacting: parking_lot::Mutex::new(()),
+            last_recovery: recovered,
+            progress: Arc::new(PublishProgress::default()),
+            config,
+            _lock: lock,
+        };
+        let gate = Arc::new(BackgroundGate::default());
+        let adapter = Self {
+            _guard: Some(Arc::new(HandleGuard(gate.clone()))),
+            inner: Arc::new(inner),
+        };
+        adapter.spawn_background_compaction(gate);
+        Ok(adapter)
+    }
+
+    /// Encodes `batch`, appends it as one frame, and publishes it into the index from
+    /// the WAL writer thread (LSN order) before returning its location.
+    /// Derive both index updates from the exact operations encoded in the frame.
+    ///
+    /// Admission and completion are timed separately, which is what makes the two error
+    /// kinds honest: waiting for admission past the client bound is `WriteBackpressure`
+    /// (nothing was queued), no answer after the request was queued is
+    /// `WriteNotConfirmed` (the write is with the writer and may still land).
+    async fn commit(&self, batch: &Batch) -> Result<RecordLoc, StorageError> {
+        let inner = &self.inner;
+        let payload = batch
+            .encode(&inner.config.wal.compression)
+            .map_err(wal_err)?;
+        enum Update {
+            Put(Vec<u8>),
+            Delete(Vec<u8>),
+            Event(String, u16),
+            Save(String),
+            Remove(String),
+        }
+        let mut has_event = false;
+        let updates: Vec<_> = batch
+            .ops
+            .iter()
+            .map(|op| match op {
+                BatchOp::Put { key, .. } => Update::Put(key.clone()),
+                BatchOp::Delete { key } => Update::Delete(key.clone()),
+                BatchOp::Event { stream, idx, .. } => {
+                    has_event = true;
+                    Update::Event(stream.clone(), *idx)
+                }
+                BatchOp::OutboxPut { id, .. } => Update::Save(id.clone()),
+                BatchOp::OutboxRemove { id } => Update::Remove(id.clone()),
+            })
+            .collect();
+        let (index, publish, applied) = (
+            inner.index.clone(),
+            inner.publish.clone(),
+            inner.applied_lsn.clone(),
+        );
+        let (outbox_map, progress, metrics) = (
+            inner.outbox.clone(),
+            inner.progress.clone(),
+            inner.metrics.clone(),
+        );
+        let bound = inner.bounds.client_bound;
+        let reservation = match tokio::time::timeout(bound, inner.wal.reserve(payload.len())).await
+        {
+            Ok(r) => r.map_err(wal_err)?,
+            Err(_) => {
+                return Err(StorageError::WriteBackpressure(format!(
+                    "WAL admission queue full for {}ms; nothing was written",
+                    bound.as_millis()
+                )))
+            }
+        };
+
+        // Counted from here, not before `reserve`: a write still waiting for admission
+        // is not queued, and must not show in `queue_depth`.
+        let in_flight = InFlight::new(inner.progress.clone());
+        let hook: CommitHook = Box::new(move |loc| {
+            let _in_flight = in_flight;
+            {
+                let _visible = publish.write();
+                let pinned = index.pin();
+                for update in updates {
+                    match update {
+                        Update::Put(key) => {
+                            pinned.insert(key, loc);
+                        }
+                        Update::Delete(key) => {
+                            pinned.remove(&key);
+                        }
+                        Update::Event(stream, idx) => {
+                            // The writer checked the LSN before append and synced before this hook.
+                            let seq = EventSeq::from_wal(loc.lsn, idx);
+                            outbox_map.pin().insert(format!("{stream}:{seq}"), loc);
+                        }
+                        Update::Save(id) => {
+                            outbox_map.pin().insert(id, loc);
+                        }
+                        Update::Remove(id) => {
+                            outbox_map.pin().remove(&id);
+                        }
+                    }
+                }
+                applied.store(loc.lsn, Ordering::Release);
+            }
+            let now = unix_millis();
+            progress.frames.fetch_add(1, Ordering::AcqRel);
+            progress.last_publish_ms.store(now, Ordering::Release);
+            metrics.record_writer_publish(1, now);
+        });
+
+        // From here the writer owns the request: a timeout means "not confirmed", not
+        // "not written".
+        let pending = if has_event {
+            inner.wal.append_reserved_event(reservation, payload, hook)
+        } else {
+            inner.wal.append_reserved(reservation, payload, Some(hook))
+        }
+        .map_err(wal_err)?;
+        let loc = match tokio::time::timeout(bound, pending).await {
+            Ok(r) => r.map_err(queued_wal_err)?,
+            Err(_) => {
+                return Err(StorageError::WriteNotConfirmed(format!(
+                    "no result from the WAL writer within {}ms",
+                    bound.as_millis()
+                )))
+            }
+        };
+        Ok(loc)
+    }
+
+    /// Commits `ops` as one frame, then refreshes the cache from them. The cache is only
+    /// a memo keyed by LSN, so this is never needed for correctness, only for the next
+    /// read of a key just written.
+    async fn write(&self, ops: Vec<BatchOp>) -> Result<RecordLoc, StorageError> {
+        let batch = Batch { ops };
+        let loc = self.commit(&batch).await?;
+
+        let mut deleted = Vec::new();
+        let mut written = Vec::new();
+        for op in batch.ops {
+            match op {
+                BatchOp::Put { key, value } => written.push((key, (loc.lsn, value))),
+                BatchOp::Delete { key } => deleted.push(key),
+                BatchOp::OutboxPut { .. }
+                | BatchOp::OutboxRemove { .. }
+                | BatchOp::Event { .. } => {}
+            }
+        }
+        if !deleted.is_empty() {
+            self.inner.cache.remove_batch(deleted).await;
+        }
+        if !written.is_empty() {
+            // In op order, so the last put of a key in this batch is what stays cached.
+            self.inner.cache.put_batch(written).await;
+        }
+        Ok(loc)
+    }
+
+    async fn write_event(
+        &self,
+        change: Option<BatchOp>,
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        let _guard = self.inner.transaction_barrier.read().await;
+        let event = BatchOp::Event {
+            idx: 0,
+            stream: stream.into(),
+            payload: payload.to_vec(),
+        };
+        let ops = match change {
+            Some(op) => vec![op, event],
+            None => vec![event],
+        };
+        let loc = self.write(ops).await?;
+        Ok(EventSeq::from_wal(loc.lsn, 0))
+    }
+
     async fn put_batch_impl(&self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), StorageError> {
         if entries.is_empty() {
             return Ok(());
         }
-
-        let batch_size = entries.len();
-
         let total_bytes: u64 = entries
             .iter()
             .map(|(key, value)| (key.len() + value.len()) as u64)
             .sum();
         self.inner.metrics.record_write(total_bytes);
 
-        let records: Vec<LogRecord> = entries
-            .iter()
-            .map(|(key, value)| {
-                LogRecord::new(LogOperation::Put {
-                    collection: String::new(),
-                    id: key.clone(),
-                    data: value.clone(),
-                })
-            })
-            .collect();
-
-        let offsets = self
-            .inner
-            .wal
-            .append_batch(records)
-            .await
-            .map_err(|e| StorageError::Internal(format!("WAL batch write failed: {}", e)))?;
-
-        if offsets.len() != batch_size {
-            return Err(StorageError::Internal(format!(
-                "WAL returned {} offsets for {} records",
-                offsets.len(),
-                batch_size
-            )));
-        }
-
-        if let Some((_, max_off)) = offsets.last() {
-            self.inner.max_offset.fetch_max(*max_off, Ordering::Relaxed);
-        }
-
-        // Publish the whole batch as one visible step. The WAL append above already made
-        // it durable as a unit; this makes it *observable* as a unit, so a concurrent
-        // reader cannot see one key of a two-key commit (S-03).
-        let publish = self.inner.publish_barrier.write().await;
-
-        let cache_entries: Vec<_> = entries
+        let ops = entries
             .into_iter()
-            .enumerate()
-            .map(|(i, (key, value))| {
-                let (_segment_id, offset) = offsets[i];
-                self.inner.index.pin().insert(key.clone(), offset);
-                (key, value)
-            })
+            .map(|(key, value)| BatchOp::Put { key, value })
             .collect();
-
-        self.inner.cache.put_batch(cache_entries).await;
-        drop(publish);
-
-        // Its own series, never `record_published`. These writes were durable before this
-        // function returned and never entered the queue, so they say nothing about whether
-        // the background writer is making progress — and the watchdog decides that by
-        // asking whether the publish count moved. Counting them there would mean a stalled
-        // writer looks busy for as long as any `put` traffic continues.
-        self.inner.progress.record_direct_append(batch_size as u64);
-
-        Ok(())
+        self.write(ops).await.map(|_| ())
     }
 
     async fn delete_many_impl(&self, keys: Vec<Vec<u8>>) -> Result<(), StorageError> {
         if keys.is_empty() {
             return Ok(());
         }
-
-        let batch_size = keys.len();
-
         let total_bytes: u64 = keys.iter().map(|key| key.len() as u64).sum();
         self.inner
             .metrics
-            .record_write_batch(batch_size as u64, total_bytes);
+            .record_write_batch(keys.len() as u64, total_bytes);
 
-        let records: Vec<LogRecord> = keys
-            .iter()
-            .map(|key| {
-                LogRecord::new(LogOperation::Delete {
-                    collection: String::new(),
-                    id: key.clone(),
-                })
-            })
+        let ops = keys
+            .into_iter()
+            .map(|key| BatchOp::Delete { key })
             .collect();
-
-        self.inner
-            .wal
-            .append_batch(records)
-            .await
-            .map_err(|e| StorageError::Internal(format!("WAL batch delete failed: {}", e)))?;
-
-        // Same publication barrier as put_batch_impl: a batched delete must not be
-        // observable half-applied either.
-        let publish = self.inner.publish_barrier.write().await;
-        {
-            let index_pin = self.inner.index.pin();
-            for key in &keys {
-                index_pin.remove(key);
-            }
-        }
-
-        self.inner.cache.remove_batch(keys).await;
-        drop(publish);
-
-        // Same series as `put_batch_impl`, for the same reason: appended synchronously,
-        // never queued, and no evidence about the background writer either way.
-        self.inner.progress.record_direct_append(batch_size as u64);
-
-        Ok(())
+        self.write(ops).await.map(|_| ())
     }
 
     pub(crate) async fn put_batch_unlocked(
@@ -584,407 +1063,37 @@ impl WalStorageAdapter {
         self.delete_many_impl(keys).await
     }
 
-    /// Create a new WAL storage adapter with default configuration
-    #[instrument(skip(config), fields(log_dir = %config.log_dir.display()))]
-    pub fn new(config: WalConfig) -> Result<Self, StorageError> {
-        let storage_config = StorageConfig {
-            wal: config,
-            ..StorageConfig::default()
-        };
-        Self::new_with_config(storage_config)
-    }
-
-    /// Create a new WAL storage adapter with custom configuration
-    #[instrument(skip(config), fields(log_dir = %config.wal.log_dir.display()))]
-    pub fn new_with_config(config: StorageConfig) -> Result<Self, StorageError> {
-        info!("Initializing WalStorageAdapter");
-        // Create Mmap parallel WAL with 4 segments
-        // open_or_create, never create: `create` truncates every segment, so opening an
-        // existing data directory with it destroys the database. This is the constructor
-        // `PrkDb::builder().with_data_dir()` reaches.
-        let wal = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                MmapParallelWal::open_or_create(config.wal.clone(), config.wal.segment_count).await
-            })
-        })
-        .map_err(|e| StorageError::Internal(format!("Failed to open Mmap WAL: {}", e)))?;
-
-        let wal = Arc::new(wal);
-
-        // Create compactor
-        let compactor = Arc::new(Compactor::new(wal.clone(), config.compaction.clone()));
-
-        // Create recovery manager
-        let recovery = Arc::new(RecoveryManager::new(
-            wal.clone(),
-            config.wal.log_dir.clone(),
-        ));
-
-        let metrics = Arc::new(StorageMetrics::new());
-
-        let inner = Arc::new(WalStorageInner {
-            _config: config.clone(),
-            wal,
-            index: Arc::new(LockFreeHashMap::new()), // Phase 5: Lock-free HashMap
-            cache: Arc::new(super::cache::ShardedLruCache::with_metrics(
-                100_000, // Match default config cache capacity
-                metrics.clone(),
-            )),
-            outbox: Arc::new(LockFreeHashMap::new()),
-            replication: None,
-            compactor: Some(compactor),
-            recovery,
-            metrics,
-            accumulator: Mutex::new(AdaptiveBatchAccumulator::new(config.batching.clone())),
-            flush_notify: Arc::new(Notify::new()),
-            writer_notify: Arc::new(Notify::new()),
-            #[cfg(test)]
-            supervisor_checks: AtomicU64::new(0),
-            transaction_barrier: Arc::new(RwLock::new(())),
-            publish_barrier: Arc::new(RwLock::new(())),
-            max_offset: AtomicU64::new(0),
-            checkpoint_path: config.wal.log_dir.join("checkpoint.json"),
-            progress: Arc::new(WritePathProgress::new()),
-            bounds: LivenessBounds::from_max_flush_ms(config.batching.max_flush_ms),
-            writer: OnceLock::new(),
-        });
-
-        let adapter = Self {
-            inner: inner.clone(),
-        };
-
-        // Rebuild the index from the WAL. Without this the log is recovered but every key
-        // in it stays invisible, so reopening a populated data directory reported an empty
-        // database. `open`/`open_async` always did this; this constructor did not, and this
-        // is the one `PrkDb::builder().with_data_dir()` reaches.
-        info!("Rebuilding index from WAL...");
-        let start = std::time::Instant::now();
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(adapter.rebuild_index_async())
-        })?;
-        info!("Index rebuild complete in {:?}", start.elapsed());
-
-        // Spawn the background flush task and its supervisor.
-        Self::spawn_writer(&inner);
-
-        info!("WalStorageAdapter initialized successfully");
-        Ok(adapter)
-    }
-
-    /// Create a new WAL storage adapter with replication and Mmap parallel writes
-    #[instrument(skip(config, replication_manager), fields(log_dir = %config.log_dir.display()))]
-    pub async fn new_with_replication(
-        config: WalConfig,
-        replication_manager: ReplicationManager,
-    ) -> Result<Self, StorageError> {
-        info!("Initializing WalStorageAdapter with replication");
-        let storage_config = StorageConfig {
-            wal: config,
-            ..StorageConfig::default()
-        };
-
-        let wal = MmapParallelWal::open_or_create(storage_config.wal.clone(), 4)
-            .await
-            .map_err(|e| StorageError::Internal(format!("Failed to create Mmap WAL: {}", e)))?;
-
-        let wal = Arc::new(wal);
-
-        // Create compactor
-        let compactor = Arc::new(Compactor::new(
-            wal.clone(),
-            storage_config.compaction.clone(),
-        ));
-
-        // Create recovery manager
-        let recovery = Arc::new(RecoveryManager::new(
-            wal.clone(),
-            storage_config.wal.log_dir.clone(),
-        ));
-
-        let metrics = Arc::new(StorageMetrics::new());
-
-        let inner = Arc::new(WalStorageInner {
-            _config: storage_config.clone(),
-            wal,
-            index: Arc::new(LockFreeHashMap::new()),
-            cache: Arc::new(super::cache::ShardedLruCache::with_metrics(
-                storage_config.cache_capacity,
-                metrics.clone(),
-            )),
-            outbox: Arc::new(LockFreeHashMap::new()),
-            replication: Some(tokio::sync::Mutex::new(replication_manager)),
-            compactor: Some(compactor),
-            recovery,
-            metrics,
-            accumulator: Mutex::new(AdaptiveBatchAccumulator::new(
-                storage_config.batching.clone(),
-            )),
-            flush_notify: Arc::new(Notify::new()),
-            writer_notify: Arc::new(Notify::new()),
-            #[cfg(test)]
-            supervisor_checks: AtomicU64::new(0),
-            transaction_barrier: Arc::new(RwLock::new(())),
-            publish_barrier: Arc::new(RwLock::new(())),
-            max_offset: AtomicU64::new(0),
-            checkpoint_path: storage_config.wal.log_dir.join("checkpoint.json"),
-            progress: Arc::new(WritePathProgress::new()),
-            bounds: LivenessBounds::from_max_flush_ms(storage_config.batching.max_flush_ms),
-            writer: OnceLock::new(),
-        });
-
-        let adapter = Self {
-            inner: inner.clone(),
-        };
-
-        // Same index rebuild as every other open path.
-        info!("Rebuilding index from WAL...");
-        adapter.rebuild_index_async().await?;
-
-        // Spawn the background flush task and its supervisor.
-        Self::spawn_writer(&inner);
-
-        info!("WalStorageAdapter with replication initialized successfully");
-        Ok(adapter)
-    }
-
-    /// Open an existing WAL storage adapter and rebuild index
-    #[instrument(skip(config), fields(log_dir = %config.log_dir.display()))]
-    pub fn open(config: WalConfig) -> Result<Self, StorageError> {
-        info!("Opening existing WalStorageAdapter");
-        let storage_config = StorageConfig {
-            wal: config,
-            ..StorageConfig::default()
-        };
-
-        // Open Mmap parallel WAL with configured segment count
-        let wal = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                MmapParallelWal::open(storage_config.wal.clone(), storage_config.wal.segment_count)
-                    .await
-            })
-        })
-        .map_err(|e| StorageError::Internal(format!("Failed to open Mmap WAL: {}", e)))?;
-
-        let wal = Arc::new(wal);
-
-        // Create compactor with default config
-        let compactor = Arc::new(Compactor::new(
-            wal.clone(),
-            storage_config.compaction.clone(),
-        ));
-
-        // Create recovery manager
-        let recovery = Arc::new(RecoveryManager::new(
-            wal.clone(),
-            storage_config.wal.log_dir.clone(),
-        ));
-
-        let metrics = Arc::new(StorageMetrics::new());
-
-        let inner = Arc::new(WalStorageInner {
-            _config: storage_config.clone(),
-            wal: wal.clone(),
-            index: Arc::new(LockFreeHashMap::new()),
-            cache: Arc::new(super::cache::ShardedLruCache::with_metrics(
-                storage_config.cache_capacity,
-                metrics.clone(),
-            )),
-            outbox: Arc::new(LockFreeHashMap::new()),
-            replication: None,
-            compactor: Some(compactor),
-            recovery,
-            metrics,
-            accumulator: Mutex::new(AdaptiveBatchAccumulator::new(
-                storage_config.batching.clone(),
-            )),
-            flush_notify: Arc::new(Notify::new()),
-            writer_notify: Arc::new(Notify::new()),
-            #[cfg(test)]
-            supervisor_checks: AtomicU64::new(0),
-            transaction_barrier: Arc::new(RwLock::new(())),
-            publish_barrier: Arc::new(RwLock::new(())),
-            max_offset: AtomicU64::new(0),
-            checkpoint_path: storage_config.wal.log_dir.join("checkpoint.json"),
-            progress: Arc::new(WritePathProgress::new()),
-            bounds: LivenessBounds::from_max_flush_ms(storage_config.batching.max_flush_ms),
-            writer: OnceLock::new(),
-        });
-
-        let adapter = Self {
-            inner: inner.clone(),
-        };
-
-        // Rebuild index from WAL
-        info!("Rebuilding index from WAL...");
-        let start = std::time::Instant::now();
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(adapter.rebuild_index_async())
-        })?;
-        info!("Index rebuild complete in {:?}", start.elapsed());
-
-        // Spawn the background flush task and its supervisor.
-        Self::spawn_writer(&inner);
-
-        Ok(adapter)
-    }
-
-    /// Open an existing WAL storage adapter and rebuild index asynchronously
-    #[instrument(skip(config), fields(log_dir = %config.log_dir.display()))]
-    pub async fn open_async(config: WalConfig) -> Result<Self, StorageError> {
-        info!("Opening existing WalStorageAdapter asynchronously");
-        let storage_config = StorageConfig {
-            wal: config,
-            ..StorageConfig::default()
-        };
-
-        // Open Mmap parallel WAL with configured segment count
-        let wal =
-            MmapParallelWal::open(storage_config.wal.clone(), storage_config.wal.segment_count)
-                .await
-                .map_err(|e| StorageError::Internal(format!("Failed to open Mmap WAL: {}", e)))?;
-
-        let wal = Arc::new(wal);
-
-        // Create compactor with default config
-        let compactor = Arc::new(Compactor::new(
-            wal.clone(),
-            storage_config.compaction.clone(),
-        ));
-
-        // Create recovery manager
-        let recovery = Arc::new(RecoveryManager::new(
-            wal.clone(),
-            storage_config.wal.log_dir.clone(),
-        ));
-
-        let metrics = Arc::new(StorageMetrics::new());
-
-        let inner = Arc::new(WalStorageInner {
-            _config: storage_config.clone(),
-            wal: wal.clone(),
-            index: Arc::new(LockFreeHashMap::new()),
-            cache: Arc::new(super::cache::ShardedLruCache::with_metrics(
-                storage_config.cache_capacity,
-                metrics.clone(),
-            )),
-            outbox: Arc::new(LockFreeHashMap::new()),
-            replication: None,
-            compactor: Some(compactor),
-            recovery,
-            metrics,
-            accumulator: Mutex::new(AdaptiveBatchAccumulator::new(
-                storage_config.batching.clone(),
-            )),
-            flush_notify: Arc::new(Notify::new()),
-            writer_notify: Arc::new(Notify::new()),
-            #[cfg(test)]
-            supervisor_checks: AtomicU64::new(0),
-            transaction_barrier: Arc::new(RwLock::new(())),
-            publish_barrier: Arc::new(RwLock::new(())),
-            max_offset: AtomicU64::new(0),
-            checkpoint_path: storage_config.wal.log_dir.join("checkpoint.json"),
-            progress: Arc::new(WritePathProgress::new()),
-            bounds: LivenessBounds::from_max_flush_ms(storage_config.batching.max_flush_ms),
-            writer: OnceLock::new(),
-        });
-
-        let adapter = Self {
-            inner: inner.clone(),
-        };
-
-        // Rebuild index from WAL
-        info!("Rebuilding index from WAL...");
-        let start = std::time::Instant::now();
-        adapter.rebuild_index_async().await?;
-        info!("Index rebuild complete in {:?}", start.elapsed());
-
-        // Spawn the background flush task and its supervisor.
-        Self::spawn_writer(&inner);
-
-        Ok(adapter)
-    }
-
-    /// Flush all data to disk
+    /// Makes every write acknowledged so far durable (`Wal::sync`). In `SyncMode::Durable`
+    /// they already are; in `Fast` this closes the window a power cut could take.
     pub async fn flush(&self) -> Result<(), StorageError> {
         #[cfg(test)]
-        if fault_injection::flush_should_fail(&self.inner._config.wal.log_dir) {
+        if fault_injection::flush_should_fail(&self.inner.config.wal.log_dir) {
             return Err(StorageError::Internal(format!(
                 "injected flush failure at {}",
-                self.inner._config.wal.log_dir.display()
+                self.inner.config.wal.log_dir.display()
             )));
         }
 
-        // Flush accumulator
-        Self::flush_accumulator_inner(&self.inner).await;
-
-        // Flush WAL
-        self.inner
-            .wal
-            .flush()
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-
+        self.inner.wal.sync().await.map_err(wal_err)?;
         Ok(())
     }
 
-    fn flush_on_last_handle_drop(inner: Arc<WalStorageInner>) {
-        let flush_future = async move {
-            Self::flush_accumulator_inner(&inner).await;
-
-            if let Err(error) = inner.wal.flush().await {
-                warn!("Failed to flush WAL during adapter drop: {}", error);
-            }
-
-            if let Err(error) = inner.wal.sync().await {
-                warn!("Failed to sync WAL during adapter drop: {}", error);
-            }
-        };
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build();
-        match runtime {
-            Ok(runtime) => {
-                if std::thread::Builder::new()
-                    .name("prkdb-wal-drop-flush".to_string())
-                    .spawn(move || runtime.block_on(flush_future))
-                    .and_then(|handle| handle.join().map_err(|_| std::io::ErrorKind::Other.into()))
-                    .is_err()
-                {
-                    warn!("Failed to complete WAL drop flush thread");
-                }
-            }
-            Err(error) => warn!("Failed to create runtime for WAL drop flush: {}", error),
-        }
-    }
-
-    /// Append a single Raft entry  to the WAL
+    /// Append a single Raft entry to the WAL
     ///
-    /// Returns the offset of the appended entry
+    /// Returns the LSN of the frame holding the entry.
     pub async fn append_raft_entry(&self, data: &[u8]) -> Result<u64, StorageError> {
-        // We use a special collection name for Raft entries to avoid conflict
-        let record = LogRecord::new(LogOperation::Put {
-            collection: "__raft_log".to_string(),
-            id: uuid::Uuid::new_v4().as_bytes().to_vec(), // Unique ID for each entry
-            data: data.to_vec(),
-        });
-
-        let rx = self.enqueue_write(record).await?;
-        Self::await_write(rx, self.inner.bounds.client_bound).await
+        let ops = vec![BatchOp::Put {
+            key: raft_key(),
+            value: data.to_vec(),
+        }];
+        Ok(self.commit(&Batch { ops }).await?.lsn)
     }
 
-    /// Append multiple Raft entries in a single batch (PERFORMANCE OPTIMIZED)
-    ///
-    /// This is **much more efficient** than calling `append_raft_entry` multiple times
-    /// as it batches all entries into a single WAL write operation.
-    ///
-    /// # Performance
-    /// - Reduces WAL syscalls by 100-1000x
-    /// - Expected 5-10x improvement in Raft proposal throughput
-    /// - Critical for cluster write performance
+    /// Append multiple Raft entries as one frame: one write and one sync for the batch.
     ///
     /// # Returns
-    /// Vector of offsets for each entry (in same order as input)
+    /// One LSN per entry, in input order. The whole batch is one frame, so every entry
+    /// carries that frame's LSN.
     pub async fn append_raft_entries_batch(
         &self,
         entries: &[Vec<u8>],
@@ -992,144 +1101,25 @@ impl WalStorageAdapter {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-
-        let records: Vec<LogRecord> = entries
+        let ops = entries
             .iter()
-            .map(|data| {
-                LogRecord::new(LogOperation::Put {
-                    collection: "__raft_log".to_string(),
-                    id: uuid::Uuid::new_v4().as_bytes().to_vec(),
-                    data: data.clone(),
-                })
+            .map(|data| BatchOp::Put {
+                key: raft_key(),
+                value: data.clone(),
             })
             .collect();
-
-        // One lock acquisition and one notification for the whole batch, and all-or-nothing
-        // against the queue ceiling: a partial accept would hand this caller an error with
-        // some of its entries already on their way to the log.
-        let receivers = self.enqueue_writes(records).await?;
-
-        let bound = self.inner.bounds.client_bound;
-        let mut offsets = Vec::with_capacity(entries.len());
-        for rx in receivers {
-            offsets.push(Self::await_write(rx, bound).await?);
-        }
-
-        Ok(offsets)
-    }
-
-    /// Rebuild the in-memory index from WAL (recovery)
-    ///
-    /// Note: Currently disabled for MmapParallelWal as it doesn't expose offset iteration.
-    /// Index will be rebuilt from application put/delete operations after restart.
-    /// Index will be rebuilt from application put/delete operations after restart.
-    async fn rebuild_index_async(&self) -> Result<(), StorageError> {
-        // Phase 9: Load checkpoint for incremental recovery
-        let checkpoint = match checkpoint::load_checkpoint(&self.inner.checkpoint_path) {
-            Ok(Some(cp)) => {
-                info!(
-                    "Loaded checkpoint: {} segments, max_offset={}, using scan_from for incremental recovery",
-                    cp.segment_offsets.len(),
-                    cp.max_offset
-                );
-                Some(cp)
-            }
-            Ok(None) => {
-                info!("No checkpoint found, performing full WAL scan");
-                None
-            }
-            Err(e) => {
-                warn!(
-                    "Failed to load checkpoint ({}), falling back to full scan",
-                    e
-                );
-                None
-            }
-        };
-
-        // Use scan_from if checkpoint exists, otherwise full scan
-        let records = if let Some(ref cp) = checkpoint {
-            let segment_count = self.inner.wal.segment_count();
-            let start_offsets = cp.to_start_offsets(segment_count);
-            self.inner
-                .wal
-                .scan_from(&start_offsets)
-                .await
-                .map_err(|e| StorageError::Internal(format!("scan_from error: {}", e)))?
-        } else {
-            self.inner
-                .wal
-                .scan()
-                .await
-                .map_err(|e| StorageError::Internal(format!("Scan error: {}", e)))?
-        };
-
-        let pinned = self.inner.index.pin();
-
-        for (_segment_id, record) in records {
-            // Recovered records advance the high-water mark; without this a snapshot taken
-            // after a reopen would claim max_offset=0.
-            self.inner
-                .max_offset
-                .fetch_max(record.offset, Ordering::SeqCst);
-
-            // record.offset is already the global offset (including segment_id)
-            match record.operation {
-                LogOperation::Put { id, .. } => {
-                    pinned.insert(id, record.offset);
-                }
-                LogOperation::PutBatch { items, .. } => {
-                    for (id, _) in items {
-                        pinned.insert(id, record.offset);
-                    }
-                }
-                LogOperation::CompressedPutBatch { data, .. } => {
-                    // Decompress to get IDs for index
-                    if let Ok(decompressed) =
-                        prkdb_core::wal::compression::decompress(&data, record.compression)
-                    {
-                        let config = bincode::config::standard();
-                        if let Ok((items, _)) = bincode::decode_from_slice::<
-                            Vec<(Vec<u8>, Vec<u8>)>,
-                            _,
-                        >(&decompressed, config)
-                        {
-                            for (id, _) in items {
-                                pinned.insert(id, record.offset);
-                            }
-                        }
-                    }
-                }
-                LogOperation::Delete { id, .. } => {
-                    pinned.remove(&id);
-                }
-                LogOperation::DeleteBatch { ids, .. } => {
-                    for id in ids {
-                        pinned.remove(&id);
-                    }
-                }
-                LogOperation::CompressedDeleteBatch { data, .. } => {
-                    // Decompress to get IDs
-                    if let Ok(decompressed) =
-                        prkdb_core::wal::compression::decompress(&data, record.compression)
-                    {
-                        let config = bincode::config::standard();
-                        if let Ok((ids, _)) =
-                            bincode::decode_from_slice::<Vec<Vec<u8>>, _>(&decompressed, config)
-                        {
-                            for id in ids {
-                                pinned.remove(&id);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
+        let loc = self.commit(&Batch { ops }).await?;
+        Ok(vec![loc.lsn; entries.len()])
     }
 
     /// Get a snapshot of current metrics
+    ///
+    /// The write-path gauges (`writer_healthy`, `write_queue_depth`,
+    /// `write_queue_oldest_age_ms`, `writer_stalls_total`) are refreshed from
+    /// [`Self::write_path_health`] first: the WAL computes its health on demand, so there
+    /// is no background task to keep them current between reads.
     pub fn metrics(&self) -> prkdb_metrics::storage::MetricsSnapshot {
+        self.write_path_health();
         self.inner.metrics.snapshot()
     }
 
@@ -1141,62 +1131,465 @@ impl WalStorageAdapter {
     /// Get all keys in the storage (for snapshotting)
     pub fn get_all_keys(&self) -> Vec<Vec<u8>> {
         let pinned = self.inner.index.pin();
-        // Optimization: Collect keys without unnecessary intermediate clones
         pinned.iter().map(|(key, _)| key.to_vec()).collect()
+    }
+
+    /// The value stored for `key` in the frame at `loc`: from the cache if it holds that
+    /// exact LSN, otherwise read from the WAL (CRC, LSN and length verified) and cached.
+    ///
+    /// `Stale` when `loc` no longer names the key's frame because compaction moved it
+    /// (Task 2.15): the WAL says `Moved`, or the frame no longer carries a put for the key
+    /// while the index has moved on from `loc`. A frame without the key that the index
+    /// still points at reads as absent (a stale or corrupt entry must not answer with
+    /// another key's value).
+    #[inline]
+    async fn read_at(&self, key: &[u8], loc: RecordLoc) -> Result<ReadAt, StorageError> {
+        let metrics = &self.inner.metrics;
+        if let Some((lsn, value)) = self.inner.cache.get_borrowed(key).await {
+            if lsn == loc.lsn {
+                metrics.record_cache_hit();
+                metrics.record_read((key.len() + value.len()) as u64);
+                return Ok(ReadAt::Value(Some(value)));
+            }
+        }
+        metrics.record_cache_miss();
+
+        self.read_uncached(key, loc).await
+    }
+
+    // Keep WAL reads and batch decoding out of the cache-hit path.
+    #[inline(never)]
+    async fn read_uncached(&self, key: &[u8], loc: RecordLoc) -> Result<ReadAt, StorageError> {
+        let metrics = &self.inner.metrics;
+        let payload = match self.inner.wal.read(loc) {
+            Ok(payload) => payload,
+            Err(WalError::Moved { .. }) => return Ok(ReadAt::Stale),
+            Err(e) => return Err(wal_err(e)),
+        };
+        let batch = Batch::decode(&payload).map_err(wal_err)?;
+        let Some(value) = value_in_batch(batch.ops, key) else {
+            let current = self.inner.index.pin().get(key).copied();
+            return Ok(if current == Some(loc) {
+                ReadAt::Value(None)
+            } else {
+                ReadAt::Stale
+            });
+        };
+        metrics.record_read((key.len() + value.len()) as u64);
+        self.inner
+            .cache
+            .put(key.to_vec(), (loc.lsn, value.clone()))
+            .await;
+        Ok(ReadAt::Value(Some(value)))
+    }
+
+    /// [`Self::read_at`], re-resolving `key` through the index and retrying (up to
+    /// [`STALE_READ_RETRIES`] times) when compaction moved its frame. A key the index no
+    /// longer holds reads as absent; one whose location is still stale after the retries
+    /// is reported as corruption.
+    #[inline]
+    async fn read_value(
+        &self,
+        key: &[u8],
+        mut loc: RecordLoc,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        for _ in 0..=STALE_READ_RETRIES {
+            if let ReadAt::Value(value) = self.read_at(key, loc).await? {
+                return Ok(value);
+            }
+            match self.inner.index.pin().get(key).copied() {
+                Some(now) => loc = now,
+                None => return Ok(None),
+            }
+        }
+        Err(StorageError::Corruption(format!(
+            "the location of a key is still stale after {STALE_READ_RETRIES} retries: \
+             {loc:?} in {}",
+            self.inner.config.wal.log_dir.display()
+        )))
+    }
+
+    /// The index entries whose key satisfies `keep`, sorted by key. The index guard is
+    /// released before this returns, so callers can await while reading the values.
+    fn locations_where(&self, keep: impl Fn(&[u8]) -> bool) -> Vec<(Vec<u8>, RecordLoc)> {
+        let mut hits: Vec<(Vec<u8>, RecordLoc)> = {
+            let pinned = self.inner.index.pin();
+            pinned
+                .iter()
+                .filter(|(key, _)| keep(key))
+                .map(|(key, loc)| (key.clone(), *loc))
+                .collect()
+        };
+        hits.sort_by(|a, b| a.0.cmp(&b.0));
+        hits
+    }
+
+    async fn read_all(
+        &self,
+        hits: Vec<(Vec<u8>, RecordLoc)>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+        let mut rows = Vec::with_capacity(hits.len());
+        for (key, loc) in hits {
+            if let Some(value) = self.read_value(&key, loc).await? {
+                rows.push((key, value));
+            }
+        }
+        Ok(rows)
     }
 
     /// Read several keys as of a single instant.
     ///
     /// # Why `get_many` is not this
     ///
-    /// `get_many` is a throughput optimisation: it batches cache and WAL lookups but takes
-    /// no barrier, so a batch write landing midway through is visible to some of its keys
-    /// and not others. Calling `get` twice has the same problem. Reading `a` and `b` while
-    /// another task commits `{a, b}` as one batch could therefore observe the old `a` with
-    /// the new `b` — the money-disappears symptom that spec S-03 was filed for.
+    /// `get_many` takes no barrier, so a batch write landing midway through is visible to
+    /// some of its keys and not others. Reading `a` and `b` while another task commits
+    /// `{a, b}` as one batch could therefore observe the old `a` with the new `b` — the
+    /// money-disappears symptom that spec S-03 was filed for.
     ///
-    /// This holds the publication barrier for the whole read, so every key is observed on
-    /// the same side of every batch commit.
+    /// This resolves every key to a location while holding the publication lock for read,
+    /// which excludes the commit hooks that publish batches, so every key is observed on
+    /// the same side of every batch commit. The values are then read from those fixed
+    /// locations, with no lock held across an await.
     ///
     /// # What this is not
     ///
-    /// Not a transaction and not MVCC. It excludes *publication*, not writing: a batch may
-    /// be appended to the WAL during the read and become visible immediately after. It
-    /// gives an atomic read, not a repeatable one. For read-modify-write, use a
-    /// `Serializable` transaction.
+    /// Not a transaction and not MVCC. It gives an atomic read, not a repeatable one. For
+    /// read-modify-write, use a `Serializable` transaction.
+    ///
+    /// # Compaction
+    ///
+    /// If compaction moves one of the resolved frames before it is read, re-resolving that
+    /// key alone could pair a newer value with the other keys' older ones, so the whole
+    /// snapshot is taken again, at a later instant (up to [`STALE_READ_RETRIES`] times).
     pub async fn snapshot_get_many(
         &self,
         keys: Vec<Vec<u8>>,
     ) -> Result<Vec<Option<Vec<u8>>>, StorageError> {
-        let _publish = self.inner.publish_barrier.read().await;
-        self.get_many(keys).await
+        'snapshot: for _ in 0..=STALE_READ_RETRIES {
+            let locations: Vec<Option<RecordLoc>> = {
+                let _visible = self.inner.publish.read();
+                let pinned = self.inner.index.pin();
+                keys.iter().map(|key| pinned.get(key).copied()).collect()
+            };
+            let mut values = Vec::with_capacity(keys.len());
+            for (key, loc) in keys.iter().zip(locations) {
+                values.push(match loc {
+                    Some(loc) => match self.read_at(key, loc).await? {
+                        ReadAt::Value(value) => value,
+                        ReadAt::Stale => continue 'snapshot,
+                    },
+                    None => None,
+                });
+            }
+            return Ok(values);
+        }
+        Err(StorageError::Corruption(format!(
+            "snapshot read: a location is still stale after {STALE_READ_RETRIES} retries in {}",
+            self.inner.config.wal.log_dir.display()
+        )))
     }
 
-    /// Highest WAL offset written by this adapter.
+    /// Highest LSN that is both published into the index and visible to
+    /// `get_changes_since` (`min(applied, acked)`).
+    ///
+    /// A hook publishes a frame just before the writer answers its caller, so the index
+    /// can briefly be ahead of what `get_changes_since` (capped at the WAL's acked
+    /// watermark) exposes. Taking the minimum means a consumer that sets its cursor to
+    /// this value never skips a change it has not been shown yet.
     ///
     /// Exposed so a wrapper holding several adapters can record the maximum across all of
     /// them in a merged snapshot header.
     pub fn max_offset(&self) -> u64 {
-        self.inner.max_offset.load(Ordering::SeqCst)
+        let applied = self.inner.applied_lsn.load(Ordering::Acquire);
+        applied.min(self.inner.wal.acked_lsn())
+    }
+
+    /// Highest LSN that is durable on disk: everything at or below it survives a power
+    /// cut. Equal to [`Self::max_offset`] in `SyncMode::Durable`; may trail it in `Fast`
+    /// until the next periodic sync or [`Self::flush`].
+    pub fn durable_lsn(&self) -> u64 {
+        self.inner.wal.durable_lsn()
     }
 
     /// Get the log directory path
     pub fn get_log_dir(&self) -> PathBuf {
-        self.inner._config.wal.log_dir.clone()
+        self.inner.config.wal.log_dir.clone()
     }
 
-    /// Save checkpoint for faster recovery on next startup
+    /// Makes everything acknowledged so far durable, then writes a snapshot of the index
+    /// so the next open replays only the frames after it (Task 2.14).
     ///
-    /// Call this before graceful shutdown to ensure the next startup
-    /// can use incremental recovery via `scan_from`.
+    /// The snapshot is fuzzy, and writers are never paused: `covered` is the highest
+    /// published LSN when the snapshot starts (every frame at or below it is reflected in
+    /// the index), then the index is copied while writes continue, so entries published
+    /// meanwhile may or may not be in it. Recovery replays every frame above `covered` on
+    /// top, in LSN order, which makes the result exactly the full replay's (spec 2d:
+    /// `recover(checkpoint, wal) == recover(∅, wal)`).
+    ///
+    /// Only durable frames are referenced: the log is synced after the copy and before the
+    /// file is written, and the sync's durable watermark must cover `covered` and every
+    /// entry's LSN, so in `SyncMode::Fast` the snapshot never points at a frame a power
+    /// cut could still take. The file is written atomically (see
+    /// [`checkpoint::write_checkpoint`]) and replaces the previous one.
+    ///
+    /// Blocks the calling thread for the copy and the fsyncs; async callers use
+    /// [`Self::save_checkpoint_async`].
+    ///
+    /// While a compaction run is in progress this fails at once instead of waiting for it:
+    /// the run deletes every checkpoint before its first rename and writes a fresh one when
+    /// it finishes (Task 2.15).
     pub fn save_checkpoint(&self) -> Result<(), StorageError> {
-        let current_offset = self.inner.max_offset.load(Ordering::Relaxed);
-        let segment_count = self.inner.wal.segment_count();
-        let cp = checkpoint::Checkpoint::from_segment_count(segment_count, current_offset);
-        checkpoint::save_checkpoint(&self.inner.checkpoint_path, &cp)
-            .map_err(|e| StorageError::Internal(format!("Failed to save checkpoint: {}", e)))?;
-        info!("Checkpoint saved with max_offset={}", current_offset);
+        if self.inner.compacting.is_locked() {
+            return Err(StorageError::Internal(
+                "checkpoint not written: a WAL compaction run is in progress, and it writes \
+                 a fresh checkpoint when it finishes"
+                    .to_string(),
+            ));
+        }
+        let _one_at_a_time = self.inner.checkpointing.lock();
+        self.write_checkpoint_locked()
+    }
+
+    /// [`Self::save_checkpoint`]'s work; the caller holds `checkpointing`.
+    fn write_checkpoint_locked(&self) -> Result<(), StorageError> {
+        let inner = &self.inner;
+
+        // Acquire pairs with the hook's Release store: every insert and remove of every
+        // frame up to `covered` is visible to the copy below.
+        let covered = inner.applied_lsn.load(Ordering::Acquire);
+        let mut entries: Vec<(Vec<u8>, RecordLoc)> = {
+            let pinned = inner.index.pin();
+            pinned
+                .iter()
+                .map(|(key, loc)| (key.clone(), *loc))
+                .collect()
+        };
+        // Sorted, so the same index always encodes to the same bytes.
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let mut outbox: Vec<_> = inner
+            .outbox
+            .pin()
+            .iter()
+            .map(|(id, loc)| (id.as_bytes().to_vec(), *loc))
+            .collect();
+        outbox.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let durable = inner.wal.sync_blocking().map_err(wal_err)?;
+        let newest = entries
+            .iter()
+            .chain(&outbox)
+            .map(|(_, loc)| loc.lsn)
+            .max()
+            .unwrap_or(0)
+            .max(covered);
+        if durable < newest {
+            // Unreachable while hooks run on the writer thread before it serves the sync;
+            // checked because a checkpoint referencing a frame that is not durable would
+            // outlive that frame after a power cut.
+            return Err(StorageError::Internal(format!(
+                "checkpoint not written: the log is durable to LSN {durable}, but the \
+                 snapshot references LSN {newest}"
+            )));
+        }
+        checkpoint::write_indexes(
+            inner.vfs.as_ref(),
+            &inner.config.wal.log_dir,
+            covered,
+            &entries,
+            &outbox,
+        )?;
         Ok(())
+    }
+
+    /// [`Self::save_checkpoint`] for async callers: runs on tokio's blocking pool, so the
+    /// index copy, the encode and the fsyncs do not hold a runtime worker. Outside a tokio
+    /// runtime it runs inline (there is no worker to protect, and no pool to run on).
+    pub async fn save_checkpoint_async(&self) -> Result<(), StorageError> {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return self.save_checkpoint();
+        };
+        let this = self.clone();
+        runtime
+            .spawn_blocking(move || this.save_checkpoint())
+            .await
+            .map_err(|e| StorageError::Internal(format!("checkpoint task failed: {e}")))?
+    }
+
+    /// Compacts the log: rewrites the sealed segments keeping only live records, removes
+    /// the leading segments left with none, and writes a fresh checkpoint (Task 2.15; the
+    /// design, its crash-safety argument and what change-stream consumers see afterwards
+    /// are in [`compaction`]'s module docs).
+    ///
+    /// Writers are never paused: the run reads and rewrites sealed segments only, off the
+    /// WAL writer thread, and asks the writer for at most one sync per batch of rewrites,
+    /// and none when everything the rewrites rely on is already durable. Readers racing a
+    /// segment swap re-resolve their location and retry. Runs on tokio's blocking pool
+    /// (inline outside a runtime); one run at a time, and `save_checkpoint` refuses while
+    /// one is in progress.
+    ///
+    /// Not on Windows: a rewrite is renamed over a segment file the log holds open, which
+    /// Windows refuses. There this logs and returns an empty report.
+    pub async fn compact(&self) -> Result<CompactionReport, StorageError> {
+        self.compact_with_hook(|_| Ok(())).await
+    }
+
+    /// [`Self::compact`] for callers that are not async; blocks the calling thread.
+    pub fn compact_blocking(&self) -> Result<CompactionReport, StorageError> {
+        self.compact_inner(&mut |_| Ok(()), &|| false)
+    }
+
+    /// [`Self::compact`] with a hook called after every step of the run
+    /// ([`CompactionStep`]); an `Err` from it aborts the run right there. For crash tests,
+    /// which cut power at a chosen step.
+    #[doc(hidden)]
+    pub async fn compact_with_hook<F>(&self, hook: F) -> Result<CompactionReport, StorageError>
+    where
+        F: FnMut(CompactionStep) -> Result<(), String> + Send + 'static,
+    {
+        self.compact_with_hook_until(hook, Arc::new(AtomicBool::new(false)))
+            .await
+    }
+
+    /// [`Self::compact_with_hook`] that also stops early once `stop` is set, as a
+    /// background run does when the adapter closes. For tests of the stop path.
+    #[doc(hidden)]
+    pub async fn compact_with_hook_until<F>(
+        &self,
+        mut hook: F,
+        stop: Arc<AtomicBool>,
+    ) -> Result<CompactionReport, StorageError>
+    where
+        F: FnMut(CompactionStep) -> Result<(), String> + Send + 'static,
+    {
+        let stopped = move || stop.load(Ordering::Acquire);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return self.compact_inner(&mut hook, &stopped);
+        };
+        let this = self.clone();
+        runtime
+            .spawn_blocking(move || this.compact_inner(&mut hook, &stopped))
+            .await
+            .map_err(|e| StorageError::Internal(format!("compaction task failed: {e}")))?
+    }
+
+    /// The change-stream compaction floor: the highest LSN of a delete compaction dropped
+    /// (0 = none). `get_changes_since` refuses a non-zero cursor below it
+    /// ([`StorageError::CompactedCursor`]); see `get_changes_since` for what a consumer
+    /// does then.
+    pub fn compaction_floor(&self) -> u64 {
+        self.inner.wal.deletes_compacted_through()
+    }
+
+    fn compaction_ctx<'a>(&'a self, stop: &'a dyn Fn() -> bool) -> compaction::Ctx<'a> {
+        let inner = &self.inner;
+        compaction::Ctx {
+            wal: &inner.wal,
+            index: &inner.index,
+            outbox: &inner.outbox,
+            vfs: inner.vfs.as_ref(),
+            log_dir: &inner.config.wal.log_dir,
+            compression: &inner.config.wal.compression,
+            tombstone_retention_lsns: inner.config.compaction.tombstone_retention_lsns,
+            max_bytes_per_sec: inner.config.compaction.max_bytes_per_sec,
+            stop,
+        }
+    }
+
+    fn compact_inner(
+        &self,
+        hook: &mut dyn FnMut(CompactionStep) -> Result<(), String>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<CompactionReport, StorageError> {
+        if cfg!(windows) {
+            info!("WAL compaction is not supported on Windows (a segment is renamed over while open); skipped");
+            return Ok(CompactionReport::default());
+        }
+        let inner = &self.inner;
+        let _one_run = inner.compacting.lock();
+        let _no_checkpoints_meanwhile = inner.checkpointing.lock();
+        compaction::run(&self.compaction_ctx(stop), hook, &|| {
+            self.write_checkpoint_locked()
+        })
+    }
+
+    /// Starts the background compaction task (see [`CompactionConfig`]) when a tokio
+    /// runtime exists. Between checks the task holds only a weak reference, so it never
+    /// keeps the adapter (or its data-directory lock) alive. A pass holds a strong one;
+    /// the last caller's handle, as it drops, tells the pass to stop (it stops within a
+    /// frame) and waits for it to let go, so a reopen right after the drop never finds the
+    /// directory locked.
+    fn spawn_background_compaction(&self, gate: Arc<BackgroundGate>) {
+        let interval = self.inner.config.compaction.min_interval;
+        if interval.is_zero()
+            || self.inner.config.compaction.min_wal_size_bytes == u64::MAX
+            || cfg!(windows)
+        {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak = Arc::downgrade(&self.inner);
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                // Claimed under the gate's lock, before the upgrade: a handle dropping now
+                // either sees `running` and waits, or has already set `closing`.
+                {
+                    let mut state = gate.state.lock();
+                    if state.closing {
+                        return;
+                    }
+                    state.running = true;
+                }
+                let done = PassDone(gate.clone());
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let adapter = WalStorageAdapter {
+                    _guard: None,
+                    inner,
+                };
+                let stop_gate = gate.clone();
+                let pass = tokio::task::spawn_blocking(move || {
+                    let result = adapter
+                        .background_compaction_pass(&|| stop_gate.closing.load(Ordering::Acquire));
+                    drop(adapter);
+                    drop(done);
+                    result
+                });
+                match pass.await {
+                    Ok(Ok(Some(report))) => info!(?report, "background WAL compaction ran"),
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => tracing::warn!(error = %e, "background WAL compaction failed"),
+                    Err(e) => tracing::warn!(error = %e, "background WAL compaction task failed"),
+                }
+            }
+        });
+    }
+
+    /// One background check: compacts if the thresholds are met.
+    fn background_compaction_pass(
+        &self,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<CompactionReport>, StorageError> {
+        let config = &self.inner.config.compaction;
+        let total = self.inner.wal.log_bytes().map_err(wal_err)?;
+        if total < config.min_wal_size_bytes || stop() {
+            return Ok(None);
+        }
+        let (sealed, reclaimable) = compaction::reclaimable(&self.compaction_ctx(stop))?;
+        if sealed == 0 || (reclaimable as f64) < config.min_dead_ratio * sealed as f64 {
+            return Ok(None);
+        }
+        self.compact_inner(&mut |_| Ok(()), stop).map(Some)
+    }
+
+    /// What the open that created this adapter did to rebuild its index: the checkpoint
+    /// it loaded (if any), how many frames it replayed, the torn tail it truncated, and
+    /// any checkpoint it ignored and why. Also logged at `info` on open.
+    pub fn last_recovery(&self) -> &RecoveryStats {
+        &self.inner.last_recovery
     }
 
     /// Take a full snapshot of the database
@@ -1210,7 +1603,7 @@ impl WalStorageAdapter {
         path: &Path,
         compression: CompressionType,
     ) -> Result<u64, StorageError> {
-        let max_offset = self.inner.max_offset.load(Ordering::SeqCst);
+        let max_offset = self.max_offset();
         let keys = self.get_all_keys();
         let count = keys.len() as u64;
 
@@ -1235,11 +1628,8 @@ impl WalStorageAdapter {
             Ok(())
         });
 
-        // Iterate keys and send to writer
         for key in keys {
-            // We use get() which reads from WAL/Cache
-            // Note: This might see updates > max_offset if they happened after we loaded max_offset
-            // This is acceptable as replay will handle them idempotently.
+            // May see updates newer than `max_offset`; replay applies them idempotently.
             if let Some(val) = self.get(&key).await? {
                 if tx.send((key, val)).await.is_err() {
                     return Err(StorageError::Internal(
@@ -1250,7 +1640,6 @@ impl WalStorageAdapter {
         }
         drop(tx); // Signal completion
 
-        // Wait for writer to finish
         match write_task.await {
             Ok(res) => res?,
             Err(e) => {
@@ -1265,969 +1654,105 @@ impl WalStorageAdapter {
         Ok(max_offset)
     }
 
-    /// Start the flush loop and the task that supervises it, retaining both handles.
-    ///
-    /// Replaces four identical copies of a `tokio::spawn` whose `JoinHandle` was dropped on
-    /// the spot. Keeping it is Part 1 of the liveness spec: the writer's exit — clean,
-    /// panicking, or cancelled — is now something the process can observe rather than
-    /// something callers infer from never being answered.
-    fn spawn_writer(inner: &Arc<WalStorageInner>) {
-        #[cfg(test)]
-        if fault_injection::writer_should_not_start(&inner._config.wal.log_dir) {
-            return;
-        }
-
-        let weak_for_loop = Arc::downgrade(inner);
-        let flush_loop = tokio::spawn(async move {
-            Self::run_flush_loop(weak_for_loop).await;
-        });
-        let flush_abort = flush_loop.abort_handle();
-
-        let weak_for_supervisor = Arc::downgrade(inner);
-        let supervisor = tokio::spawn(async move {
-            Self::run_writer_supervisor(weak_for_supervisor, flush_loop).await;
-        });
-
-        // `set` fails only if called twice, which would mean two writers for one adapter.
-        // Nothing does that; the handles from a second one would simply be dropped, which
-        // is the pre-existing behaviour rather than a new failure.
-        let _ = inner.writer.set(WriterTasks {
-            flush_loop: flush_abort,
-            supervisor: supervisor.abort_handle(),
-        });
-    }
-
-    /// Watch the flush loop, and watch the queue it is supposed to be draining.
-    ///
-    /// Two failure modes, and the second is why the first is not sufficient:
-    ///
-    /// - **The task ends** — panic, early return, cancellation, runtime shutdown. Observed
-    ///   by `await`ing its `JoinHandle` (Part 1).
-    /// - **The task is alive and looping but publishes nothing.** Its `JoinHandle` never
-    ///   resolves, so nothing about the task reveals this. Only the queue does — hence the
-    ///   progress accounting (Part 2). This is the failure cargo-mutants reproduced by
-    ///   replacing `flush_accumulator_inner` with `()`, and the one that made the whole
-    ///   workspace suite hang for 300s instead of failing.
-    ///
-    /// Holds only a `Weak`, and upgrades for the duration of a single check. Holding a
-    /// strong reference would keep the adapter alive forever and suppress the flush its
-    /// `Drop` performs.
-    async fn run_writer_supervisor(
-        weak_inner: Weak<WalStorageInner>,
-        mut flush_loop: JoinHandle<()>,
-    ) {
-        let bounds = match weak_inner.upgrade() {
-            Some(inner) => inner.bounds,
-            None => return,
-        };
-
-        let writer_notify = match weak_inner.upgrade() {
-            Some(inner) => inner.writer_notify.clone(),
-            None => return,
-        };
-
-        let mut last_published = 0u64;
-        // How long to wait before looking again, or `None` to wait for a write instead.
-        //
-        // There is nothing to watch while the queue is empty: a stall is a queue that
-        // stops draining, and an empty queue is not draining because there is nothing in
-        // it. Waking on a timer to observe that costs one wakeup per interval per
-        // collection adapter, forever, to learn nothing — fifty collections is fifty
-        // wakeups a second against an idle database. So the watchdog sleeps until a write
-        // makes the queue non-empty, and only then starts checking on a timer.
-        let mut wait = None;
-
-        loop {
-            tokio::select! {
-                joined = &mut flush_loop => {
-                    let cause = match joined {
-                        Ok(()) => "returned".to_string(),
-                        Err(error) if error.is_cancelled() => "cancelled".to_string(),
-                        Err(error) if error.is_panic() => {
-                            format!("panicked: {}", Self::panic_message(error.into_panic()))
-                        }
-                        Err(error) => format!("join failed: {error}"),
-                    };
-
-                    // No upgrade means the adapter is already gone, so the writer exiting
-                    // is the ordinary end of its life and there is nobody left to tell.
-                    if let Some(inner) = weak_inner.upgrade() {
-                        Self::fail_write_path(&inner, WriterFailure::Exited(cause)).await;
-                    }
-                    return;
-                }
-                // `Notify` holds a permit when nobody is waiting, so a write that lands
-                // between the check below and this await is not lost — it returns
-                // immediately rather than sleeping until the next one.
-                _ = async {
-                    match wait {
-                        Some(interval) => tokio::time::sleep(interval).await,
-                        None => writer_notify.notified().await,
-                    }
-                } => {}
-            }
-
-            let Some(inner) = weak_inner.upgrade() else {
-                return;
-            };
-            Self::observe_write_path(&inner, &mut last_published).await;
-
-            // Watch on a timer only while there is something queued to watch.
-            wait = (inner.progress.queue_depth() > 0).then(|| bounds.active_tick());
-        }
-    }
-
-    /// Render whatever a panicking task carried into something loggable.
-    ///
-    /// `JoinError::into_panic` hands back the `Box<dyn Any>` from `panic!`, which is a
-    /// `&str` for a literal message and a `String` for a formatted one. Anything else is a
-    /// custom payload; naming it as unknown beats dropping the fact that a panic happened.
-    fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
-        if let Some(message) = payload.downcast_ref::<&'static str>() {
-            return (*message).to_string();
-        }
-        if let Some(message) = payload.downcast_ref::<String>() {
-            return message.clone();
-        }
-        "unknown panic payload".to_string()
-    }
-
-    /// One watchdog check: publish the write-path gauges, then decide whether the writer is
-    /// stalled.
-    ///
-    /// Metrics are updated on every check, healthy or not. A dashboard that only receives
-    /// numbers during an incident cannot show what normal looked like, which is most of
-    /// what makes the numbers worth having. The watchdog no longer runs while the queue is
-    /// empty, so the gauges stop being rewritten then — they hold their last values, which
-    /// for an idle write path are the correct ones and are not changing.
-    ///
-    /// No longer returns a poll interval. It used to choose between an active and an idle
-    /// tick, and the caller now waits on a write instead of a timer whenever the queue is
-    /// empty, so there is no idle interval left to pick. Mutation run 31573318483 found
-    /// three survivors on that comparison; the branch they lived on is gone rather than
-    /// tested, which is the stronger outcome.
-    async fn observe_write_path(inner: &Arc<WalStorageInner>, last_published: &mut u64) {
-        #[cfg(test)]
-        inner.supervisor_checks.fetch_add(1, Ordering::Relaxed);
-
-        let progress = &inner.progress;
-        let published = progress.published_total();
-        let depth = progress.queue_depth();
-        let oldest = progress.oldest_unpublished_age();
-
-        inner.metrics.set_write_queue(
-            depth,
-            oldest
-                .map(|age| age.as_millis().min(u128::from(u64::MAX)) as u64)
-                .unwrap_or(0),
-        );
-
-        // Both conditions from the spec: no progress, and something old waiting. Stating
-        // the "no progress" half explicitly is what makes this a progress check rather than
-        // a latency check, and the difference matters for a queue that is deep because it
-        // is busy.
-        //
-        // A third clause, `depth > 0`, used to lead this and has been removed. It could
-        // never change the answer: `resolve` stores 0 into the oldest-unpublished clock
-        // whenever the queue empties, so `oldest` is already `None` for an empty queue and
-        // `is_some_and` is already false. Mutation run 31566656408 found it — `> with >=`
-        // survived (on a u64 that comparison is always true) while `> with ==` and
-        // `> with <` were caught, which is the signature of a guard that matters in one
-        // direction only.
-        //
-        // Deleted rather than excluded as an equivalent mutant. The invariant it restated
-        // is enforced in `resolve`, and one place enforcing it is better than two that can
-        // drift apart.
-        let stalled = published == *last_published
-            && oldest.is_some_and(|age| age >= inner.bounds.stall_threshold);
-
-        *last_published = published;
-
-        if !stalled {
-            return;
-        }
-
-        let failure = WriterFailure::Stalled {
-            queue_depth: depth,
-            oldest_age_ms: oldest
-                .map(|age| age.as_millis().min(u128::from(u64::MAX)) as u64)
-                .unwrap_or(0),
-            threshold_ms: inner
-                .bounds
-                .stall_threshold
-                .as_millis()
-                .min(u128::from(u64::MAX)) as u64,
-        };
-        Self::fail_write_path(inner, failure).await;
-    }
-
-    /// Move the write path to a failed state and hand every waiter behind it an answer.
-    ///
-    /// The two halves are separate on purpose. Marking the state is idempotent and happens
-    /// once; discharging runs every time, because a stalled writer keeps accepting new
-    /// writes (see `WritePathProgress::refuse_if_failed` for why refusing them would be
-    /// worse) and each watchdog tick must clear whatever has accumulated since the last.
-    async fn fail_write_path(inner: &WalStorageInner, failure: WriterFailure) {
-        if inner.progress.fail(failure.clone()) {
-            warn!("{failure}");
-            inner.metrics.set_writer_healthy(false);
-            inner.metrics.record_error();
-        }
-        if matches!(failure, WriterFailure::Stalled { .. }) {
-            inner.metrics.record_writer_stall();
-        }
-
-        let discharged = Self::discharge_pending(inner, failure.to_error()).await;
-        if let Some(report) = Self::discharge_report(discharged, &failure) {
-            warn!("{report}");
-        }
-    }
-
-    /// What to log about a discharge, or `None` when there is nothing worth saying.
-    ///
-    /// Returning the line rather than logging it inline is what makes the condition
-    /// testable: `fail_write_path` runs on every watchdog tick for as long as a stall
-    /// lasts, so a stall that has already handed back everything it had would otherwise
-    /// repeat "Discharged 0" at the tick rate and bury the one line that named the cause.
-    /// That is a real requirement with no observable other than the log itself, and a
-    /// condition whose only effect is a side effect is a condition no test can pin —
-    /// mutation run 31575909551 missed `> with ==` here for exactly that reason.
-    fn discharge_report(discharged: u64, failure: &WriterFailure) -> Option<String> {
-        (discharged > 0).then(|| {
-            format!(
-                "Discharged {} unpublished write(s) with a not-confirmed result: {}",
-                discharged, failure
-            )
-        })
-    }
-
-    /// Hand every write still sitting in the accumulator its result, and report how many.
-    ///
-    /// This is the step that makes the whole thing observable from outside. The senders
-    /// live inside the accumulator until someone takes the batch out; if nothing ever does,
-    /// they sit there alive and unfired and the caller waits forever.
-    async fn discharge_pending(inner: &WalStorageInner, error: StorageError) -> u64 {
-        let pending = {
-            let mut acc = inner.accumulator.lock().await;
-            acc.flush()
-        };
-
-        let count = pending.len() as u64;
-        for write in pending {
-            let (_record, tx) = write.into_parts();
-            if let Some(tx) = tx {
-                let _ = tx.send(Err(error.clone()));
-            }
-        }
-
-        // Resolved, but explicitly not *published*: giving up on a write is not evidence
-        // the writer recovered, and must not clear the unhealthy state.
-        inner.progress.record_discharged(count);
-        count
-    }
-
-    /// Queue one write for the flush loop, or decline to.
-    ///
-    /// The single place the adapter takes on a write obligation, and therefore the only
-    /// place that can decline one. Two reasons to decline:
-    ///
-    /// - the writer has **exited**, so nothing will ever drain the queue,
-    /// - the queue is **at capacity**, so buffering more would turn a stall into an OOM
-    ///   (Part 4). Without this, Parts 1–3 report the stall accurately right up until the
-    ///   process is killed for memory.
-    async fn enqueue_write(
-        &self,
-        record: LogRecord,
-    ) -> Result<oneshot::Receiver<Result<u64, StorageError>>, StorageError> {
-        let mut rxs = self.enqueue_writes(vec![record]).await?;
-        Ok(rxs.pop().expect("one record in, one receiver out"))
-    }
-
-    /// Queue a whole batch, all or nothing.
-    ///
-    /// All-or-nothing because the alternative — accept what fits, refuse the rest — returns
-    /// an error to a caller some of whose writes are on their way to the log. There is no
-    /// honest thing such a caller can do with that.
-    async fn enqueue_writes(
-        &self,
-        records: Vec<LogRecord>,
-    ) -> Result<Vec<oneshot::Receiver<Result<u64, StorageError>>>, StorageError> {
-        if records.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        if let Some(error) = self.inner.progress.refuse_if_failed() {
-            return Err(error);
-        }
-
-        // No writer was ever started, so nothing will ever drain this queue. Queueing the
-        // write would be making a promise in the knowledge that it cannot be kept — the
-        // same reasoning `refuse_if_failed` uses for a writer that has exited, applied to
-        // one that never began.
-        //
-        // Unreachable by configuration: every constructor calls `spawn_writer` before it
-        // hands the adapter back. It is reachable by *defect*, and the cost of not
-        // checking is severe rather than merely wrong — each caller waits out its full
-        // client bound instead of being told, so a workload of a few hundred writes takes
-        // hours to fail. cargo-mutants demonstrated exactly that by deleting
-        // `spawn_writer`: the mutation run timed out at 600s having reported nothing.
-        if self.inner.writer.get().is_none() {
-            return Err(StorageError::WriteAbandoned(
-                "the WAL writer was never started, so nothing can drain the write queue"
-                    .to_string(),
-            ));
-        }
-
-        let wanted = records.len();
-        let mut receivers = Vec::with_capacity(wanted);
-
-        let started_the_queue = {
-            let mut acc = self.inner.accumulator.lock().await;
-
-            if acc.len() + wanted > acc.max_pending() {
-                return Err(StorageError::WriteBackpressure(format!(
-                    "WAL write queue is at capacity ({} of {} slots used, {} requested); \
-                     the writer is not draining fast enough",
-                    acc.len(),
-                    acc.max_pending(),
-                    wanted
-                )));
-            }
-
-            for record in records {
-                let (pending, rx) = PendingWrite::new(record);
-                // Cannot fail: the capacity check above reserved room for the whole batch,
-                // and the accumulator lock has not been released since.
-                if acc.try_add(pending).is_err() {
-                    unreachable!("capacity was checked while holding the accumulator lock");
-                }
-                receivers.push(rx);
-            }
-
-            // Counted while the lock is held, so the flush loop — which needs the same lock
-            // to take the batch — cannot publish a write before it has been counted as
-            // enqueued and make the queue momentarily look empty.
-            self.inner.progress.record_enqueued(wanted as u64)
-        };
-
-        self.inner.flush_notify.notify_one();
-
-        // Only when this batch is what made the queue non-empty, and only *here* — after
-        // the accumulator lock has been released and the writes are counted and visible.
-        //
-        // The order is the whole correctness argument. Waking the watchdog before the
-        // write is visible lets it look, find an empty queue, and go back to sleep with a
-        // write sitting behind it and nothing scheduled to look again: the original
-        // hang this work exists to fix, wearing a different hat, and invisible to every
-        // test that is not watching for exactly it.
-        if started_the_queue {
-            self.inner.writer_notify.notify_one();
-        }
-
-        Ok(receivers)
-    }
-
-    /// Wait for a queued write's result, bounded (Part 3).
-    ///
-    /// # Why there is a bound at all, and why it is not the fix
-    ///
-    /// Parts 1 and 2 discharge these receivers with a named cause, and under the failure
-    /// this spec is about they do so long before this expires. What the bound covers is the
-    /// gap the supervisor cannot reach: a batch already taken out of the accumulator, whose
-    /// senders the writer alone holds. A blanket timeout here *as* the fix was considered
-    /// and rejected — it changes the durability contract to make a CI signal pass.
-    ///
-    /// # Why the error is never "failed"
-    ///
-    /// The write is with the writer and may be published a moment after this returns. A
-    /// caller told "failed" will retry, and a retry of a write that later commits is a
-    /// double write — silent data corruption, which is strictly worse than the hang it
-    /// replaces. So the answer is [`StorageError::WriteNotConfirmed`], whose documentation
-    /// says exactly that.
-    async fn await_write(
-        rx: oneshot::Receiver<Result<u64, StorageError>>,
-        bound: Duration,
-    ) -> Result<u64, StorageError> {
-        match tokio::time::timeout(bound, rx).await {
-            Ok(Ok(result)) => result,
-            // The sender was dropped without sending. Unreachable while `PendingWrite`
-            // carries its drop guard — which is the point of the guard — and kept as the
-            // belt to that braces.
-            Ok(Err(_)) => Err(StorageError::WriteNotConfirmed(
-                "the queued write was dropped before its outcome was known".to_string(),
-            )),
-            Err(_) => Err(StorageError::WriteNotConfirmed(format!(
-                "no result from the WAL writer within {}ms",
-                bound.as_millis()
-            ))),
-        }
-    }
-
     /// State of the write path, for health and readiness probes.
     ///
-    /// Synchronous and lock-free apart from one uncontended read lock. A probe that can
-    /// block turns a stalled writer into a stalled health check, and an orchestrator that
-    /// times out on a probe restarts the node — the one action guaranteed to lose the
-    /// queued writes this is reporting on.
+    /// Computed on demand from the WAL's own state and a few atomics: there is no
+    /// watchdog task, so an idle adapter performs no wakeups at all. Synchronous and
+    /// non-blocking apart from the WAL's uncontended health read lock: a probe that can
+    /// block turns a stalled writer into a stalled health check.
+    ///
+    /// Each call also refreshes the `StorageMetrics` write-path gauges, and counts a stall
+    /// in `writer_stalls_total` the first time an observation sees it (a stall nobody
+    /// observes is not counted).
     pub fn write_path_health(&self) -> WritePathHealth {
-        self.inner.progress.health()
-    }
-
-    /// Background task to flush accumulator
-    async fn run_flush_loop(weak_inner: Weak<WalStorageInner>) {
-        // We need the notify to wait on. We can get it from the inner if it's alive.
-
-        let flush_notify = if let Some(inner) = weak_inner.upgrade() {
-            inner.flush_notify.clone()
-        } else {
-            return;
+        let progress = &self.inner.progress;
+        let wal_health = self.inner.wal.health();
+        let stalled = matches!(wal_health, WalHealth::Stalled { .. });
+        let was_stalled = progress.stall_observed.swap(stalled, Ordering::AcqRel);
+        if stalled && !was_stalled {
+            self.inner.metrics.record_writer_stall();
+        }
+        let (healthy, reason, oldest_unpublished_age_ms) = match wal_health {
+            WalHealth::Healthy => (true, None, 0),
+            WalHealth::Stalled {
+                queued_bytes,
+                oldest_ms,
+            } => (
+                false,
+                Some(format!(
+                    "WAL writer stalled: {queued_bytes} byte(s) queued, oldest waiting \
+                     {oldest_ms}ms with no batch completed"
+                )),
+                oldest_ms,
+            ),
+            WalHealth::Poisoned(reason) => (false, Some(reason), 0),
+            WalHealth::Closed => (false, Some("WAL closed".to_string()), 0),
         };
-
-        loop {
-            // 1. Check if we should stop and determine wait time
-            let flush_interval = {
-                if let Some(inner) = weak_inner.upgrade() {
-                    let acc = inner.accumulator.lock().await;
-                    if acc.is_empty() {
-                        Duration::from_secs(1) // Wake up occasionally to check compaction
-                    } else {
-                        Duration::from_millis(2) // Optimized from 10ms for +48% throughput
-                    }
-                } else {
-                    break;
-                }
-            };
-
-            tokio::select! {
-                _ = flush_notify.notified() => {
-                    // Flush triggered
-                }
-                _ = tokio::time::sleep(flush_interval) => {
-                    // Timeout triggered
-                }
-            }
-
-            if let Some(inner) = weak_inner.upgrade() {
-                #[cfg(test)]
-                if fault_injection::writer_should_panic(&inner._config.wal.log_dir) {
-                    panic!("injected writer panic");
-                }
-
-                Self::flush_accumulator_inner(&inner).await;
-
-                // Update cache size metrics periodically
-                let cache_size = inner.cache.estimate_size_bytes().await;
-                inner.metrics.set_cache_size_bytes(cache_size);
-
-                // Try compaction
-                if let Some(compactor) = &inner.compactor {
-                    // Use tracked max_offset for compaction decisions
-                    let current_offset = inner.max_offset.load(Ordering::Relaxed);
-                    match compactor.run_if_needed(current_offset).await {
-                        Ok(true) => {
-                            // Compaction ran, record metrics
-                            inner.metrics.record_compaction_cycle();
-
-                            // Phase 9: Save checkpoint after successful compaction
-                            let segment_count = inner.wal.segment_count();
-                            let cp = checkpoint::Checkpoint::from_segment_count(
-                                segment_count,
-                                current_offset,
-                            );
-                            if let Err(e) = checkpoint::save_checkpoint(&inner.checkpoint_path, &cp)
-                            {
-                                warn!("Failed to save checkpoint: {}", e);
-                            } else {
-                                tracing::debug!(
-                                    "Checkpoint saved with max_offset={}",
-                                    current_offset
-                                );
-                            }
-                        }
-                        Ok(false) => {
-                            // No compaction needed
-                        }
-                        Err(_) => {
-                            // Compaction failed, record error
-                            inner.metrics.record_error();
-                        }
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    /// Flush the accumulator to WAL (static helper for inner)
-    ///
-    /// # Why the accounting lives here and not inside `publish_batch`
-    ///
-    /// Everything this takes out of the accumulator is now the writer's obligation, and it
-    /// is discharged one way or another before this returns: sent a result, sent an error,
-    /// or dropped — and dropping a `PendingWrite` sends a result too. Recording the count
-    /// here, on every path out, is what keeps `queue_depth` honest. Leaving any of it
-    /// uncounted would park the depth above zero forever and have the watchdog report a
-    /// stall on a writer that is working perfectly.
-    async fn flush_accumulator_inner(inner: &WalStorageInner) {
-        // Simulates a flush loop that is alive but no longer publishing — the failure this
-        // whole mechanism exists for, and the one no other seam can produce.
-        #[cfg(test)]
-        if fault_injection::writer_should_stall(&inner._config.wal.log_dir) {
-            return;
-        }
-
-        let batch = {
-            let mut acc = inner.accumulator.lock().await;
-            acc.flush()
-        };
-
-        if batch.is_empty() {
-            return;
-        }
-        let taken = batch.len() as u64;
-
-        let published = Self::publish_batch(inner, batch).await;
-
-        inner.progress.record_published(taken);
-        if published > 0 {
-            inner
-                .metrics
-                .record_writer_publish(published, unix_millis());
-        }
-    }
-
-    /// Write one drained batch to the WAL, update the index, and answer its waiters.
-    ///
-    /// Returns how many writes actually reached the log, which is zero if the append
-    /// failed. The caller distinguishes that from "how many were taken", because for
-    /// liveness they are both progress and for the publish-rate gauge only the first is.
-    async fn publish_batch(inner: &WalStorageInner, batch: Vec<PendingWrite>) -> u64 {
-        let _transaction_barrier = inner.transaction_barrier.read().await;
-
-        // Group by collection to create batches
-        // We use a preserved order map or just iterate and group?
-        // Since we want to batch per collection, let's group by collection first.
-        // Order between collections doesn't matter strictly for WAL append (they are concurrent).
-        // Order WITHIN collection MATTERS.
-
-        // (Record, Waiters, Optional IDs for index update)
-        type BatchGroup = (
-            LogRecord,
-            Vec<Option<oneshot::Sender<Result<u64, StorageError>>>>,
-            Option<Vec<Vec<u8>>>,
-        );
-        let mut batched_writes: Vec<BatchGroup> = Vec::new();
-
-        // Simple grouping strategy:
-        // 1. Separate by collection
-        // 2. For each collection, coalesce consecutive Puts/Deletes
-
-        let mut collection_map: std::collections::HashMap<String, Vec<PendingWrite>> =
-            std::collections::HashMap::new();
-
-        for write in batch {
-            let collection = match write.operation() {
-                LogOperation::Put { collection, .. } => collection.clone(),
-                LogOperation::Delete { collection, .. } => collection.clone(),
-                _ => String::new(), // Should not happen with current put/delete impl
-            };
-
-            collection_map.entry(collection).or_default().push(write);
-        }
-
-        let compression_config = &inner._config.wal.compression;
-
-        for (collection, writes) in collection_map {
-            // Pre-allocate with estimated capacity for better performance
-            let mut current_puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(1024); // Hot path: batch accumulation
-            let mut current_put_ids: Vec<Vec<u8>> = Vec::with_capacity(1024);
-            let mut current_put_txs = Vec::with_capacity(1024);
-
-            let mut current_deletes: Vec<Vec<u8>> = Vec::with_capacity(256);
-            let mut current_delete_txs = Vec::with_capacity(256);
-
-            for write in writes {
-                // Takes the record and the sender out together, disarming the drop guard:
-                // from here on this batch's answers are `publish_batch`'s responsibility.
-                let (record, write_tx) = write.into_parts();
-                match record.operation {
-                    LogOperation::Put { id, data, .. } => {
-                        // Flush pending deletes if any
-                        if !current_deletes.is_empty() {
-                            let op = LogOperation::DeleteBatch {
-                                collection: collection.clone(),
-                                ids: std::mem::take(&mut current_deletes),
-                            };
-                            let ids_for_index = if let LogOperation::DeleteBatch { ids, .. } = &op {
-                                Some(ids.clone())
-                            } else {
-                                None
-                            };
-
-                            if let Ok(record) =
-                                LogRecord::new_with_compression(op, compression_config)
-                            {
-                                batched_writes.push((
-                                    record,
-                                    std::mem::take(&mut current_delete_txs),
-                                    ids_for_index,
-                                ));
-                            }
-                        }
-                        current_put_ids.push(id.clone());
-                        current_puts.push((id, data));
-                        current_put_txs.push(write_tx);
-                    }
-                    LogOperation::Delete { id, .. } => {
-                        // Flush pending puts if any
-                        if !current_puts.is_empty() {
-                            let op = LogOperation::PutBatch {
-                                collection: collection.clone(),
-                                items: std::mem::take(&mut current_puts),
-                            };
-
-                            let ids_for_index = Some(std::mem::take(&mut current_put_ids));
-
-                            if let Ok(record) =
-                                LogRecord::new_with_compression(op, compression_config)
-                            {
-                                batched_writes.push((
-                                    record,
-                                    std::mem::take(&mut current_put_txs),
-                                    ids_for_index,
-                                ));
-                            }
-                        }
-                        current_deletes.push(id);
-                        current_delete_txs.push(write_tx);
-                    }
-                    // Listed rather than wildcarded. The accumulator only ever holds
-                    // single Put and Delete records — `put_many` and the raft appends build
-                    // them inline, and compression is applied later when the batch record is
-                    // assembled — so these four cannot occur here today.
-                    //
-                    // Spelling them out costs nothing and means a seventh variant stops the
-                    // build instead of being dropped. `_ => {}` in a sibling match is what
-                    // let `scan_prefix` skip every compressed record silently; the wildcard,
-                    // not the missing arm, is what made it invisible.
-                    LogOperation::PutBatch { .. }
-                    | LogOperation::CompressedPutBatch { .. }
-                    | LogOperation::DeleteBatch { .. }
-                    | LogOperation::CompressedDeleteBatch { .. } => {}
-                }
-            }
-
-            // Flush remaining
-            if !current_puts.is_empty() {
-                let op = LogOperation::PutBatch {
-                    collection: collection.clone(),
-                    items: current_puts,
-                };
-                let ids_for_index = Some(current_put_ids);
-                if let Ok(record) = LogRecord::new_with_compression(op, compression_config) {
-                    batched_writes.push((record, current_put_txs, ids_for_index));
-                }
-            }
-            if !current_deletes.is_empty() {
-                // Clone IDs for index update before consuming in op
-                let ids_for_index = Some(current_deletes.clone());
-                let op = LogOperation::DeleteBatch {
-                    collection: collection.clone(),
-                    ids: current_deletes,
-                };
-                if let Ok(record) = LogRecord::new_with_compression(op, compression_config) {
-                    batched_writes.push((record, current_delete_txs, ids_for_index));
-                }
-            }
-        }
-
-        if batched_writes.is_empty() {
-            // Every sender was dropped with the groups above, so every caller has already
-            // been answered by the drop guard. Reachable when `new_with_compression` fails
-            // for a record, which is why the guard exists rather than an `expect`.
-            return 0;
-        }
-
-        let (records, rest): (Vec<_>, Vec<_>) = batched_writes
-            .into_iter()
-            .map(|(r, t, i)| (r, (t, i)))
-            .unzip();
-        let (tx_groups, id_groups): (Vec<_>, Vec<_>) = rest.into_iter().unzip();
-
-        // Write to WAL (async, returns Vec<(segment_id, offset)>)
-        //
-        // Simulates the append failing under the writer — a full disk, a failing fsync.
-        // The batch has already left the accumulator at this point, so this is the only
-        // seam that reaches "taken but not published".
-        #[cfg(test)]
-        let appended = if fault_injection::append_should_fail(&inner._config.wal.log_dir) {
-            Err(prkdb_core::wal::WalError::Io(std::io::Error::other(
-                "fault injection: WAL append failed",
-            )))
-        } else {
-            inner.wal.append_batch(records.clone()).await
-        };
-        #[cfg(not(test))]
-        let appended = inner.wal.append_batch(records.clone()).await;
-
-        match appended {
-            Ok(locations) => {
-                // Pin the index for the duration of the batch update
-                // Note: Guard is not Send, so we must drop it before any await point
-                {
-                    let pinned = inner.index.pin();
-                    for (i, record) in records.iter().enumerate() {
-                        let (_segment_id, offset) = locations[i];
-                        let _ = &tx_groups[i];
-                        let ids_opt = &id_groups[i];
-
-                        // Update index based on the BATCH operation
-                        match &record.operation {
-                            LogOperation::PutBatch { items, .. } => {
-                                for (id, _) in items {
-                                    pinned.insert(id.clone(), offset);
-                                }
-                            }
-                            LogOperation::CompressedPutBatch { .. } => {
-                                // Use preserved IDs
-                                if let Some(ids) = ids_opt {
-                                    for id in ids {
-                                        pinned.insert(id.clone(), offset);
-                                    }
-                                }
-                            }
-                            LogOperation::DeleteBatch { ids, .. } => {
-                                for id in ids {
-                                    tracing::debug!(
-                                        "Removing key from index: {:?}",
-                                        String::from_utf8_lossy(id)
-                                    );
-                                    pinned.remove(id);
-                                }
-                            }
-                            LogOperation::CompressedDeleteBatch { .. } => {
-                                // Use preserved IDs
-                                if let Some(ids) = ids_opt {
-                                    for id in ids {
-                                        pinned.remove(id);
-                                    }
-                                }
-                            }
-                            // Single Put and Delete are published by the batch record that
-                            // carries them, so there is nothing to do for them here. Named
-                            // rather than wildcarded, for the reason above.
-                            LogOperation::Put { .. } | LogOperation::Delete { .. } => {}
-                        }
-                    }
-                }
-
-                // Get last location for replication
-                let last_location = if let Some(&(_seg_id, off)) = locations.last() {
-                    off
-                } else {
-                    0
-                };
-
-                // Replicate
-                if let Some(replication) = &inner.replication {
-                    let mut mgr = replication.lock().await;
-                    if let Err(e) = mgr.replicate_batch(records, last_location).await {
-                        tracing::error!("Replication failed: {}", e);
-                    }
-                }
-
-                // Notify waiters with encoded location
-                let mut published = 0u64;
-                for (tx, (_seg_id, off)) in tx_groups.into_iter().zip(locations.iter()) {
-                    for sender in tx.into_iter().flatten() {
-                        let _ = sender.send(Ok(*off));
-                        published += 1;
-                    }
-                }
-                published
-            }
-            Err(e) => {
-                for tx_group in tx_groups {
-                    for tx in tx_group.into_iter().flatten() {
-                        let _ = tx.send(Err(StorageError::Internal(e.to_string())));
-                    }
-                }
-                // Nothing reached the log, so nothing counts towards the publish rate. The
-                // callers were still answered, which is what `flush_accumulator_inner`
-                // records separately — a writer that returns errors is broken, but it is
-                // not stalled, and reporting it as stalled would name the wrong problem.
-                0
-            }
+        let last = progress.last_publish_ms.load(Ordering::Acquire);
+        let queue_depth = progress.in_flight.load(Ordering::Acquire);
+        let metrics = &self.inner.metrics;
+        metrics.set_writer_healthy(healthy);
+        metrics.set_write_queue(queue_depth, oldest_unpublished_age_ms);
+        WritePathHealth {
+            healthy,
+            reason,
+            queue_depth,
+            oldest_unpublished_age_ms,
+            last_publish_age_ms: (last != 0).then(|| unix_millis().saturating_sub(last)),
+            publishes_total: progress.frames.load(Ordering::Acquire),
+            direct_appends_total: 0,
         }
     }
 }
 
 #[async_trait::async_trait]
 impl StorageAdapter for WalStorageAdapter {
-    async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
-        // 1. Check cache first
-        {
-            // Check sharded cache directly (async)
-            if let Some(value) = self.inner.cache.get(&key.to_vec()).await {
-                // Record cache hit
-                self.inner.metrics.record_cache_hit();
-                // Record read metrics (app level)
-                self.inner
-                    .metrics
-                    .record_read((key.len() + value.len()) as u64);
-
-                return Ok(Some(value));
-            }
-            // Record cache miss
-            self.inner.metrics.record_cache_miss();
-        }
-
-        // 2. Lookup in index
-        let offset = {
-            let pinned = self.inner.index.pin();
-            match pinned.get(key) {
-                Some(offset) => {
-                    tracing::debug!(
-                        "Index hit for key {:?}: offset {}",
-                        String::from_utf8_lossy(key),
-                        offset
-                    );
-                    *offset
-                }
-                None => {
-                    tracing::debug!("Index miss for key {:?}", String::from_utf8_lossy(key));
-                    return Ok(None);
-                }
-            }
-        };
-
-        // 3. Read from WAL (async)
-        // offset is global, contains segment_id
-        let record = self
-            .inner
-            .wal
-            .read(offset)
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-
-        // 4. Extract value
-        let value_opt = match record.operation {
-            LogOperation::Put { id, data, .. } if id == key => Some(data),
-            LogOperation::PutBatch { items, .. } => {
-                // Find matching item in batch
-                for (item_id, data) in items {
-                    if item_id == key {
-                        // Record read metrics
-                        self.inner
-                            .metrics
-                            .record_read((key.len() + data.len()) as u64);
-
-                        // 5. Populate cache on successful read
-                        // Update sharded cache (async)
-                        self.inner.cache.put(key.to_vec(), data.clone()).await;
-                        return Ok(Some(data));
-                    }
-                }
-                None
-            }
-            LogOperation::CompressedPutBatch { data, .. } => {
-                // Decompress and find
-                if let Ok(decompressed) =
-                    prkdb_core::wal::compression::decompress(&data, record.compression)
-                {
-                    let config = bincode::config::standard();
-                    if let Ok((items, _)) = bincode::decode_from_slice::<Vec<(Vec<u8>, Vec<u8>)>, _>(
-                        &decompressed,
-                        config,
-                    ) {
-                        for (item_id, item_data) in items {
-                            if item_id == key {
-                                self.inner
-                                    .metrics
-                                    .record_read((key.len() + item_data.len()) as u64);
-                                // Update sharded cache (async)
-                                self.inner.cache.put(key.to_vec(), item_data.clone()).await;
-                                return Ok(Some(item_data));
-                            }
-                        }
-                    }
-                }
-                None
-            }
-            _ => None,
-        };
-
-        // 6. Populate cache and return
-        if let Some(ref value) = value_opt {
-            // Record read metrics
-            self.inner
-                .metrics
-                .record_read((key.len() + value.len()) as u64);
-
-            // Optimization: Already have value, cache it efficiently
-            self.inner.cache.put(key.to_vec(), value.clone()).await;
-        }
-
-        Ok(value_opt)
+    fn allocation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        Some(self.inner.allocation.clone())
     }
 
-    /// Put a key-value pair
-    ///
-    /// FIX: Direct WAL write path - bypasses accumulator flush loop deadlock
+    async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        let loc = self.inner.index.pin().get(key).copied();
+        match loc {
+            Some(loc) => self.read_value(key, loc).await,
+            None => {
+                // Not served from the cache either: count it as a miss, as before.
+                self.inner.metrics.record_cache_miss();
+                Ok(None)
+            }
+        }
+    }
+
+    /// Put a key-value pair: one frame.
     async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
         let _guard = self.inner.transaction_barrier.read().await;
         self.put_batch_impl(vec![(key.to_vec(), value.to_vec())])
             .await
     }
 
-    /// Put multiple key-value pairs in a single batch operation
-    ///
-    /// Direct WAL batch path, bypassing the accumulator.
-    ///
-    /// This bypasses the accumulator completely:
-    /// - Single WAL batch write (not N individual writes)
-    /// - Direct offset tracking (not via channels)
-    /// - Bulk index update (not N sequential)
-    /// - Bulk cache update (single lock)
-    ///
-    /// The "62K → 3M+ ops/sec" this used to advertise is unverified: no benchmark in the
-    /// repository measures the two paths against each other. See
-    /// `docs/benchmarks/methodology.md`.
+    /// Put several key-value pairs as one frame: one write and one sync, and visible
+    /// together (decision record risk 4).
     async fn put_batch(&self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), StorageError> {
         let _guard = self.inner.transaction_barrier.read().await;
         self.put_batch_impl(entries).await
     }
 
-    /// Put multiple key-value pairs
+    /// Put multiple key-value pairs as one frame.
     async fn put_many(&self, items: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), StorageError> {
         let _guard = self.inner.transaction_barrier.read().await;
-        // Calculate total bytes for metrics
+        if items.is_empty() {
+            return Ok(());
+        }
         let total_bytes: u64 = items.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum();
-
-        // Record batch write metrics
         self.inner
             .metrics
             .record_write_batch(items.len() as u64, total_bytes);
 
-        let records: Vec<LogRecord> = items
+        let ops = items
             .into_iter()
-            .map(|(key, value)| {
-                LogRecord::new(LogOperation::Put {
-                    collection: String::new(),
-                    id: key,
-                    data: value,
-                })
-            })
+            .map(|(key, value)| BatchOp::Put { key, value })
             .collect();
-
-        let rxs = self.enqueue_writes(records).await?;
-
-        let bound = self.inner.bounds.client_bound;
-        for rx in rxs {
-            Self::await_write(rx, bound).await?;
-        }
-        Ok(())
+        self.write(ops).await.map(|_| ())
     }
 
     /// Delete a key
@@ -2240,16 +1765,7 @@ impl StorageAdapter for WalStorageAdapter {
         WalStorageAdapter::flush(self).await
     }
 
-    /// Retrieve multiple records by key
-    ///
-    /// Uses a **hybrid strategy** for optimal performance:
-    /// - **< 100 keys**: Uses index lookups + parallel WAL reads (efficient for small batches)
-    /// - **≥ 100 keys**: Uses a single full WAL scan + filter (efficient for large batches)
-    ///
-    /// # Performance
-    ///
-    /// - **Small batches**: ~2,000 ops/sec (latency optimized)
-    /// - **Large batches**: ~28,000 ops/sec (throughput optimized)
+    /// Retrieve multiple records by key: `get` per key.
     ///
     /// # Example
     ///
@@ -2281,443 +1797,251 @@ impl StorageAdapter for WalStorageAdapter {
     /// # });
     /// ```
     async fn get_many(&self, keys: Vec<Vec<u8>>) -> Result<Vec<Option<Vec<u8>>>, StorageError> {
-        use std::collections::HashMap;
-
-        // OPTIMIZATION: Parallel cache lookup for all keys
-        // This is ~10x faster than sequential await per key
-        let cache = self.inner.cache.clone();
-        let cache_futures: Vec<_> = keys
-            .iter()
-            .enumerate()
-            .map(|(idx, key)| {
-                let cache = cache.clone();
-                let key = key.clone();
-                async move { (idx, cache.get(&key).await) }
-            })
-            .collect();
-
-        let cache_results = futures::future::join_all(cache_futures).await;
-
-        let mut results: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
-        let mut cache_misses: Vec<(usize, Vec<u8>)> = Vec::new();
-
-        for (idx, value_opt) in cache_results {
-            if let Some(value) = value_opt {
-                self.inner.metrics.record_cache_hit();
-                results[idx] = Some(value);
-            } else {
-                self.inner.metrics.record_cache_miss();
-                cache_misses.push((idx, keys[idx].clone()));
-            }
+        let mut values = Vec::with_capacity(keys.len());
+        for key in &keys {
+            values.push(self.get(key).await?);
         }
-
-        // If all hits in cache, return immediately
-        if cache_misses.is_empty() {
-            return Ok(results);
-        }
-
-        // Only fetch cache misses from WAL
-        let miss_keys: Vec<Vec<u8>> = cache_misses.iter().map(|(_, k)| k.clone()).collect();
-
-        // Use optimized WAL lookup for remaining keys
-        if miss_keys.len() > 100 {
-            // Scan-based approach for large batches
-            let records = self
-                .inner
-                .wal
-                .scan()
-                .await
-                .map_err(|e| StorageError::Internal(format!("Scan error: {}", e)))?;
-
-            // Build map of latest values for all records
-            let mut latest_values: HashMap<Vec<u8>, Option<Vec<u8>>> =
-                HashMap::with_capacity(miss_keys.len());
-
-            for (_segment_id, record) in records {
-                match record.operation {
-                    LogOperation::Put { id, data, .. } => {
-                        latest_values.insert(id, Some(data));
-                    }
-                    LogOperation::PutBatch { items, .. } => {
-                        for (id, data) in items {
-                            latest_values.insert(id, Some(data));
-                        }
-                    }
-                    LogOperation::CompressedPutBatch { data, .. } => {
-                        if let Ok(decompressed) =
-                            prkdb_core::wal::compression::decompress(&data, record.compression)
-                        {
-                            let config = bincode::config::standard();
-                            if let Ok((items, _)) =
-                                bincode::decode_from_slice::<Vec<(Vec<u8>, Vec<u8>)>, _>(
-                                    &decompressed,
-                                    config,
-                                )
-                            {
-                                for (id, item_data) in items {
-                                    latest_values.insert(id, Some(item_data));
-                                }
-                            }
-                        }
-                    }
-                    LogOperation::Delete { id, .. } => {
-                        latest_values.insert(id, None);
-                    }
-                    LogOperation::DeleteBatch { ids, .. } => {
-                        for id in ids {
-                            latest_values.insert(id, None);
-                        }
-                    }
-                    LogOperation::CompressedDeleteBatch { data, .. } => {
-                        if let Ok(decompressed) =
-                            prkdb_core::wal::compression::decompress(&data, record.compression)
-                        {
-                            let config = bincode::config::standard();
-                            if let Ok((ids, _)) =
-                                bincode::decode_from_slice::<Vec<Vec<u8>>, _>(&decompressed, config)
-                            {
-                                for id in ids {
-                                    latest_values.insert(id, None);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Merge WAL results back into main results using cache_misses indices
-            for (idx, key) in &cache_misses {
-                if let Some(value_opt) = latest_values.get(key) {
-                    results[*idx] = value_opt.clone();
-                    // Populate cache for future reads
-                    if let Some(value) = value_opt {
-                        self.inner.cache.put(key.clone(), value.clone()).await;
-                    }
-                }
-            }
-
-            Ok(results)
-        } else {
-            // Index-based approach for small batches (more efficient for < 100 keys)
-            let mut read_futures = Vec::new();
-
-            for key in &keys {
-                let pinned = self.inner.index.pin();
-                if let Some(offset) = pinned.get(key) {
-                    let wal = self.inner.wal.clone();
-                    let offset = *offset;
-                    let key_clone = key.clone();
-
-                    read_futures.push(async move {
-                        match wal.read(offset).await {
-                            Ok(record) => {
-                                let value = match record.operation {
-                                    LogOperation::Put { id, data, .. } if id == key_clone => {
-                                        Some(data)
-                                    }
-                                    LogOperation::PutBatch { items, .. } => items
-                                        .into_iter()
-                                        .find(|(item_id, _)| item_id == &key_clone)
-                                        .map(|(_, data)| data),
-                                    LogOperation::CompressedPutBatch { data, .. } => {
-                                        if let Ok(decompressed) =
-                                            prkdb_core::wal::compression::decompress(
-                                                &data,
-                                                record.compression,
-                                            )
-                                        {
-                                            let config = bincode::config::standard();
-                                            if let Ok((items, _)) = bincode::decode_from_slice::<
-                                                Vec<(Vec<u8>, Vec<u8>)>,
-                                                _,
-                                            >(
-                                                &decompressed, config
-                                            ) {
-                                                items
-                                                    .into_iter()
-                                                    .find(|(item_id, _)| item_id == &key_clone)
-                                                    .map(|(_, data)| data)
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                    _ => None,
-                                };
-                                (key_clone, value)
-                            }
-                            Err(_) => (key_clone, None),
-                        }
-                    });
-                }
-            }
-
-            let all_results = futures::future::join_all(read_futures).await;
-            let mut key_to_value: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
-            for (key, value_opt) in all_results {
-                if let Some(value) = value_opt {
-                    key_to_value.insert(key, value);
-                }
-            }
-
-            Ok(keys
-                .iter()
-                .map(|key| key_to_value.get(key).cloned())
-                .collect())
-        }
+        Ok(values)
     }
 
-    /// Optimized bulk delete using direct WAL batch write
-    ///
-    /// Performance improvement similar to put_batch:
-    /// - Old (accumulator): Individual delete records - slow
-    /// - New (direct WAL): Single batch operation - fast!
+    /// Delete several keys as one frame.
     async fn delete_many(&self, keys: Vec<Vec<u8>>) -> Result<(), StorageError> {
         let _guard = self.inner.transaction_barrier.read().await;
         self.delete_many_impl(keys).await
     }
 
-    async fn outbox_save(&self, id: &str, payload: &[u8]) -> Result<(), StorageError> {
+    async fn event_append(&self, stream: &str, payload: &[u8]) -> Result<EventSeq, StorageError> {
+        self.write_event(None, stream, payload).await
+    }
+
+    async fn put_with_event(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
         self.inner
-            .outbox
-            .pin()
-            .insert(id.to_string(), payload.to_vec());
-        Ok(())
+            .metrics
+            .record_write((key.len() + value.len()) as u64);
+        self.write_event(
+            Some(BatchOp::Put {
+                key: key.to_vec(),
+                value: value.to_vec(),
+            }),
+            stream,
+            payload,
+        )
+        .await
+    }
+
+    async fn delete_with_event(
+        &self,
+        key: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        self.inner.metrics.record_write(key.len() as u64);
+        self.write_event(Some(BatchOp::Delete { key: key.to_vec() }), stream, payload)
+            .await
+    }
+
+    async fn outbox_save(&self, id: &str, payload: &[u8]) -> Result<(), StorageError> {
+        let _guard = self.inner.transaction_barrier.read().await;
+        self.write(vec![BatchOp::OutboxPut {
+            id: id.into(),
+            payload: payload.to_vec(),
+        }])
+        .await
+        .map(|_| ())
     }
 
     async fn outbox_list(&self) -> Result<Vec<(String, Vec<u8>)>, StorageError> {
-        Ok(self
-            .inner
-            .outbox
-            .pin()
-            .iter()
-            // Optimization: Convert to owned types efficiently
-            .map(|(key, value)| (key.to_string(), value.to_vec()))
-            .collect())
+        // Resolve a consistent set of locations without holding publication locks
+        // across I/O. A compaction can move a frame after the snapshot.
+        'snapshot: for _ in 0..=STALE_READ_RETRIES {
+            let locations: Vec<_> = {
+                let _visible = self.inner.publish.read();
+                self.inner
+                    .outbox
+                    .pin()
+                    .iter()
+                    .map(|(id, loc)| (id.clone(), *loc))
+                    .collect()
+            };
+            let mut messages = Vec::with_capacity(locations.len());
+            for (id, loc) in locations {
+                let bytes = match self.inner.wal.read(loc) {
+                    Ok(bytes) => bytes,
+                    Err(WalError::Moved { .. }) => continue 'snapshot,
+                    Err(error) => return Err(wal_err(error)),
+                };
+                let batch = Batch::decode(&bytes).map_err(wal_err)?;
+                let payload = batch
+                    .ops
+                    .into_iter()
+                    .rev()
+                    .find_map(|op| match op {
+                        BatchOp::Event {
+                            idx,
+                            stream,
+                            payload,
+                        } if event_id(loc.lsn, idx, &stream).is_ok_and(|key| key == id) => {
+                            Some(Some(payload))
+                        }
+                        BatchOp::OutboxPut { id: key, payload } if key == id => Some(Some(payload)),
+                        BatchOp::OutboxRemove { id: key } if key == id => Some(None),
+                        _ => None,
+                    })
+                    .flatten();
+                match payload {
+                    Some(payload) => messages.push((id, payload)),
+                    None if self.inner.outbox.pin().get(&id) != Some(&loc) => continue 'snapshot,
+                    None => {
+                        return Err(StorageError::Corruption(format!(
+                            "missing outbox entry at LSN {}",
+                            loc.lsn
+                        )))
+                    }
+                }
+            }
+            return Ok(messages);
+        }
+        Err(StorageError::Corruption(
+            "outbox snapshot locations remained stale".into(),
+        ))
     }
 
     async fn outbox_remove(&self, id: &str) -> Result<(), StorageError> {
-        self.inner.outbox.pin().remove(id);
-        Ok(())
+        let _guard = self.inner.transaction_barrier.read().await;
+        self.write(vec![BatchOp::OutboxRemove { id: id.into() }])
+            .await
+            .map(|_| ())
     }
 
-    /// Scan for records with a specific prefix
-    ///
-    /// Uses **WAL scan** instead of index iteration for 10x performance improvement.
-    ///
-    /// # Performance
-    ///
-    /// - **Throughput**: ~28,000 ops/sec
-    /// - **Efficiency**: Sequential I/O, no random index lookups
+    /// Commit the key and event in one WAL frame and one publication step.
+    async fn put_with_outbox(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        outbox_id: &str,
+        outbox_payload: &[u8],
+    ) -> Result<(), StorageError> {
+        let _guard = self.inner.transaction_barrier.read().await;
+        self.inner
+            .metrics
+            .record_write((key.len() + value.len()) as u64);
+        let ops = vec![
+            BatchOp::Put {
+                key: key.to_vec(),
+                value: value.to_vec(),
+            },
+            BatchOp::OutboxPut {
+                id: outbox_id.to_owned(),
+                payload: outbox_payload.to_vec(),
+            },
+        ];
+        self.write(ops).await.map(|_| ())
+    }
+
+    /// The delete and its event are one frame; see `put_with_outbox`.
+    async fn delete_with_outbox(
+        &self,
+        key: &[u8],
+        outbox_id: &str,
+        outbox_payload: &[u8],
+    ) -> Result<(), StorageError> {
+        let _guard = self.inner.transaction_barrier.read().await;
+        self.inner.metrics.record_write_batch(1, key.len() as u64);
+        let ops = vec![
+            BatchOp::Delete { key: key.to_vec() },
+            BatchOp::OutboxPut {
+                id: outbox_id.to_owned(),
+                payload: outbox_payload.to_vec(),
+            },
+        ];
+        self.write(ops).await.map(|_| ())
+    }
+
+    /// Every live key beginning with `prefix`, sorted by key, from the index.
     async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
-        use std::collections::HashMap;
-
-        // Use WAL scan for direct, sequential access - much faster than index + individual reads
-        let records = self
-            .inner
-            .wal
-            .scan()
-            .await
-            .map_err(|e| StorageError::Internal(format!("Scan error: {}", e)))?;
-
-        // Build map of latest values (later records override earlier ones)
-        // Pre-allocate with reasonable estimate for prefix scan results
-        let mut latest_values: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::with_capacity(256);
-
-        for (_segment_id, record) in records {
-            // Exhaustive on purpose: no `_` arm. The compressed variants were missing here
-            // while `get` handled them, and a wildcard is what let that pass review — a
-            // record type nobody wrote an arm for was silently skipped. With every variant
-            // named, adding a seventh stops compiling until this scan decides what it means.
-            match record.operation {
-                LogOperation::Put { id, data, .. } => {
-                    if id.starts_with(prefix) {
-                        latest_values.insert(id, Some(data));
-                    }
-                }
-                LogOperation::PutBatch { items, .. } => {
-                    for (id, data) in items {
-                        if id.starts_with(prefix) {
-                            latest_values.insert(id, Some(data));
-                        }
-                    }
-                }
-                LogOperation::CompressedPutBatch { data, .. } => {
-                    // Same decompress-then-decode as `get`. `WalConfig::default()` enables
-                    // LZ4, so on a default database *every* batched put lands here.
-                    if let Ok(decompressed) =
-                        prkdb_core::wal::compression::decompress(&data, record.compression)
-                    {
-                        let config = bincode::config::standard();
-                        if let Ok((items, _)) = bincode::decode_from_slice::<
-                            Vec<(Vec<u8>, Vec<u8>)>,
-                            _,
-                        >(&decompressed, config)
-                        {
-                            for (id, item_data) in items {
-                                if id.starts_with(prefix) {
-                                    latest_values.insert(id, Some(item_data));
-                                }
-                            }
-                        }
-                    }
-                }
-                LogOperation::Delete { id, .. } => {
-                    if id.starts_with(prefix) {
-                        latest_values.insert(id, None); // Mark as deleted
-                    }
-                }
-                LogOperation::DeleteBatch { ids, .. } => {
-                    for id in ids {
-                        if id.starts_with(prefix) {
-                            latest_values.insert(id, None);
-                        }
-                    }
-                }
-                LogOperation::CompressedDeleteBatch { data, .. } => {
-                    if let Ok(decompressed) =
-                        prkdb_core::wal::compression::decompress(&data, record.compression)
-                    {
-                        let config = bincode::config::standard();
-                        if let Ok((ids, _)) =
-                            bincode::decode_from_slice::<Vec<Vec<u8>>, _>(&decompressed, config)
-                        {
-                            for id in ids {
-                                if id.starts_with(prefix) {
-                                    latest_values.insert(id, None);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Filter out deleted items and collect results
-        let mut results: Vec<_> = latest_values
-            .into_iter()
-            .filter_map(|(k, v)| v.map(|val| (k, val)))
-            .collect();
-
-        results.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(results)
+        let hits = self.locations_where(|key| key.starts_with(prefix));
+        self.read_all(hits).await
     }
 
+    /// From the in-memory index alone: no WAL read, no value copied.
+    async fn count_prefix(&self, prefix: &[u8]) -> Result<usize, StorageError> {
+        let pinned = self.inner.index.pin();
+        Ok(pinned.keys().filter(|key| key.starts_with(prefix)).count())
+    }
+
+    /// Every change in the log after `offset` (an LSN), one per op, in LSN order. Reads
+    /// acknowledged frames (`Wal::scan_from`), so a Fast-mode write is visible to a
+    /// consumer as soon as it is acknowledged.
+    ///
+    /// # Cursors and compaction (Task 2.15)
+    ///
+    /// - **Cursor 0 means "rebuild from an empty state".** After compaction the stream from
+    ///   0 lacks dropped ops; replayed onto nothing it yields exactly the current state, so
+    ///   it is always served. Applied on top of existing state it is *not* safe: a dropped
+    ///   delete would leave a deleted key behind.
+    /// - A cursor other than 0 below the compaction floor ([`Self::compaction_floor`], the
+    ///   highest LSN of a delete compaction dropped) is refused with
+    ///   [`StorageError::CompactedCursor`]: the stream after it misses that delete. A
+    ///   consumer resynchronising after it must **clear its local state** and replay from
+    ///   0, **or load a snapshot** and resume from the snapshot's offset (at or above the
+    ///   floor); it must never keep its state and continue from 0 or from the floor.
+    /// - A cursor at or above the floor gets a stream that converges: it may lack
+    ///   intermediate overwrites that compaction dropped, never a key's last write or a
+    ///   delete. The floor is checked again after the scan, since a compaction raises it
+    ///   before renaming anything it covers.
+    /// Outbox operations are replicated separately by id and never appear as user keys.
     async fn get_changes_since(&self, offset: u64) -> Result<Vec<Change>, StorageError> {
-        // Use optimized scan_from to avoid scanning entire WAL
-        // We pass offset+1 to start offsets array since scan_from returns >= start_offset
-        let start_offsets: Vec<u64> = vec![offset + 1; self.inner.wal.segment_count()];
-        let records = self
-            .inner
-            .wal
-            .scan_from(&start_offsets)
-            .await
-            .map_err(|e| StorageError::Internal(format!("Scan error: {}", e)))?;
-
-        let mut changes = Vec::new();
-
-        for (_segment_id, record) in records {
-            // scan_from already filters to records >= offset+1, so all are valid
-            match record.operation {
-                LogOperation::Put { id, data, .. } => {
-                    changes.push(Change::Put {
-                        key: id,
-                        value: data,
-                        version: record.offset,
-                    });
-                }
-                LogOperation::PutBatch { items, .. } => {
-                    // Expand batch into individual changes
-                    // Note: All items in batch share the same record offset/version
-                    // This is acceptable for replication as long as order is preserved
-                    for (id, data) in items {
-                        changes.push(Change::Put {
-                            key: id,
-                            value: data,
-                            version: record.offset,
-                        });
-                    }
-                }
-                LogOperation::CompressedPutBatch { data, .. } => {
-                    if let Ok(decompressed) =
-                        prkdb_core::wal::compression::decompress(&data, record.compression)
-                    {
-                        let config = bincode::config::standard();
-                        if let Ok((items, _)) = bincode::decode_from_slice::<
-                            Vec<(Vec<u8>, Vec<u8>)>,
-                            _,
-                        >(&decompressed, config)
-                        {
-                            for (id, data) in items {
-                                changes.push(Change::Put {
-                                    key: id,
-                                    value: data,
-                                    version: record.offset,
-                                });
-                            }
-                        }
-                    }
-                }
-                LogOperation::Delete { id, .. } => {
-                    changes.push(Change::Delete {
-                        key: id,
-                        version: record.offset,
-                    });
-                }
-                LogOperation::DeleteBatch { ids, .. } => {
-                    for id in ids {
-                        changes.push(Change::Delete {
-                            key: id,
-                            version: record.offset,
-                        });
-                    }
-                }
-                LogOperation::CompressedDeleteBatch { data, .. } => {
-                    if let Ok(decompressed) =
-                        prkdb_core::wal::compression::decompress(&data, record.compression)
-                    {
-                        let config = bincode::config::standard();
-                        if let Ok((ids, _)) =
-                            bincode::decode_from_slice::<Vec<Vec<u8>>, _>(&decompressed, config)
-                        {
-                            for id in ids {
-                                changes.push(Change::Delete {
-                                    key: id,
-                                    version: record.offset,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(changes)
+        self.scan_changes(offset).map(|(changes, _)| changes)
     }
 
+    async fn get_changes_checked(
+        &self,
+        cursor: ChangeCursor,
+    ) -> Result<(Vec<Change>, ChangeCursor), StorageError> {
+        let wal = &self.inner.wal;
+        if wal.cursor_diverged(cursor.lsn, cursor.session) {
+            return Err(StorageError::OffsetDiverged {
+                committed: cursor.lsn,
+                reason: format!(
+                    "change cursor from session {} is outside the surviving WAL prefix",
+                    cursor.session
+                ),
+            });
+        }
+        let (changes, lsn) = self.scan_changes(cursor.lsn)?;
+        Ok((
+            changes,
+            ChangeCursor {
+                lsn,
+                session: wal.session(),
+            },
+        ))
+    }
+
+    async fn changes_in_collection_checked(
+        &self,
+        _collection: &str,
+        cursor: ChangeCursor,
+    ) -> Result<(Vec<Change>, ChangeCursor), StorageError> {
+        self.get_changes_checked(cursor).await
+    }
+
+    /// Every live key in `[start, end)`, sorted by key, from the index.
     async fn scan_range(
         &self,
         start: &[u8],
         end: &[u8],
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
-        let mut results = Vec::new();
-
-        // Use pin_owned() to get a Send guard for async iteration
-        let pinned = self.inner.index.pin_owned();
-        for (key, _offset) in pinned.iter() {
-            if key.as_slice() >= start && key.as_slice() < end {
-                let key_clone = key.clone();
-                if let Some(value) = self.get(&key_clone).await? {
-                    results.push((key_clone, value));
-                }
-            }
-        }
-
-        results.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(results)
+        let hits = self.locations_where(|key| key >= start && key < end);
+        self.read_all(hits).await
     }
+
     async fn take_snapshot(
         &self,
         path: PathBuf,
@@ -2732,34 +2056,42 @@ impl StorageAdapter for WalStorageAdapter {
 }
 
 #[cfg(test)]
+#[allow(clippy::let_underscore_must_use, reason = "test scaffolding")]
 mod tests {
     use super::*;
-    use prkdb_types::replication::ReplicationConfig;
     use std::env;
     use std::fs;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
+    /// STO-09: `builder(..).with_cache_capacity(n)` reaches `new_with_config`, which used
+    /// to hard-code 100,000 entries and ignore the knob.
     #[tokio::test(flavor = "multi_thread")]
-    async fn replication_constructor_uses_the_supplied_wal_config() {
-        let dir = tempfile::tempdir().expect("temporary root");
-        let log_dir = dir.path().join("replicated-wal");
-        let config = WalConfig {
-            log_dir: log_dir.clone(),
-            segment_count: 2,
-            ..WalConfig::test_config()
+    async fn new_with_config_honors_cache_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = WalStorageAdapter::builder(dir.path().to_path_buf())
+            .with_cache_capacity(1_600)
+            .build()
+            .unwrap();
+        assert_eq!(adapter.inner.cache.capacity(), 1_600);
+    }
+
+    /// `with_compaction_config` takes `prkdb::storage::CompactionConfig` (Task 2.8c moved
+    /// it out of `prkdb-core`'s compaction module, which Task 2.9 deletes) and keeps it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_builder_keeps_the_compaction_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let wanted = crate::storage::CompactionConfig {
+            min_wal_size_bytes: 1,
+            min_interval: Duration::from_secs(1),
+            min_dead_ratio: 0.25,
+            tombstone_retention_lsns: 9,
+            max_bytes_per_sec: Some(1 << 20),
         };
-        let replication = ReplicationManager::new(ReplicationConfig::test_config())
-            .await
-            .expect("empty replica list needs no network");
-
-        let adapter = WalStorageAdapter::new_with_replication(config, replication)
-            .await
-            .expect("replicated adapter opens");
-
-        assert_eq!(adapter.inner._config.wal.log_dir, log_dir);
-        assert_eq!(adapter.inner._config.wal.segment_count, 2);
-        assert!(log_dir.join("mmap_segment_0").is_dir());
-        assert!(log_dir.join("mmap_segment_1").is_dir());
+        let adapter = WalStorageAdapter::builder(dir.path().to_path_buf())
+            .with_compaction_config(wanted.clone())
+            .build()
+            .unwrap();
+        assert_eq!(adapter.inner.config.compaction, wanted);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2783,6 +2115,29 @@ mod tests {
 
         // Clean up
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Review M2: `count_prefix` counts live keys from the index, deletes included, and
+    /// agrees with a prefix scan.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn count_prefix_counts_live_keys_from_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = WalStorageAdapter::new(WalConfig {
+            log_dir: dir.path().to_path_buf(),
+            ..WalConfig::test_config()
+        })
+        .unwrap();
+        for i in 0..10u8 {
+            adapter.put(&[b'p', i], b"v").await.unwrap();
+        }
+        adapter.put(b"q", b"v").await.unwrap();
+        adapter.delete(&[b'p', 3]).await.unwrap();
+        assert_eq!(adapter.count_prefix(b"p").await.unwrap(), 9);
+        assert_eq!(
+            adapter.count_prefix(b"p").await.unwrap(),
+            adapter.scan_prefix(b"p").await.unwrap().len()
+        );
+        assert_eq!(adapter.count_prefix(b"").await.unwrap(), 10);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2859,10 +2214,7 @@ mod tests {
             let adapter = WalStorageAdapter::new(config.clone()).unwrap();
             adapter.put(b"key1", b"value1").await.unwrap();
             adapter.put(b"key2", b"value2").await.unwrap();
-            // Explicitly flush to ensure persistence
             adapter.flush().await.unwrap();
-            // Wait for background flush (just in case)
-            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
         }
 
         // 2. Reopen and verify
@@ -2900,8 +2252,12 @@ mod tests {
         }
 
         let adapter = WalStorageAdapter::open(config).unwrap();
-        let scanned = adapter.inner.wal.scan().await.unwrap();
-        assert_eq!(scanned.len(), 10, "reopened WAL should expose all records");
+        assert_eq!(
+            adapter.get_changes_since(0).await.unwrap().len(),
+            10,
+            "reopened WAL should expose all records"
+        );
+        assert_eq!(adapter.max_offset(), 10, "one frame per put, LSNs from 1");
 
         for i in 0..10 {
             let key = format!("cycle_key_{}", i);
@@ -2931,8 +2287,11 @@ mod tests {
         }
 
         let adapter = WalStorageAdapter::open(config).unwrap();
-        let scanned = adapter.inner.wal.scan().await.unwrap();
-        assert_eq!(scanned.len(), 10, "reopened WAL should expose all records");
+        assert_eq!(
+            adapter.get_changes_since(0).await.unwrap().len(),
+            10,
+            "reopened WAL should expose all records"
+        );
 
         for i in 0..10 {
             let key = format!("cycle_0_key_{}", i);
@@ -2954,9 +2313,6 @@ mod tests {
 
         // 1. Initial write
         adapter.put(b"key1", b"value1").await.unwrap();
-
-        // Wait for background flush
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
         // 2. Get changes from beginning (offset 0)
         let changes = adapter.get_changes_since(0).await.unwrap();
@@ -2984,9 +2340,6 @@ mod tests {
         adapter.put(b"key2", b"value2").await.unwrap();
         adapter.delete(b"key1").await.unwrap();
 
-        // Wait for background flush
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
         // 4. Get changes since first offset
         let new_changes = adapter.get_changes_since(first_offset).await.unwrap();
         assert_eq!(new_changes.len(), 2);
@@ -3011,34 +2364,21 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_wal_adapter_compaction() {
+    async fn stale_cached_value_is_a_single_miss_then_a_hit() {
         let dir = tempfile::tempdir().unwrap();
-        let config = WalConfig {
-            log_dir: dir.path().to_path_buf(),
-            ..WalConfig::test_config()
-        };
-
-        let adapter = WalStorageAdapter::new(config).unwrap();
-
-        // Write enough data to trigger potential compaction logic
-        // (Note: In this test environment, we rely on the stub implementation,
-        // so we are mainly testing that the integration doesn't panic and the loop runs)
-        for i in 0..100 {
-            adapter
-                .put(
-                    format!("key{}", i).as_bytes(),
-                    format!("value{}", i).as_bytes(),
-                )
-                .await
-                .unwrap();
-        }
-
-        // Wait for background flush and compaction check
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        // Verify data is still readable
-        let val = adapter.get(b"key0").await.unwrap();
-        assert_eq!(val, Some(b"value0".to_vec()));
+        let db = WalStorageAdapter::builder(dir.path().to_owned())
+            .build()
+            .unwrap();
+        db.put(b"k", b"old").await.unwrap();
+        let stale = db.inner.cache.get_borrowed(&b"k"[..]).await.unwrap();
+        db.put(b"k", b"new").await.unwrap();
+        db.inner.cache.put(b"k".to_vec(), stale).await;
+        let before = db.metrics();
+        assert_eq!(db.get(b"k").await.unwrap().unwrap(), b"new");
+        assert_eq!(db.get(b"k").await.unwrap().unwrap(), b"new");
+        let after = db.metrics();
+        assert_eq!(after.cache_misses - before.cache_misses, 1);
+        assert_eq!(after.cache_hits - before.cache_hits, 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3054,10 +2394,7 @@ mod tests {
         // Put a key
         adapter.put(b"cached_key", b"cached_value").await.unwrap();
 
-        // Wait for background flush
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        // First get - should populate cache
+        // First get - served from the cache the put populated
         let val1 = adapter.get(b"cached_key").await.unwrap();
         assert_eq!(val1, Some(b"cached_value".to_vec()));
 
@@ -3065,11 +2402,8 @@ mod tests {
         let val2 = adapter.get(b"cached_key").await.unwrap();
         assert_eq!(val2, Some(b"cached_value".to_vec()));
 
-        // Delete - should invalidate cache
+        // Delete - the index no longer has the key, whatever the cache holds
         adapter.delete(b"cached_key").await.unwrap();
-
-        // Wait for background flush
-        tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Get after delete - should return None
         let val3 = adapter.get(b"cached_key").await.unwrap();
@@ -3095,10 +2429,8 @@ mod tests {
 
         // Test write metrics
         adapter.put(b"key1", b"value1").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
 
         let metrics = adapter.metrics();
-        // The adapter tracks its own metrics - check that write was recorded
         assert!(
             metrics.writes_total >= 1,
             "Expected at least 1 write, got {}",
@@ -3106,12 +2438,9 @@ mod tests {
         );
         assert_eq!(metrics.write_bytes_total, 10); // "key1" (4) + "value1" (6) = 10
 
-        // Test cache HIT on first read (Write-Through Caching)
-        // Since put() populates the cache, the first get() should be a hit
+        // Write-through caching: the put populated the cache, so the first get is a hit.
         let _ = adapter.get(b"key1").await.unwrap();
         let metrics = adapter.metrics();
-        println!("DEBUG Metrics: {:?}", metrics);
-        // Writes populate cache, so this should be a HIT, not a MISS
         assert_eq!(
             metrics.cache_hits, 1,
             "Expected cache hit after put. Metrics: {:?}",
@@ -3125,7 +2454,6 @@ mod tests {
         assert_eq!(metrics.reads_total, 1);
 
         // Test cache hit on second read
-        // ...
         let _ = adapter.get(b"key1").await.unwrap();
         let metrics = adapter.metrics();
         assert_eq!(metrics.cache_hits, 2);
@@ -3138,7 +2466,6 @@ mod tests {
             (b"key3".to_vec(), b"value3".to_vec()),
         ];
         adapter.put_many(items).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
 
         let metrics = adapter.metrics();
         assert_eq!(metrics.write_batches_total, 1);
@@ -3146,17 +2473,9 @@ mod tests {
 
         // Test delete metrics
         adapter.delete(b"key1").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
 
         let metrics = adapter.metrics();
         assert!(metrics.writes_total >= 4); // Delete is also a write
-
-        // Test cache size tracking
-        // Cache size should be updated periodically by the flush loop
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let metrics = adapter.metrics();
-        // Cache size should be tracked (u64 is always >= 0, so we just verify it's accessible)
-        let _ = metrics.cache_size_bytes;
 
         // Test that getting a non-existent key records a cache miss
         let _ = adapter.get(b"nonexistent").await.unwrap();
@@ -3164,6 +2483,13 @@ mod tests {
         assert_eq!(metrics.cache_misses, 1); // One miss for non-existent key
     }
 
+    /// The first segment file of `dir`'s log.
+    fn first_segment(dir: &Path) -> PathBuf {
+        dir.join(prkdb_core::wal::segment::segment_file_name(1))
+    }
+
+    /// A torn tail (a crash mid-write) is truncated at open: the database opens, the key
+    /// before the tear is readable, the torn record is gone, and writes continue.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_wal_adapter_auto_recovery_on_startup() {
         let dir = tempfile::tempdir().unwrap();
@@ -3172,58 +2498,24 @@ mod tests {
             ..WalConfig::test_config()
         };
 
-        // 1. Create and write data
         {
             let adapter = WalStorageAdapter::new(config.clone()).unwrap();
             adapter.put(b"key1", b"value1").await.unwrap();
-            adapter.put(b"key2", b"value2").await.unwrap(); // Write more data
-                                                            // Wait for flush
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            adapter.put(b"key2", b"value2").await.unwrap();
         }
 
-        // 2. Corrupt the file manually (corrupt key2's record)
-        let mut corrupted = false;
-        for entry in std::fs::read_dir(dir.path()).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            if path.is_dir()
-                && path
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("mmap_segment_")
-            {
-                for seg_entry in std::fs::read_dir(path).unwrap() {
-                    let seg_entry = seg_entry.unwrap();
-                    let seg_path = seg_entry.path();
-                    if seg_path.extension().is_some_and(|ext| ext == "log") {
-                        use std::io::{Read, Seek, Write};
-                        let mut file = std::fs::OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .open(seg_path)
-                            .unwrap();
-                        let mut buf = Vec::new();
-                        file.read_to_end(&mut buf).unwrap();
+        // Tear the last frame: cut the file a few bytes short of its end.
+        let segment = first_segment(dir.path());
+        let len = fs::metadata(&segment).unwrap().len();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&segment)
+            .unwrap()
+            .set_len(len - 3)
+            .unwrap();
 
-                        // Find "value2" and corrupt it
-                        if let Some(pos) = buf.windows(6).position(|w| w == b"value2") {
-                            file.seek(std::io::SeekFrom::Start(pos as u64)).unwrap();
-                            file.write_all(b"corrup").unwrap();
-                            corrupted = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        assert!(corrupted, "Failed to find and corrupt data");
-
-        // 3. Open - should succeed but truncate corrupted record
         let adapter =
-            WalStorageAdapter::open(config).expect("Open should succeed with auto-recovery");
-
-        // 4. Verify key1 exists, key2 is gone
+            WalStorageAdapter::open(config).expect("a torn tail must be truncated, not refused");
         assert_eq!(
             adapter.get(b"key1").await.unwrap(),
             Some(b"value1".to_vec())
@@ -3231,74 +2523,70 @@ mod tests {
         assert_eq!(
             adapter.get(b"key2").await.unwrap(),
             None,
-            "Corrupted record should be truncated"
+            "the torn record must be truncated, not half-read"
+        );
+        adapter.put(b"key3", b"value3").await.unwrap();
+        assert_eq!(
+            adapter.get(b"key3").await.unwrap(),
+            Some(b"value3".to_vec())
         );
     }
 
+    /// Corruption in a sealed segment is found by the health check on a running database,
+    /// and refuses the next open by name rather than silently truncating the log there.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_wal_adapter_runtime_corruption_detection() {
         let dir = tempfile::tempdir().unwrap();
         let config = WalConfig {
             log_dir: dir.path().to_path_buf(),
+            segment_bytes: 4096,
             ..WalConfig::test_config()
         };
 
         let adapter = WalStorageAdapter::new(config.clone()).unwrap();
-        adapter.put(b"key1", b"value1").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        // 2. Corrupt the file manually WHILE OPEN
-        let mut corrupted = false;
-        for entry in std::fs::read_dir(dir.path()).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            if path.is_dir()
-                && path
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("mmap_segment_")
-            {
-                for seg_entry in std::fs::read_dir(path).unwrap() {
-                    let seg_entry = seg_entry.unwrap();
-                    let seg_path = seg_entry.path();
-                    if seg_path.extension().is_some_and(|ext| ext == "log") {
-                        use std::io::{Read, Seek, Write};
-                        let mut file = std::fs::OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .open(seg_path)
-                            .unwrap();
-                        let mut buf = Vec::new();
-                        file.read_to_end(&mut buf).unwrap();
-
-                        if let Some(pos) = buf.windows(6).position(|w| w == b"value1") {
-                            file.seek(std::io::SeekFrom::Start(pos as u64)).unwrap();
-                            file.write_all(b"corrup").unwrap();
-                            file.sync_all().unwrap(); // Ensure written to disk
-                            corrupted = true;
-                        }
-                    }
-                }
-            }
+        for i in 0..100u32 {
+            adapter
+                .put(format!("key{i}").as_bytes(), &[7u8; 64])
+                .await
+                .unwrap();
         }
-        assert!(corrupted, "Failed to corrupt data");
+        assert!(
+            adapter.inner.wal.segments().len() >= 2,
+            "the first segment must be sealed for this test to mean anything"
+        );
+        adapter.recovery().check_health().await.expect("healthy");
 
-        // 3. Check health - should detect corruption
-        // Note: mmap updates might take a moment or require OS sync, but usually immediate for local files
-        let result = adapter.recovery().check_health().await;
-
-        match result {
-            Ok(_) => panic!("Health check should fail due to corruption"),
-            Err(e) => {
-                let msg = e.to_string();
-                assert!(
-                    msg.contains("Checksum mismatch") || msg.contains("Corruption"),
-                    "Unexpected error: {}",
-                    msg
-                );
-            }
+        // Corrupt a frame body in the first (sealed) segment WHILE OPEN.
+        let segment = first_segment(dir.path());
+        {
+            use std::io::{Seek, Write};
+            let mut file = fs::OpenOptions::new().write(true).open(&segment).unwrap();
+            file.seek(std::io::SeekFrom::Start(
+                prkdb_core::wal::segment::SEGMENT_HEADER_LEN + 40,
+            ))
+            .unwrap();
+            file.write_all(&[0xAB; 8]).unwrap();
+            file.sync_all().unwrap();
         }
+
+        let error = adapter
+            .recovery()
+            .check_health()
+            .await
+            .expect_err("the health check must find the corruption");
+        assert!(
+            matches!(error, StorageError::Corruption(ref m) if m.contains("00000000000000000001.wal")),
+            "the health check must name the file: {error}"
+        );
+        drop(adapter);
+
+        let error = WalStorageAdapter::open(config)
+            .err()
+            .expect("a corrupt sealed segment must refuse the open");
+        assert!(
+            error.to_string().contains("00000000000000000001.wal"),
+            "the open error must name the file: {error}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3318,20 +2606,53 @@ mod tests {
             adapter.put(&key, &value).await.unwrap();
         }
 
-        // Wait for background tasks (if any)
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        // Check metrics - cache size should be limited (approx 5)
-        // Note: LruCache might not be strictly hard-limited immediately depending on implementation,
-        // but let's verify we can use the adapter and config is set.
         let _metrics = adapter.metrics();
 
         // Verify we can read back
         let val = adapter.get(b"key9").await.unwrap();
         assert_eq!(val, Some(b"value9".to_vec()));
+        let val = adapter.get(b"key0").await.unwrap();
+        assert_eq!(
+            val,
+            Some(b"value0".to_vec()),
+            "an evicted key reads from the WAL"
+        );
+    }
 
-        // Verify earlier keys might be evicted (optional, depends on LRU behavior)
-        // For now, just ensuring builder works and adapter is functional is enough.
+    /// put_with_outbox / delete_with_outbox are one frame: the key and its event are
+    /// published together, and neither call falls back to the trait's "not supported".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outbox_writes_are_one_frame_with_their_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WalStorageAdapter::new(WalConfig {
+            log_dir: dir.path().to_path_buf(),
+            ..WalConfig::test_config()
+        })
+        .unwrap();
+        let before = db.inner.wal.next_lsn();
+        db.put_with_outbox(b"k", b"v", "users:0:1", b"put-event")
+            .await
+            .expect("implemented, not the trait default");
+        assert_eq!(
+            db.inner.wal.next_lsn(),
+            before + 1,
+            "data and event must be one frame"
+        );
+        assert_eq!(db.get(b"k").await.unwrap().as_deref(), Some(&b"v"[..]));
+        db.delete_with_outbox(b"k", "users:0:2", b"delete-event")
+            .await
+            .unwrap();
+        assert_eq!(db.inner.wal.next_lsn(), before + 2);
+        assert_eq!(db.get(b"k").await.unwrap(), None);
+        let mut outbox = db.outbox_list().await.unwrap();
+        outbox.sort();
+        assert_eq!(
+            outbox,
+            vec![
+                ("users:0:1".to_string(), b"put-event".to_vec()),
+                ("users:0:2".to_string(), b"delete-event".to_vec()),
+            ]
+        );
     }
 
     // ------------------------------------------------------------------------------
@@ -3339,111 +2660,59 @@ mod tests {
     //
     // Every test below observes the write path from the *caller's* side, because that is
     // where the defect lived: a queued write is a promise, and the failure mode was that
-    // nothing kept it and nothing said so. The property is liveness — "the write is
-    // eventually published" — which has no non-temporal observation, so each of these
-    // bounds the wait and asserts the caller was answered rather than left hanging.
-    //
-    // Every one of them hung indefinitely before this work.
+    // nothing kept it and nothing said so. Writer faults (panic, stall, failed append) are
+    // injected where a real disk fault reaches the log: `fault_injection::FaultInjectingVfs`.
     // ------------------------------------------------------------------------------
 
-    /// Dropping the last handle publishes what is still queued.
-    ///
-    /// `WalStorageAdapter::drop` flushes the accumulator when the handle being dropped is
-    /// the last one. Deleting that body entirely left the suite green, because every other
-    /// test awaits its writes — `put_many` returns only once the write is published, so by
-    /// the time anything is dropped the accumulator is empty and the flush has nothing to
-    /// do.
-    ///
-    /// A write that is still queued is the case the flush exists for. Without it the
-    /// accumulator is dropped with the write inside, `PendingWrite`'s drop guard answers
-    /// the caller with an error, and a write that would have landed is lost at shutdown.
-    ///
-    /// `enqueue_write` rather than `put_many`, deliberately: it hands back the receiver
-    /// without holding the adapter, so the drop below is genuinely the last handle. A
-    /// spawned `put_many` would keep a clone alive and the guard would take the early
-    /// return instead.
+    /// Dropping the last handle closes the log durably: the `Wal` drains its queue,
+    /// syncs, and joins its writer, so everything written before the drop is there on
+    /// reopen, including in `Fast` mode, where nothing else would have synced it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn dropping_the_last_handle_publishes_what_is_still_queued() {
-        let dir = liveness_dir("drop_flushes");
-
-        let rx = {
-            let adapter = WalStorageAdapter::new(WalConfig {
-                log_dir: dir.clone(),
-                ..WalConfig::test_config()
-            })
-            .expect("adapter opens");
-
-            // Stop both writer tasks so the write stays in the accumulator for the drop
-            // to find. The stall fault cannot be used here: it is checked at the top of
-            // `flush_accumulator_inner`, which the drop flush calls too, so an armed stall
-            // would skip the very thing under test. Clearing it just before the drop
-            // instead lets the ordinary flush loop publish the write and the test stops
-            // depending on the drop at all — which is exactly how the first version of
-            // this test passed against `!= with ==`.
-            //
-            // The supervisor goes first: it watches the flush loop's JoinHandle, and would
-            // read the abort as the writer exiting and discharge the queued write itself.
-            {
-                let tasks = adapter.inner.writer.get().expect("the writer was spawned");
-                tasks.supervisor.abort();
-                tasks.flush_loop.abort();
-            }
-
-            let rx = adapter
-                .enqueue_write(LogRecord::new(LogOperation::Put {
-                    collection: String::new(),
-                    id: b"queued".to_vec(),
-                    data: b"value".to_vec(),
-                }))
-                .await
-                .expect("the write is accepted");
-
-            assert!(
-                adapter.inner.progress.queue_depth() > 0,
-                "the write must still be queued when the handle drops, or the drop flush \
-                 has nothing to publish and this test proves nothing"
-            );
-
-            rx
-            // adapter dropped here: the last handle, so the flush runs
+    async fn dropping_the_last_handle_closes_the_log_durably() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = WalConfig {
+            log_dir: dir.path().to_path_buf(),
+            sync_mode: SyncMode::Fast,
+            sync_interval_ms: 3_600_000, // only the close can sync
+            ..WalConfig::test_config()
         };
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = (0..100)
+            .map(|i| (format!("k{i}").into_bytes(), format!("v{i}").into_bytes()))
+            .collect();
 
-        let outcome = tokio::time::timeout(Duration::from_secs(20), rx)
-            .await
-            .expect("the drop flush must answer the queued write, not leave it hanging")
-            .expect("the sender must not be dropped without sending");
+        {
+            let adapter = WalStorageAdapter::new(config.clone()).expect("adapter opens");
+            adapter.put_many(pairs.clone()).await.expect("written");
+            assert!(
+                adapter.durable_lsn() < adapter.max_offset(),
+                "nothing may have synced the write yet, or the close proves nothing"
+            );
+            // Dropped here: the last handle, so the log closes.
+        }
 
-        assert!(
-            outcome.is_ok(),
-            "a write still queued when the last handle dropped must be published by the \
-             drop flush; instead the caller was told: {outcome:?}"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
+        let adapter = WalStorageAdapter::open(config).expect("reopen");
+        for (k, v) in &pairs {
+            assert_eq!(adapter.get(k).await.unwrap().as_ref(), Some(v));
+        }
     }
 
-    /// A batch write reports the bytes it wrote, and `flush` publishes what is queued.
-    ///
-    /// Two more survivors, both in the same shape as the read-side ones: a number reported
-    /// to somebody outside the process, and a method whose whole body could be replaced
-    /// with `Ok(())`.
+    /// A batch write reports the bytes it wrote, and `flush` syncs what was acknowledged.
     ///
     /// `put_many` sums `key.len() + value.len()` across the batch for the write-bytes
     /// counter; `*` there turns a sum into a product and inflates the figure an operator
     /// sizes disks from. The lengths below are chosen so the two cannot coincide.
     ///
-    /// `flush` returning a bare `Ok(())` is the more serious of the pair. Its job is to
-    /// publish whatever is still in the accumulator and push the WAL to disk, and every
-    /// existing test that calls it has already awaited its writes — so there is nothing
-    /// pending, and a `flush` that does nothing is indistinguishable from one that works.
-    /// A write still queued is the case it exists for, and a `flush` that reports success
-    /// without publishing it is this repository's recurring defect once more: work
-    /// claimed, not done.
+    /// `flush` returning a bare `Ok(())` is the more serious of the pair: in `Fast` mode it
+    /// is the only thing that makes an acknowledged write survive a power cut before the
+    /// periodic sync. Asserted through the durable watermark, with the periodic sync pushed
+    /// out of reach so that nothing but the flush can move it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_batch_reports_its_bytes_and_flush_publishes_what_is_queued() {
-        let dir = liveness_dir("batch_bytes_and_flush");
+    async fn a_batch_reports_its_bytes_and_flush_syncs_what_is_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
         let adapter = WalStorageAdapter::new(WalConfig {
-            log_dir: dir.clone(),
+            log_dir: dir.path().to_path_buf(),
+            sync_mode: SyncMode::Fast,
+            sync_interval_ms: 3_600_000,
             ..WalConfig::test_config()
         })
         .expect("adapter opens");
@@ -3463,101 +2732,46 @@ mod tests {
             "a batch must report the bytes it wrote, not the product of the lengths"
         );
 
-        // Now a write the flush has to find. The writer tasks are stopped so nothing else
-        // can publish it — supervisor first, or it reads the flush loop's abort as the
-        // writer exiting and discharges the write itself.
-        {
-            let tasks = adapter.inner.writer.get().expect("the writer was spawned");
-            tasks.supervisor.abort();
-            tasks.flush_loop.abort();
-        }
-
-        let rx = adapter
-            .enqueue_write(LogRecord::new(LogOperation::Put {
-                collection: String::new(),
-                id: b"queued".to_vec(),
-                data: b"value".to_vec(),
-            }))
-            .await
-            .expect("the write is accepted");
+        let applied = adapter.inner.applied_lsn.load(Ordering::Acquire);
         assert!(
-            adapter.inner.progress.queue_depth() > 0,
-            "the write must be queued before the flush, or flush has nothing to publish"
+            adapter.inner.wal.durable_lsn() < applied,
+            "the write must not be durable yet, or flush has nothing to do"
         );
 
-        // Through the trait, deliberately. `adapter.flush()` resolves to the inherent
-        // `WalStorageAdapter::flush`; the `StorageAdapter` impl is a separate function that
-        // delegates to it, and it is that delegation a caller holding a `dyn StorageAdapter`
-        // actually goes through. Calling the inherent method leaves the impl untested — the
-        // first version of this test did exactly that and passed against `flush -> Ok(())`.
+        // Through the trait, deliberately: a caller holding a `dyn StorageAdapter` goes
+        // through the impl, which is a separate function that delegates.
         StorageAdapter::flush(&adapter)
             .await
             .expect("flush succeeds");
 
-        let outcome = tokio::time::timeout(Duration::from_secs(5), rx)
-            .await
-            .expect("flush must publish the queued write, not leave it waiting")
-            .expect("the sender must not be dropped without sending");
-        assert!(
-            outcome.is_ok(),
-            "flush reported success while the queued write went unpublished: {outcome:?}"
+        assert_eq!(
+            adapter.inner.wal.durable_lsn(),
+            applied,
+            "flush reported success without syncing what was acknowledged"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A batch of interleaved puts and deletes applies in the order it was queued.
-    ///
-    /// `publish_batch` coalesces a batch into as few WAL records as it can: consecutive
-    /// puts become one `PutBatch`, consecutive deletes one `DeleteBatch`. Switching between
-    /// them has to flush whatever has accumulated first, or the records come out in an
-    /// order the caller never asked for. Three mutants survived on those flushes — the one
-    /// in the put arm, the one in the delete arm, and the one that emits the trailing
-    /// deletes at the end — because every existing test writes puts only, and with no
-    /// deletes to interleave the flushes never fire.
-    ///
-    /// The last is the worst of the three: with the trailing flush inverted, a batch that
-    /// *ends* in a delete never emits its `DeleteBatch` at all, so the delete is silently
-    /// dropped and the key stays readable. A delete that reports success and does not
-    /// delete is the same class of defect as a write that reports success and does not
-    /// land.
-    ///
-    /// Queued through the accumulator with the writer stopped, so the whole sequence
-    /// reaches `publish_batch` as one batch — separate `put`/`delete` calls would each be
-    /// published on their own and never exercise the coalescing at all.
+    /// A batch of interleaved puts and deletes is one frame, applied in op order by the
+    /// commit hook: the last op for a key decides it, both live and after a reopen.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_mixed_batch_applies_its_puts_and_deletes_in_order() {
-        let dir = liveness_dir("mixed_batch");
-        let adapter = WalStorageAdapter::new(WalConfig {
-            log_dir: dir.clone(),
+        let dir = tempfile::tempdir().unwrap();
+        let config = WalConfig {
+            log_dir: dir.path().to_path_buf(),
             ..WalConfig::test_config()
-        })
-        .expect("adapter opens");
-
-        {
-            let tasks = adapter.inner.writer.get().expect("the writer was spawned");
-            tasks.supervisor.abort();
-            tasks.flush_loop.abort();
-        }
-
-        let put = |id: &[u8], data: &[u8]| {
-            LogRecord::new(LogOperation::Put {
-                collection: String::new(),
-                id: id.to_vec(),
-                data: data.to_vec(),
-            })
         };
-        let delete = |id: &[u8]| {
-            LogRecord::new(LogOperation::Delete {
-                collection: String::new(),
-                id: id.to_vec(),
-            })
+        let adapter = WalStorageAdapter::new(config.clone()).expect("adapter opens");
+
+        let put = |key: &[u8], value: &[u8]| BatchOp::Put {
+            key: key.to_vec(),
+            value: value.to_vec(),
         };
+        let delete = |key: &[u8]| BatchOp::Delete { key: key.to_vec() };
 
         // `survivor` ends on a put, `casualty` ends on a delete: between them they cover
-        // switching in both directions and the trailing flush.
-        let receivers = adapter
-            .enqueue_writes(vec![
+        // switching in both directions and a trailing delete.
+        adapter
+            .write(vec![
                 put(b"survivor", b"first"),
                 put(b"casualty", b"doomed"),
                 delete(b"survivor"),
@@ -3565,207 +2779,80 @@ mod tests {
                 delete(b"casualty"),
             ])
             .await
-            .expect("the batch is accepted");
+            .expect("the batch commits");
+        assert_eq!(adapter.max_offset(), 1, "the whole batch is one frame");
 
-        StorageAdapter::flush(&adapter)
-            .await
-            .expect("flush publishes the batch");
-
-        for rx in receivers {
-            tokio::time::timeout(Duration::from_secs(5), rx)
-                .await
-                .expect("every queued write must be answered")
-                .expect("the sender must not be dropped without sending")
-                .expect("each write in the batch must succeed");
+        // Live, then reopened (one open at a time: the directory is locked, STO-10).
+        let mut adapter = Some(adapter);
+        for reopen in [false, true] {
+            if reopen {
+                drop(adapter.take());
+                adapter = Some(WalStorageAdapter::open(config.clone()).unwrap());
+            }
+            let adapter = adapter.as_ref().unwrap();
+            assert_eq!(
+                adapter.get(b"survivor").await.expect("read survivor"),
+                Some(b"second".to_vec()),
+                "the last write for this key was a put; a delete applied after it means \
+                 the batch was reordered"
+            );
+            assert_eq!(
+                adapter.get(b"casualty").await.expect("read casualty"),
+                None,
+                "the last write for this key was a delete, the final op in the batch"
+            );
         }
-
-        assert_eq!(
-            adapter.get(b"survivor").await.expect("read survivor"),
-            Some(b"second".to_vec()),
-            "the last write for this key was a put; a delete applied after it means the \
-             batch was reordered"
-        );
-        assert_eq!(
-            adapter.get(b"casualty").await.expect("read casualty"),
-            None,
-            "the last write for this key was a delete, and it was the final record in the \
-             batch; the key surviving means the trailing deletes were never emitted"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn queued_puts_and_deletes_keep_their_collection_names() {
-        let dir = tempfile::tempdir().expect("temporary WAL directory");
-        let adapter = WalStorageAdapter::new(WalConfig {
-            log_dir: dir.path().to_path_buf(),
-            ..WalConfig::test_config()
-        })
-        .expect("adapter opens");
-
-        {
-            let tasks = adapter.inner.writer.get().expect("the writer was spawned");
-            tasks.supervisor.abort();
-            tasks.flush_loop.abort();
-        }
-
-        let (put, _put_rx) = PendingWrite::new(LogRecord::new(LogOperation::Put {
-            collection: "orders".to_string(),
-            id: b"order-1".to_vec(),
-            data: b"open".to_vec(),
-        }));
-        let (delete, _delete_rx) = PendingWrite::new(LogRecord::new(LogOperation::Delete {
-            collection: "archive".to_string(),
-            id: b"old-1".to_vec(),
-        }));
-
-        assert_eq!(
-            WalStorageAdapter::publish_batch(&adapter.inner, vec![put, delete]).await,
-            2
-        );
-
-        let records = adapter.inner.wal.scan().await.expect("scan published WAL");
-        let mut routed = records
-            .into_iter()
-            .map(|(_, record)| match record.operation {
-                LogOperation::PutBatch { collection, .. } => ("put", collection),
-                LogOperation::DeleteBatch { collection, .. } => ("delete", collection),
-                operation => panic!("unexpected published operation: {operation:?}"),
-            })
-            .collect::<Vec<_>>();
-        routed.sort();
-
-        assert_eq!(
-            routed,
-            vec![
-                ("delete", "archive".to_string()),
-                ("put", "orders".to_string()),
-            ]
-        );
-    }
-
-    /// With no writer, a write is refused rather than queued forever.
+    /// Once the log is closed, a write is refused definitely: `WalError::Closed` means
+    /// nothing was queued, so the caller must be told to retry (`WriteAbandoned`), not
+    /// that the write may still land.
     ///
-    /// `refuse_if_failed` already declines writes once the writer has *exited*, on the
-    /// grounds that there is provably nobody left to drain the queue. A writer that never
-    /// *started* is the same fact arriving earlier, and it was not covered.
-    ///
-    /// Not reachable by configuration — every constructor calls `spawn_writer` before
-    /// handing the adapter back — but reachable by defect, and cargo-mutants showed what
-    /// it costs: deleting `spawn_writer` left every write in the suite waiting out its
-    /// full client bound, so the mutation run hit its 600s ceiling having reported
-    /// nothing. A hang that expensive is not detection, it is a lost run.
-    ///
-    /// The bound below is the assertion. Six seconds is comfortably under the client bound
-    /// this adapter would otherwise wait, so a refusal that is merely *slower* fails here
-    /// too.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_write_is_refused_when_no_writer_was_started() {
-        let dir = liveness_dir("no_writer");
-        fault_injection::never_start_writer_at(&dir);
-
-        let adapter = WalStorageAdapter::new(WalConfig {
-            log_dir: dir.clone(),
-            ..WalConfig::test_config()
-        })
-        .expect("the adapter still opens; only its writer is missing");
-
-        let refused = tokio::time::timeout(
-            Duration::from_secs(6),
-            adapter.put_many(vec![(b"k".to_vec(), b"v".to_vec())]),
-        )
-        .await
-        .expect("a write with no writer must be refused promptly, not left to wait out its bound");
-
-        let error = refused.expect_err("a write nothing can publish must not report success");
+    /// The adapter has no `close` of its own before Task 2.9 (dropping the last handle is
+    /// the close), so this pins the mapping every write path goes through.
+    #[test]
+    fn a_write_after_close_is_refused() {
+        let error = wal_err(WalError::Closed);
         assert!(
             error.is_write_abandoned(),
-            "the refusal must be definite: nothing was appended and nothing ever will be, \
-             so a caller told 'not confirmed' would wrongly believe it might still land; \
-             got: {error}"
+            "a closed log queued nothing, so the refusal must be definite; got: {error}"
         );
 
-        fault_injection::clear_never_start_writer(&dir);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A direct `put` is counted, and counted somewhere the watchdog does not look.
-    ///
-    /// `put` and `delete` append straight to the log: durable by the time the call
-    /// returns, never queued, nothing waiting on a writer. Until now the write-path
-    /// accounting only saw the accumulator, so a deployment whose traffic is single puts
-    /// reported zero publishes forever and was indistinguishable from an idle one — and
-    /// the Prometheus export inherited that.
-    ///
-    /// The fix has to be a *separate* counter, which is the half worth testing. The stall
-    /// detector decides a writer is stuck by asking whether `publishes_total` moved
-    /// between two observations. Had these writes been added there, a genuinely stalled
-    /// writer would look busy for as long as any `put` traffic continued, and the detector
-    /// would go quiet exactly when it is needed. So this asserts both that the direct
-    /// count moves and that the publish count does not.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_direct_write_is_counted_without_disturbing_the_stall_detector() {
-        let dir = liveness_dir("direct_appends");
-        let adapter = WalStorageAdapter::new(WalConfig {
-            log_dir: dir.clone(),
-            ..WalConfig::test_config()
-        })
-        .expect("adapter opens");
-
-        let before = adapter.write_path_health();
-        assert_eq!(before.direct_appends_total, 0, "nothing written yet");
-        assert_eq!(before.publishes_total, 0, "nothing published yet");
-
-        adapter.put(b"k", b"v").await.expect("write");
-        adapter.delete(b"k").await.expect("delete");
-
-        let after = adapter.write_path_health();
-        assert_eq!(
-            after.direct_appends_total, 2,
-            "a put and a delete both append directly and must both be counted; leaving \
-             them out makes a put-only workload look like an idle database"
-        );
-        assert_eq!(
-            after.publishes_total, before.publishes_total,
-            "direct appends must not move the publish count — that number is what the \
-             stall detector compares between observations, and a second source feeding it \
-             means a stalled writer never looks stalled while other traffic continues"
-        );
-        assert_eq!(
-            after.queue_depth, 0,
-            "these writes were durable before the call returned, so nothing is queued"
+        let queued = queued_wal_err(WalError::Closed);
+        assert!(
+            queued.is_write_unconfirmed(),
+            "a request the writer already owned may have been written before the writer \
+             stopped, so its outcome is unknown, not abandoned; got: {queued}"
         );
         assert!(
-            after.healthy,
-            "a database that just wrote must not read as unhealthy"
+            queued_wal_err(WalError::Poisoned("x".to_string()))
+                .to_string()
+                .contains("reopen the database"),
+            "other errors after queueing map as before"
         );
 
-        let _ = fs::remove_dir_all(&dir);
+        let poisoned = wal_err(WalError::Poisoned("injected".to_string()));
+        assert!(
+            poisoned.to_string().contains("reopen the database"),
+            "a poisoned log must tell the operator what clears it; got: {poisoned}"
+        );
     }
 
     /// A stale index entry must not hand back another key's value.
     ///
-    /// `get` resolves a key to an offset through the index, reads whatever record is at
-    /// that offset, and only then checks that the record's own id matches the key it was
-    /// asked for. The nightly sweep replaced that check with `true` and nothing noticed:
-    /// in every other test the index is correct, so the check is redundant and its removal
-    /// changes no answer.
-    ///
-    /// It is not redundant in the case it exists for. An index entry pointing at the wrong
-    /// record — stale after compaction, or corrupted — turns `get(alpha)` into beta's
-    /// value returned as alpha's. That is the silent wrong answer this file's whole
-    /// premise is about, and without the id check the key is decoration: the read returns
-    /// whatever the index happened to point at.
+    /// `get` resolves a key to a frame through the index, decodes that frame, and returns
+    /// only the op for the key it was asked for. An index entry pointing at the wrong
+    /// frame — stale after compaction, or corrupted — must read as absent, not as the
+    /// other key's value.
     ///
     /// Poking the index directly is the point rather than a shortcut. The guard's whole
     /// job is to be right when the index is wrong, and no amount of ordinary writing makes
     /// the index wrong.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stale_index_entry_does_not_return_another_keys_value() {
-        let dir = liveness_dir("stale_index");
+        let dir = tempfile::tempdir().unwrap();
         let adapter = WalStorageAdapter::new(WalConfig {
-            log_dir: dir.clone(),
+            log_dir: dir.path().to_path_buf(),
             ..WalConfig::test_config()
         })
         .expect("adapter opens");
@@ -3786,8 +2873,8 @@ mod tests {
              below would pass for the wrong reason"
         );
 
-        // Point `alpha` at `beta`'s record. This is what a stale entry looks like.
-        let beta_offset = {
+        // Point `alpha` at `beta`'s frame. This is what a stale entry looks like.
+        let beta_loc = {
             let pinned = adapter.inner.index.pin();
             *pinned.get(&b"beta".to_vec()).expect("beta is indexed")
         };
@@ -3795,7 +2882,7 @@ mod tests {
             .inner
             .index
             .pin()
-            .insert(b"alpha".to_vec(), beta_offset);
+            .insert(b"alpha".to_vec(), beta_loc);
 
         // The cache would answer from the earlier read and never reach the WAL.
         adapter.inner.cache.clear().await;
@@ -3806,12 +2893,8 @@ mod tests {
                 .await
                 .expect("read alpha through the stale entry"),
             None,
-            "a record whose id is not the requested key must not be returned as that \
-             key's value; without the id check this is beta's value answering a read for \
-             alpha"
+            "a frame without an op for the requested key must not answer for that key"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A config whose stall bound is short enough to observe inside a test.
@@ -3819,6 +2902,10 @@ mod tests {
     /// `max_flush_ms` is the knob the bounds derive from, so setting it here is the same
     /// lever an operator has — the test is not reaching past the mechanism to a private
     /// constant.
+    ///
+    /// The WAL declares a stall after `max(1s, 100 × sync_interval_ms)` with requests
+    /// queued and no batch completed; `test_config`'s 10 ms interval makes that 1 s. The
+    /// client bound is `128 × max_flush_ms` (`LivenessBounds`).
     fn liveness_config(dir: &Path, max_flush_ms: u64, max_pending: usize) -> StorageConfig {
         StorageConfig {
             wal: WalConfig {
@@ -3828,10 +2915,6 @@ mod tests {
             batching: AdaptiveBatchConfig {
                 max_flush_ms,
                 max_pending,
-                // The accumulator clamps `max_pending` up to `max_batch_size`, since a
-                // ceiling below the batch size would make a full batch unreachable. Tests
-                // that want a small queue must therefore say so on both, or the requested
-                // ceiling is silently replaced by the 10K default.
                 min_batch_size: 1,
                 max_batch_size: max_pending,
                 ..AdaptiveBatchConfig::default()
@@ -3840,14 +2923,96 @@ mod tests {
         }
     }
 
-    fn liveness_dir(name: &str) -> PathBuf {
-        let dir = env::temp_dir().join(format!("prkdb_liveness_{name}"));
-        let _ = fs::remove_dir_all(&dir);
-        dir
+    /// A healthy adapter under tight bounds must not be reported as stalled. A detector
+    /// that fires on everything would make the database unusable.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_working_writer_is_never_reported_as_stalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = Arc::new(
+            WalStorageAdapter::new_with_config(liveness_config(dir.path(), 25, 65_536))
+                .expect("adapter opens"),
+        );
+
+        // Continuous writes for longer than the WAL's 1s stall bound, observed while they
+        // are in flight: the metrics are sampled every 10ms, so a stall reported at any
+        // point would be counted in `writer_stalls_total`.
+        let writer = {
+            let adapter = adapter.clone();
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let mut written = 0u64;
+                while started.elapsed() < Duration::from_millis(1_500) {
+                    adapter
+                        .put(format!("k{written}").as_bytes(), b"v")
+                        .await
+                        .expect("an ordinary write must succeed");
+                    written += 1;
+                }
+                written
+            })
+        };
+        while !writer.is_finished() {
+            let metrics = adapter.metrics();
+            assert!(
+                metrics.writer_healthy,
+                "a busy writer reported as unhealthy"
+            );
+            assert_eq!(
+                metrics.writer_stalls_total, 0,
+                "a busy writer reported as stalled"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let written = writer.await.expect("the writer task must not panic");
+
+        let health = adapter.write_path_health();
+        assert!(health.healthy, "healthy writer reported as {health:?}");
+        assert_eq!(health.queue_depth, 0);
+        assert_eq!(health.publishes_total, written);
+        assert!(health.last_publish_age_ms.is_some());
+        let metrics = adapter.metrics();
+        assert_eq!(metrics.writer_stalls_total, 0);
+        assert!(metrics.writer_healthy);
+        assert_eq!(metrics.write_queue_depth, 0);
+        assert_eq!(metrics.writer_publishes_total, written);
+        assert!(metrics.writer_last_publish_unix_ms.is_some());
     }
 
-    /// Poll until `check` holds, or fail naming what was being waited for. Used instead of
-    /// a fixed sleep so a slow machine takes longer rather than failing.
+    /// Dropping an adapter joins the WAL's writer thread before the drop returns.
+    ///
+    /// The old adapter aborted two tokio tasks and let them notice on their next tick;
+    /// the `Wal` instead drains, syncs and joins its `prkdb-wal-writer` thread in its own
+    /// `Drop`, which runs when the last `Arc<WalStorageInner>` goes. So: the drop returns
+    /// promptly, the inner state (and with it the `Wal`) is gone once it has, and the
+    /// directory reopens with everything written before it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_an_adapter_joins_the_writer_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = WalConfig {
+            log_dir: dir.path().to_path_buf(),
+            ..WalConfig::test_config()
+        };
+        let adapter = WalStorageAdapter::new(config.clone()).expect("adapter opens");
+        adapter.put(b"k", b"v").await.unwrap();
+        let inner = Arc::downgrade(&adapter.inner);
+
+        let started = Instant::now();
+        drop(adapter);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "dropping the adapter took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            inner.upgrade().is_none(),
+            "the adapter's state, and the Wal whose Drop joins the writer, must be gone"
+        );
+
+        let reopened = WalStorageAdapter::open(config).expect("reopen");
+        assert_eq!(reopened.get(b"k").await.unwrap(), Some(b"v".to_vec()));
+    }
+
+    /// Poll until `check` holds, so a test observes a transient window without racing it.
     async fn wait_until(what: &str, limit: Duration, mut check: impl FnMut() -> bool) {
         let deadline = Instant::now() + limit;
         while Instant::now() < deadline {
@@ -3856,621 +3021,729 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        panic!("timed out after {limit:?} waiting for {what}");
+        panic!("timed out waiting for {what}");
     }
 
-    /// The drop guard, in isolation. This is what makes the `oneshot canceled` handler
-    /// reachable for the first time: before it, a queued write destroyed without a result
-    /// closed its channel silently and no path in the program guaranteed even that.
+    /// Acceptance 1: a writer that panics answers every waiter, and no caller blocks.
+    ///
+    /// The panic is injected in `write_at`, on the writer thread. Waiters whose request
+    /// was in the batch being written get `WriteNotConfirmed`: their reply is dropped
+    /// unanswered by the unwinding, and a panic after the bytes reached the file would
+    /// leave the frame on disk. Every request after that, and every later write, gets the
+    /// poisoned error, which names the panic, as does the health reason.
     #[tokio::test(flavor = "multi_thread")]
-    async fn dropping_a_queued_write_answers_its_caller() {
-        let (pending, rx) = PendingWrite::new(LogRecord::new(LogOperation::Delete {
-            collection: String::new(),
-            id: b"k".to_vec(),
-        }));
-
-        drop(pending);
-
-        let result = rx
+    async fn a_panicking_write_poisons_and_answers_every_waiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = Arc::new(
+            WalStorageAdapter::new_with_config(liveness_config(dir.path(), 25, 65_536))
+                .expect("adapter opens"),
+        );
+        adapter
+            .put(b"before", b"v")
             .await
-            .expect("the drop guard must send a result, not close the channel");
-        let error = result.expect_err("a dropped write cannot report an offset");
+            .expect("healthy before the fault");
+
+        fault_injection::panic_writer_at(dir.path());
+        let waiters: Vec<_> = (0..8u32)
+            .map(|i| {
+                let adapter = adapter.clone();
+                tokio::spawn(async move { adapter.put(format!("k{i}").as_bytes(), b"v").await })
+            })
+            .collect();
+        let mut outcomes = Vec::new();
+        for waiter in waiters {
+            outcomes.push(tokio::time::timeout(Duration::from_secs(10), waiter).await);
+        }
+        let later = adapter.put(b"later", b"v").await;
+        fault_injection::clear_writer_panic(dir.path());
+
+        for outcome in outcomes {
+            let error = outcome
+                .expect("every waiter must be answered, not left waiting")
+                .expect("the waiting task must not panic")
+                .expect_err("a panicking writer cannot confirm a write");
+            assert!(
+                error.is_write_unconfirmed() || error.to_string().contains("injected writer panic"),
+                "a waiter is either not confirmed (in the batch that panicked) or refused \
+                 with the panic named; got: {error}"
+            );
+        }
+        let later = later.expect_err("a poisoned log refuses later writes");
         assert!(
-            error.is_write_unconfirmed(),
-            "a dropped write may already have reached the log, got: {error}"
-        );
-    }
-
-    /// The other direction: a write the publisher has taken responsibility for must not
-    /// also be answered by the guard, or every successful write would race its own
-    /// destructor.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn taking_a_write_apart_disarms_the_drop_guard() {
-        let (pending, rx) = PendingWrite::new(LogRecord::new(LogOperation::Delete {
-            collection: String::new(),
-            id: b"k".to_vec(),
-        }));
-
-        let (_record, tx) = pending.into_parts();
-        let tx = tx.expect("into_parts hands the sender to the publisher");
-        drop(tx);
-
-        assert!(
-            rx.await.is_err(),
-            "into_parts must transfer the obligation, not duplicate it"
-        );
-    }
-
-    /// Acceptance 1: a writer task that panics discharges every pending waiter with an
-    /// error naming the panic, and no caller blocks.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_panicking_writer_discharges_its_waiters_with_the_panic() {
-        let dir = liveness_dir("writer_panic");
-        let adapter = WalStorageAdapter::new_with_config(liveness_config(&dir, 25, 65_536))
-            .expect("adapter opens");
-
-        fault_injection::panic_writer_at(&dir);
-
-        let started = Instant::now();
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(10),
-            adapter.put_many(vec![(b"k".to_vec(), b"v".to_vec())]),
-        )
-        .await;
-        fault_injection::clear_writer_panic(&dir);
-
-        let result = outcome.expect("the caller must be answered, not left waiting");
-        let error = result.expect_err("a panicking writer cannot have published the write");
-
-        assert!(
-            error.is_write_abandoned(),
-            "this write was still in the accumulator when the panic was noticed, so it was \
-             never handed to the writer and provably did not land — abandoned, not merely \
-             unconfirmed. A write the writer had already taken goes out through \
-             PendingWrite's drop guard instead, which does say not-confirmed because a \
-             panic partway through publication may well have appended it; got: {error}"
-        );
-        let message = error.to_string();
-        assert!(
-            message.contains("panicked") && message.contains("injected writer panic"),
-            "the error must name the panic that caused it, got: {message}"
+            later.to_string().contains("injected writer panic")
+                && later.to_string().contains("reopen the database"),
+            "a later write must name the panic and what clears it; got: {later}"
         );
 
         let health = adapter.write_path_health();
         assert!(!health.healthy);
-        assert!(health
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("panicked")));
-
         assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "the waiter was discharged by supervision, not by a timeout"
+            health
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("panicked")),
+            "the health reason must name the panic: {health:?}"
         );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Acceptance 2, and the part that catches the actual defect: a writer that is alive
-    /// and looping but publishes nothing.
-    ///
-    /// Part 1 cannot substitute for this. Under this failure the task is running normally
-    /// and its `JoinHandle` never resolves — there is nothing wrong with the *task*. Only
-    /// the queue shows it.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_writer_that_publishes_nothing_is_detected_and_reported_unhealthy() {
-        let dir = liveness_dir("writer_stall");
-        // max_flush_ms 25 => stall threshold 400ms, watchdog tick 100ms, client bound 3.2s.
-        let adapter = WalStorageAdapter::new_with_config(liveness_config(&dir, 25, 65_536))
-            .expect("adapter opens");
-
-        fault_injection::stall_writer_at(&dir);
-
-        let started = Instant::now();
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(20),
-            adapter.put_many(vec![(b"k".to_vec(), b"v".to_vec())]),
-        )
-        .await;
-        let elapsed = started.elapsed();
-        fault_injection::clear_writer_stall(&dir);
-
-        let result = outcome.expect("the caller must be answered, not left waiting");
-        let error = result.expect_err("a stalled writer published nothing");
-
-        assert!(
-            error.is_write_abandoned(),
-            "the watchdog discharges what is still queued, and queued means never \
-             appended; got: {error}"
-        );
-        let message = error.to_string();
-        assert!(
-            message.contains("stalled") && message.contains("no publication progress"),
-            "the watchdog, not the client's own bound, must be what answered this caller; \
-             got: {message}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(3),
-            "detection must happen within a small multiple of the flush interval \
-             (threshold 400ms), took {elapsed:?}"
-        );
-
-        let health = adapter.write_path_health();
-        assert!(!health.healthy, "the health endpoint must report the stall");
-        assert!(health
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("stalled")));
-        assert_eq!(adapter.metrics().writer_stalls_total, 1);
-        assert!(!adapter.metrics().writer_healthy);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// The other direction for the watchdog: a healthy adapter under the same bounds must
-    /// not be reported as stalled. A detector that fires on everything would pass the test
-    /// above while making the database unusable.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_working_writer_is_never_reported_as_stalled() {
-        let dir = liveness_dir("writer_healthy");
-        let adapter = WalStorageAdapter::new_with_config(liveness_config(&dir, 25, 65_536))
-            .expect("adapter opens");
-
-        // Several watchdog intervals' worth of ordinary writes.
-        for round in 0..12 {
-            adapter
-                .put_many(vec![(format!("k{round}").into_bytes(), b"v".to_vec())])
-                .await
-                .expect("an ordinary write must succeed");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(health.queue_depth, 0, "no waiter may be left behind");
+        for i in 0..8u32 {
+            assert_eq!(adapter.get(format!("k{i}").as_bytes()).await.unwrap(), None);
         }
+        assert_eq!(
+            adapter.get(b"before").await.unwrap(),
+            Some(b"v".to_vec()),
+            "what was published before the panic stays readable"
+        );
+    }
 
+    /// Acceptance 2: a writer that is alive but completes nothing is detected and reported
+    /// unhealthy; the waiting caller is answered `WriteNotConfirmed` at its client bound,
+    /// and (acceptance 3) that write may still land: once the stall clears, it does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stalled_writer_is_reported_unhealthy() {
+        let dir = tempfile::tempdir().unwrap();
+        // max_flush_ms 25 => client bound 3.2s, beyond the WAL's 1s stall bound.
+        let adapter = WalStorageAdapter::new_with_config(liveness_config(dir.path(), 25, 65_536))
+            .expect("adapter opens");
+        let bound = LivenessBounds::from_max_flush_ms(25).client_bound;
+
+        let stall = fault_injection::StallGuard::new(dir.path());
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(Duration::from_secs(20), adapter.put(b"k", b"v")).await;
+        let elapsed = started.elapsed();
         let health = adapter.write_path_health();
-        assert!(health.healthy, "healthy writer reported as {health:?}");
-        assert_eq!(health.queue_depth, 0);
-        assert_eq!(adapter.metrics().writer_stalls_total, 0);
-        assert!(adapter.metrics().writer_publishes_total >= 12);
-        assert!(adapter.metrics().writer_last_publish_unix_ms.is_some());
+        drop(stall);
 
-        let _ = fs::remove_dir_all(&dir);
+        let error = outcome
+            .expect("the caller must be answered, not left waiting")
+            .expect_err("a stalled writer confirmed nothing");
+        assert!(
+            error.is_write_unconfirmed(),
+            "the request was queued with the writer, so its outcome is unknown; got: {error}"
+        );
+        assert!(
+            elapsed >= bound && elapsed < bound + Duration::from_secs(5),
+            "the caller is answered at its client bound ({bound:?}), took {elapsed:?}"
+        );
+        assert!(!health.healthy, "the health probe must report the stall");
+        assert!(
+            health
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("stalled")),
+            "{health:?}"
+        );
+        assert_eq!(health.queue_depth, 1);
+        assert!(health.oldest_unpublished_age_ms >= 1_000, "{health:?}");
+
+        wait_until("the writer to recover", Duration::from_secs(10), || {
+            let health = adapter.write_path_health();
+            health.healthy && health.queue_depth == 0
+        })
+        .await;
+        assert_eq!(
+            adapter.get(b"k").await.unwrap(),
+            Some(b"v".to_vec()),
+            "a not-confirmed write may still land, and this one did"
+        );
     }
 
     /// Acceptance 3, at the boundary that matters: the variant survives the trait object
     /// every caller in the codebase actually holds. `PrkDb` stores an
-    /// `Arc<dyn StorageAdapter>`, so a variant that were flattened on the way through it
-    /// would make the distinction unobservable however carefully it is defined.
+    /// `Arc<dyn StorageAdapter>`, so a variant flattened on the way through it would make
+    /// the distinction unobservable however carefully it is defined.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_not_confirmed_variant_survives_the_storage_adapter_boundary() {
-        let dir = liveness_dir("not_confirmed_boundary");
-        let adapter = WalStorageAdapter::new_with_config(liveness_config(&dir, 25, 65_536))
-            .expect("adapter opens");
-        let storage: Arc<dyn StorageAdapter> = Arc::new(adapter);
+        let dir = tempfile::tempdir().unwrap();
+        // max_flush_ms 5 => client bound 640ms.
+        let storage: Arc<dyn StorageAdapter> = Arc::new(
+            WalStorageAdapter::new_with_config(liveness_config(dir.path(), 5, 65_536))
+                .expect("adapter opens"),
+        );
 
-        fault_injection::stall_writer_at(&dir);
+        let _stall = fault_injection::StallGuard::new(dir.path());
         let result = tokio::time::timeout(
             Duration::from_secs(20),
             storage.put_many(vec![(b"k".to_vec(), b"v".to_vec())]),
         )
         .await
         .expect("the caller must be answered");
-        fault_injection::clear_writer_stall(&dir);
 
-        let error = result.expect_err("a stalled writer published nothing");
+        let error = result.expect_err("a stalled writer confirmed nothing");
         assert!(
-            matches!(error, StorageError::WriteAbandoned(_)),
+            matches!(error, StorageError::WriteNotConfirmed(_)),
             "the variant must arrive intact rather than as Internal; got: {error:?}"
         );
-        assert!(!storage.write_path_health().healthy);
-
-        let _ = fs::remove_dir_all(&dir);
+        wait_until(
+            "the stall to show through the trait object",
+            Duration::from_secs(10),
+            || !storage.write_path_health().healthy,
+        )
+        .await;
     }
 
-    /// Acceptance 4: with the queue at capacity and the writer stalled, new writes are
-    /// refused rather than buffered, and memory stays bounded.
-    ///
-    /// The stall threshold is set far out of reach here on purpose. The watchdog would
-    /// otherwise discharge the queue and empty it, and the thing under test is what happens
-    /// while it is still full.
+    /// Acceptance 4: with admission exhausted and the writer stalled, a new write waits up
+    /// to its client bound and is then refused with backpressure, never queued; memory
+    /// stays bounded by `max_queued_bytes`. A write still waiting when the writer resumes
+    /// gets in.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_full_queue_refuses_new_writes_instead_of_growing() {
-        let dir = liveness_dir("backpressure");
-        let capacity = 8;
-        // max_flush_ms 5000 => stall threshold 80s, well beyond this test.
-        let adapter = Arc::new(
-            WalStorageAdapter::new_with_config(liveness_config(&dir, 5_000, capacity))
-                .expect("adapter opens"),
-        );
+    async fn a_full_queue_makes_writers_wait_then_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let max_flush_ms = 10; // client bound 1.28s
+        let bound = LivenessBounds::from_max_flush_ms(max_flush_ms).client_bound;
+        let mut config = liveness_config(dir.path(), max_flush_ms, 65_536);
+        config.wal.max_queued_bytes = 256;
+        let adapter = Arc::new(WalStorageAdapter::new_with_config(config).expect("adapter opens"));
 
-        fault_injection::stall_writer_at(&dir);
-
+        let stall = fault_injection::StallGuard::new(dir.path());
+        // A payload at least as large as the admission budget holds all of it until the
+        // writer answers it.
         let filler = {
             let adapter = adapter.clone();
-            tokio::spawn(async move {
-                let items: Vec<_> = (0..capacity)
-                    .map(|i| (format!("k{i}").into_bytes(), b"v".to_vec()))
-                    .collect();
-                adapter.put_many(items).await
-            })
+            tokio::spawn(async move { adapter.put(b"filler", &[7u8; 512]).await })
         };
-
-        let queue = adapter.clone();
-        wait_until("the queue to fill", Duration::from_secs(10), move || {
-            queue.write_path_health().queue_depth == capacity as u64
+        wait_until("the filler to be queued", Duration::from_secs(10), || {
+            adapter.write_path_health().queue_depth == 1
         })
         .await;
 
-        // Repeated attempts must all be refused, and none of them may grow the queue.
-        for attempt in 0..200 {
-            let error = adapter
-                .put_many(vec![(
-                    format!("overflow{attempt}").into_bytes(),
-                    b"v".to_vec(),
-                )])
-                .await
-                .expect_err("the queue is full");
+        for attempt in 0..3 {
+            let key = format!("overflow{attempt}");
+            let started = Instant::now();
+            let error = tokio::time::timeout(
+                bound + Duration::from_secs(5),
+                adapter.put(key.as_bytes(), b"v"),
+            )
+            .await
+            .expect("a refused write must be answered at its bound, not left waiting")
+            .expect_err("admission is exhausted");
             assert!(
                 matches!(error, StorageError::WriteBackpressure(_)),
                 "a refused write must say so definitely, so retrying is safe; got: {error:?}"
             );
+            assert!(
+                started.elapsed() >= bound,
+                "the writer must wait for admission up to its bound ({bound:?}) before being \
+                 refused; waited {:?}",
+                started.elapsed()
+            );
             assert_eq!(
                 adapter.write_path_health().queue_depth,
-                capacity as u64,
-                "a refused write must not be buffered"
+                1,
+                "a refused write must not be queued"
             );
+            assert_eq!(adapter.get(key.as_bytes()).await.unwrap(), None);
         }
 
-        // Both directions: the bulkhead lifts once the writer drains, so this is
-        // backpressure and not a permanent wall.
-        fault_injection::clear_writer_stall(&dir);
+        // Backpressure, not a wall: a write waiting for admission gets in once the writer
+        // resumes.
+        let waiting = {
+            let adapter = adapter.clone();
+            tokio::spawn(async move { adapter.put(b"waiting", b"v").await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(stall);
+        tokio::time::timeout(Duration::from_secs(20), waiting)
+            .await
+            .expect("the waiting write must resolve once the writer resumes")
+            .expect("the task must not panic")
+            .expect("the waiting write must be admitted and land");
+        assert_eq!(adapter.get(b"waiting").await.unwrap(), Some(b"v".to_vec()));
+
+        // The filler was queued for longer than its own client bound, so it was answered
+        // not-confirmed; it was with the writer all along, and landed once released.
         let filled = tokio::time::timeout(Duration::from_secs(20), filler)
             .await
-            .expect("the queued batch must resolve once the writer resumes")
-            .expect("the filler task must not panic");
-        assert!(filled.is_ok(), "queued writes should publish: {filled:?}");
-
-        adapter
-            .put_many(vec![(b"after".to_vec(), b"v".to_vec())])
-            .await
-            .expect("writes are accepted again once the queue drains");
-
-        let _ = fs::remove_dir_all(&dir);
+            .expect("the filler resolves")
+            .expect("the task must not panic");
+        assert!(
+            filled.as_ref().is_err_and(|e| e.is_write_unconfirmed()),
+            "{filled:?}"
+        );
+        assert_eq!(adapter.get(b"filler").await.unwrap(), Some(vec![7u8; 512]));
     }
 
-    /// The observability the spec asks for, asserted where it is read rather than where it
-    /// is written: queue depth, age of the oldest unpublished write, publish count and the
-    /// timestamp of the last successful publish.
+    /// The observability the spec asks for, read where an operator reads it: queue depth,
+    /// the age of the oldest unpublished write, the publish count and the time of the last
+    /// publish, while a stall forms and after it clears.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_write_path_publishes_the_numbers_that_show_a_stall_forming() {
-        let dir = liveness_dir("observability");
+        let dir = tempfile::tempdir().unwrap();
+        // max_flush_ms 5000 => client bound 640s: the write waits out the stall.
         let adapter = Arc::new(
-            WalStorageAdapter::new_with_config(liveness_config(&dir, 5_000, 65_536))
+            WalStorageAdapter::new_with_config(liveness_config(dir.path(), 5_000, 65_536))
                 .expect("adapter opens"),
         );
+        adapter.put(b"seed", b"v").await.expect("seed write");
+        let idle = adapter.write_path_health();
+        assert!(idle.healthy && idle.queue_depth == 0, "{idle:?}");
+        assert_eq!(idle.publishes_total, 1);
 
-        fault_injection::stall_writer_at(&dir);
-
+        let stall = fault_injection::StallGuard::new(dir.path());
         let filler = {
             let adapter = adapter.clone();
-            tokio::spawn(
-                async move { adapter.put_many(vec![(b"k".to_vec(), b"v".to_vec())]).await },
-            )
+            tokio::spawn(async move { adapter.put(b"k", b"v").await })
         };
-
-        let probe = adapter.clone();
         wait_until(
-            "the queue gauges to reflect the stalled write",
+            "the queued write to show in the depth gauge",
             Duration::from_secs(10),
-            move || {
-                let metrics = probe.metrics();
-                metrics.write_queue_depth == 1 && metrics.write_queue_oldest_age_ms > 0
+            || adapter.write_path_health().queue_depth == 1,
+        )
+        .await;
+        wait_until(
+            "the stall to be reported with the oldest write's age",
+            Duration::from_secs(10),
+            || {
+                let health = adapter.write_path_health();
+                !health.healthy && health.oldest_unpublished_age_ms >= 1_000
             },
         )
         .await;
+        let stalled = adapter.write_path_health();
+        assert_eq!(
+            stalled.publishes_total, 1,
+            "nothing publishes while stalled"
+        );
+        assert!(stalled.last_publish_age_ms.is_some_and(|age| age >= 1_000));
+        // The same numbers through `StorageMetrics`, and the stall counted once however
+        // often it is observed.
+        let gauges = adapter.metrics();
+        assert!(!gauges.writer_healthy);
+        assert_eq!(gauges.write_queue_depth, 1);
+        assert!(gauges.write_queue_oldest_age_ms >= 1_000, "{gauges:?}");
+        assert_eq!(adapter.metrics().writer_stalls_total, 1);
 
-        fault_injection::clear_writer_stall(&dir);
+        drop(stall);
         tokio::time::timeout(Duration::from_secs(20), filler)
             .await
             .expect("the write resolves once the writer resumes")
             .expect("the filler task must not panic")
             .expect("the write publishes");
 
-        let probe = adapter.clone();
-        wait_until(
-            "the gauges to return to idle after the publish",
-            Duration::from_secs(10),
-            move || probe.metrics().write_queue_depth == 0,
-        )
-        .await;
-
-        let metrics = adapter.metrics();
-        assert!(metrics.writer_publishes_total >= 1);
-        assert!(metrics.writer_last_publish_unix_ms.is_some());
-        assert!(metrics.writer_healthy);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// An idle adapter wakes its watchdog **not at all**.
-    ///
-    /// Acceptance 1 of the liveness spec. The watchdog used to sleep and re-check on a
-    /// timer, so an idle collection cost a wakeup per interval — up to one a second — to
-    /// observe a queue that was empty and would stay empty until someone wrote. One of
-    /// these tasks exists per collection adapter, so fifty idle collections were fifty
-    /// wakeups a second spent learning nothing.
-    ///
-    /// Asserted by counting rather than eyeballed, because "no periodic wakeups" is
-    /// exactly the kind of claim that quietly stops being true.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_idle_watchdog_does_not_wake_at_all() {
-        let dir = liveness_dir("idle_no_wakeups");
-        // max_flush_ms 25 => the old idle tick was 400ms, so the window below would have
-        // produced several wakeups under the polling design.
-        let adapter = WalStorageAdapter::new_with_config(liveness_config(&dir, 25, 65_536))
-            .expect("adapter opens");
-
-        // Let the supervisor reach its first wait.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let settled = adapter.inner.supervisor_checks.load(Ordering::Relaxed);
-
-        tokio::time::sleep(Duration::from_secs(2)).await;
-
+        let after = adapter.write_path_health();
+        assert!(after.healthy, "{after:?}");
+        assert_eq!(after.queue_depth, 0);
+        assert_eq!(after.oldest_unpublished_age_ms, 0);
+        assert_eq!(after.publishes_total, 2);
+        assert!(after.last_publish_age_ms.is_some_and(|age| age < 1_000));
+        let gauges = adapter.metrics();
+        assert!(gauges.writer_healthy);
+        assert_eq!(gauges.write_queue_depth, 0);
+        assert_eq!(gauges.write_queue_oldest_age_ms, 0);
         assert_eq!(
-            adapter.inner.supervisor_checks.load(Ordering::Relaxed),
-            settled,
-            "an idle write path must cost no watchdog wakeups; two seconds at the old \
-             400ms idle tick would have been about five"
+            gauges.writer_stalls_total, 1,
+            "a recovered stall stays counted"
         );
-
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(gauges.writer_publishes_total, 2);
+        assert!(gauges.writer_last_publish_unix_ms.is_some());
     }
 
-    /// And it goes back to sleep once the queue drains.
-    ///
-    /// The other half of acceptance 1, and the half that actually pins the comparison.
-    /// `an_idle_watchdog_does_not_wake_at_all` only shows the watchdog *starts* asleep:
-    /// `wait` begins as `None`, so on an adapter that never sees a write the line choosing
-    /// between waiting and polling is never reached at all. Mutation run on this branch
-    /// caught that — `> with >=` survived, because nothing exercised the decision.
-    ///
-    /// A database that served one write and then went quiet must cost nothing again. With
-    /// `>=` the watchdog would poll for the rest of the adapter's life after the very
-    /// first write, which is the cost this whole change exists to remove.
+    /// A write whose append failed is never visible, does not count as a publish, and
+    /// poisons the log until reopen, as a real disk error would (fsyncgate: no retry).
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_watchdog_returns_to_waiting_once_the_queue_drains() {
-        let dir = liveness_dir("sleeps_again");
-        // max_flush_ms 25 => active tick 100ms, so two seconds of polling would be ~20
-        // observations. Anything above the handful this write itself causes is a failure.
-        let adapter = WalStorageAdapter::new_with_config(liveness_config(&dir, 25, 65_536))
-            .expect("adapter opens");
-
-        adapter
-            .put_many(vec![(b"k".to_vec(), b"v".to_vec())])
-            .await
-            .expect("the write is published");
-
-        wait_until(
-            "the queue to drain after the write",
-            Duration::from_secs(10),
-            || adapter.inner.progress.queue_depth() == 0,
-        )
-        .await;
-
-        // Let the watchdog observe the now-empty queue and decide to wait.
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let settled = adapter.inner.supervisor_checks.load(Ordering::Relaxed);
-
-        tokio::time::sleep(Duration::from_secs(2)).await;
-
-        assert_eq!(
-            adapter.inner.supervisor_checks.load(Ordering::Relaxed),
-            settled,
-            "once the queue drained the watchdog must wait for the next write, not keep \
-             polling; a database that served one write and went quiet pays nothing"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A write into an empty queue wakes the watchdog promptly.
-    ///
-    /// Acceptance 2, and the other half of the property above: an idle watchdog is only
-    /// safe to have if a write starts it again. This is the case the ordering in
-    /// `enqueue_writes` exists for — notify after the write is visible, never before, or
-    /// the watchdog looks at an empty queue and goes back to sleep with work behind it.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_write_into_an_empty_queue_wakes_the_watchdog() {
-        let dir = liveness_dir("wake_on_write");
-        let adapter = Arc::new(
-            WalStorageAdapter::new_with_config(liveness_config(&dir, 25, 65_536))
-                .expect("adapter opens"),
-        );
-
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let before = adapter.inner.supervisor_checks.load(Ordering::Relaxed);
-
-        // Stalled, so the queue stays non-empty and the watchdog has something to watch.
-        fault_injection::stall_writer_at(&dir);
-        let queued = {
-            let adapter = adapter.clone();
-            tokio::spawn(
-                async move { adapter.put_many(vec![(b"k".to_vec(), b"v".to_vec())]).await },
-            )
+    async fn a_failed_append_is_never_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = WalConfig {
+            log_dir: dir.path().to_path_buf(),
+            ..WalConfig::test_config()
         };
+        let adapter = WalStorageAdapter::new(config.clone()).expect("adapter opens");
+        assert!(adapter.write_path_health().last_publish_age_ms.is_none());
 
-        wait_until(
-            "the watchdog to observe the newly queued write",
-            Duration::from_secs(5),
-            || adapter.inner.supervisor_checks.load(Ordering::Relaxed) > before,
-        )
-        .await;
+        fault_injection::fail_append_at(dir.path());
+        let refused = adapter.put(b"k", b"v").await;
+        let later = adapter.put(b"k2", b"v2").await;
+        fault_injection::clear_append_failure(dir.path());
 
-        fault_injection::clear_writer_stall(&dir);
-        let _ = tokio::time::timeout(Duration::from_secs(20), queued).await;
-        let _ = fs::remove_dir_all(&dir);
+        let error = refused.expect_err("a failed append must be reported to its caller");
+        assert!(
+            error.to_string().contains("injected append failure")
+                && error.to_string().contains("reopen the database"),
+            "the error must carry the cause and what clears it; got: {error}"
+        );
+        assert_eq!(adapter.get(b"k").await.unwrap(), None);
+        let later = later.expect_err("the log stays poisoned after a failed write");
+        assert!(later.to_string().contains("WAL poisoned"), "{later}");
+
+        let health = adapter.write_path_health();
+        assert!(!health.healthy);
+        assert!(
+            health
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("injected append failure")),
+            "{health:?}"
+        );
+        assert_eq!(health.publishes_total, 0, "nothing reached the log");
+        assert!(
+            health.last_publish_age_ms.is_none(),
+            "a failed append must not advance the last-publish clock"
+        );
+        assert_eq!(adapter.metrics().writer_last_publish_unix_ms, None);
+
+        drop(adapter);
+        let reopened = WalStorageAdapter::open(config).expect("reopen clears the poison");
+        assert_eq!(reopened.get(b"k").await.unwrap(), None);
+        assert_eq!(reopened.get(b"k2").await.unwrap(), None);
+        reopened.put(b"k3", b"v3").await.expect("writes again");
+        assert_eq!(reopened.write_path_health().publishes_total, 1);
+    }
+}
+
+#[cfg(test)]
+mod adapter_boundary_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn adapter(dir: &tempfile::TempDir) -> WalStorageAdapter {
+        WalStorageAdapter::builder(dir.path().to_path_buf())
+            .build()
+            .unwrap()
     }
 
-    /// A batch that never reached the log is not a publish.
-    ///
-    /// Mutation run 31575909551 missed `> with >=` on the `published > 0` guard around
-    /// `record_writer_publish`. That guard is not cosmetic: `record_writer_publish` stores
-    /// `unix_millis()` into `writer_last_publish_unix_ms` unconditionally, so calling it
-    /// with a count of zero moves the "last successful publish" clock forward on a batch
-    /// that failed. A dashboard would then show a writer publishing normally while every
-    /// caller behind it is receiving errors — the gauge answers "when did it last *try*"
-    /// instead of "when did it last succeed", which is the one question it exists for.
-    ///
-    /// Nothing could see this before because no test could make the append fail;
-    /// `fail_append_at` is that seam.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_failed_append_does_not_count_as_a_publish() {
-        let dir = liveness_dir("append_failure");
-        let adapter = WalStorageAdapter::new_with_config(liveness_config(&dir, 5000, 65_536))
-            .expect("adapter opens");
-
-        assert!(
-            adapter.metrics().writer_last_publish_unix_ms.is_none(),
-            "a fresh adapter has not published anything yet"
-        );
-
-        fault_injection::fail_append_at(&dir);
-        let refused = adapter.put_many(vec![(b"k".to_vec(), b"v".to_vec())]).await;
-        assert!(
-            refused.is_err(),
-            "a write whose append failed must be reported to its caller, not swallowed"
-        );
-
-        // A caller's answer is sent from inside `publish_batch`, and the metrics are
-        // recorded by `flush_accumulator_inner` after it returns — so `refused` arriving
-        // proves nothing about what has been recorded yet. Reading here would race the
-        // writer, and race in the mutant's favour: a mutant that does stamp the clock
-        // stamps it a moment later, and an assertion that got there first would call that
-        // a pass.
-        //
-        // A second failed write closes the gap without a sleep. The flush loop is one
-        // task handling one batch at a time, and this write was not enqueued until the
-        // first had been answered, so it is a separate cycle; receiving its answer
-        // therefore happens after every store the first cycle made.
-        let also_refused = adapter
-            .put_many(vec![(b"k1".to_vec(), b"v1".to_vec())])
-            .await;
-        assert!(also_refused.is_err(), "the fault is still armed");
-
-        fault_injection::clear_append_failure(&dir);
-
-        let after_failure = adapter.metrics();
-        assert_eq!(
-            after_failure.writer_publishes_total, 0,
-            "nothing reached the log, so nothing counts towards the publish total"
-        );
-        assert!(
-            after_failure.writer_last_publish_unix_ms.is_none(),
-            "a failed append must not advance the last-successful-publish clock, or a \
-             broken writer reads as a healthy one"
-        );
-
-        // And the same gauge must still move when a write genuinely lands, or the
-        // assertion above would be satisfied by a writer that never records anything.
-        adapter
-            .put_many(vec![(b"k2".to_vec(), b"v2".to_vec())])
-            .await
-            .expect("the append succeeds once the fault is cleared");
-
-        // Same ordering problem in the other direction: the caller is answered before the
-        // publish is recorded, so this waits for the record rather than assuming it.
-        wait_until(
-            "the successful publish to reach the metrics",
-            Duration::from_secs(10),
-            || adapter.metrics().writer_publishes_total == 1,
-        )
-        .await;
-
-        assert!(
-            adapter.metrics().writer_last_publish_unix_ms.is_some(),
-            "a real publish must stamp the clock"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Discharging nothing says nothing; discharging something names the count and cause.
-    ///
-    /// Mutation run 31575909551 missed `> with ==` on what was then an inline
-    /// `if discharged > 0` around a `warn!`. It survived because the condition's only
-    /// effect was the log, and no test could see a log. `discharge_report` exists to give
-    /// that decision a return value; this pins both of its answers.
-    ///
-    /// Not a correctness property — `record_discharged` runs either way, so the count
-    /// reaches the metrics regardless. It is noise control, and it matters because
-    /// `fail_write_path` runs once per watchdog tick for the whole duration of a stall.
     #[test]
-    fn a_discharge_of_nothing_is_silent() {
-        let failure = WriterFailure::Stalled {
-            queue_depth: 7,
-            oldest_age_ms: 900,
-            threshold_ms: 400,
+    fn dropping_an_unrun_compaction_pass_releases_the_gate() {
+        let gate = Arc::new(BackgroundGate::default());
+        gate.state.lock().running = true;
+        // The runtime can discard the task before its closure runs. Observe
+        // the completion state directly before attempting a blocking close.
+        drop(PassDone(gate.clone()));
+        assert!(!gate.state.lock().running);
+    }
+
+    #[test]
+    fn raft_keys_use_independent_binary_uuids() {
+        let a = raft_key();
+        let b = raft_key();
+        assert_ne!(a, b);
+        for key in [a, b] {
+            let suffix = key.strip_prefix(b"__raft_log/").unwrap();
+            assert_eq!(uuid::Uuid::from_slice(suffix).unwrap().get_version_num(), 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn deletes_shadow_earlier_values_and_evict_cached_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        let key = b"key".to_vec();
+        let put = BatchOp::Put {
+            key: key.clone(),
+            value: vec![7],
         };
+        let del = BatchOp::Delete { key: key.clone() };
+        assert_eq!(value_in_batch(vec![put.clone(), del.clone()], &key), None);
+        db.write(vec![put]).await.unwrap();
+        assert!(db.inner.cache.get(&key).await.is_some());
+        db.write(vec![del]).await.unwrap();
+        assert!(db.inner.cache.get(&key).await.is_none());
+    }
 
+    #[tokio::test]
+    async fn event_and_outbox_metrics_charge_only_the_record_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        let before = db.metrics().write_bytes_total;
+        db.put_with_event(b"abc", b"12345", "stream", b"payload")
+            .await
+            .unwrap();
+        assert_eq!(db.metrics().write_bytes_total - before, 8);
+        db.put_with_outbox(b"def", b"67589", "message", b"payload")
+            .await
+            .unwrap();
+        assert_eq!(db.metrics().write_bytes_total - before, 16);
+        let (rows, cursor) = db
+            .changes_in_collection_checked("items", ChangeCursor::default())
+            .await
+            .unwrap();
         assert_eq!(
-            WalStorageAdapter::discharge_report(0, &failure),
-            None,
-            "a stall that had nothing left to hand back must log nothing, or it repeats \
-             itself once per tick until the writer recovers"
+            rows.iter().map(|row| row.key()).collect::<Vec<_>>(),
+            [b"abc".as_slice(), b"def".as_slice()]
         );
+        assert_eq!(cursor.lsn, db.inner.wal.acked_lsn());
+    }
 
-        let report = WalStorageAdapter::discharge_report(3, &failure)
-            .expect("a discharge that answered waiters is worth a line");
+    #[tokio::test]
+    async fn snapshot_resolves_each_id_independently_and_rejects_a_removed_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        let loc = db
+            .write(vec![
+                BatchOp::OutboxPut {
+                    id: "a".into(),
+                    payload: vec![1],
+                },
+                BatchOp::OutboxPut {
+                    id: "b".into(),
+                    payload: vec![2],
+                },
+                BatchOp::OutboxPut {
+                    id: "c".into(),
+                    payload: vec![3],
+                },
+                BatchOp::OutboxRemove { id: "c".into() },
+                BatchOp::Event {
+                    idx: 0,
+                    stream: "updates".into(),
+                    payload: vec![4],
+                },
+            ])
+            .await
+            .unwrap();
+        let messages = db.outbox_list().await.unwrap();
+        assert_eq!(messages.len(), 3);
+        assert!(messages.contains(&("a".to_owned(), vec![1])));
+        assert!(messages.contains(&("b".to_owned(), vec![2])));
+        // Model a corrupt index pointing to a frame where the final operation removed c.
+        db.inner.outbox.pin().insert("c".to_owned(), loc);
         assert!(
-            report.contains("Discharged 3 unpublished write(s)"),
-            "the line must name how many writes were given up on; got: {report}"
-        );
-        assert!(
-            report.contains("stalled"),
-            "and why, or an operator sees a count with no cause; got: {report}"
+            matches!(db.outbox_list().await,Err(StorageError::Corruption(message)) if message.contains("missing outbox entry"))
         );
     }
 
-    /// Dropping an adapter stops its background tasks *promptly*, not eventually.
-    ///
-    /// Mutation run 31539366718 missed `replace <impl Drop for WalStorageInner>::drop with
-    /// ()`. Deleting that body does not break correctness — both tasks hold a
-    /// `Weak<WalStorageInner>` and exit on their own once `inner` is gone — so the mutant
-    /// changes only *when* they stop. That is still worth asserting: without the abort a
-    /// dropped adapter leaves a task parked on the flush loop's one-second idle sleep, and
-    /// a process that opens and drops collections steadily accumulates them.
-    ///
-    /// Observed through `Arc::strong_count` on `flush_notify`, which `run_flush_loop`
-    /// clones once and holds for its whole life, so the count falls exactly when the task
-    /// ends. No production code exists for this test to look at, which is the evidence that
-    /// `Drop` here is an optimisation rather than a load-bearing invariant.
-    ///
-    /// Twenty adapters rather than one, deliberately. A single task's remaining sleep is
-    /// uniform in 0..1s, so one adapter would pass under the mutant whenever its sleep
-    /// happened to be nearly over. The *maximum* across twenty sits near the full second,
-    /// which puts the mutant reliably outside the bound below.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn dropping_an_adapter_stops_its_background_tasks_promptly() {
-        let mut notifies = Vec::new();
-        let mut dirs = Vec::new();
+    #[tokio::test]
+    async fn checkpoint_refuses_coverage_beyond_the_synced_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        db.put(b"k", b"v").await.unwrap();
+        db.inner
+            .applied_lsn
+            .store(db.inner.wal.acked_lsn() + 1, Ordering::Release);
+        assert!(
+            matches!(db.save_checkpoint(),Err(StorageError::Internal(message)) if message.contains("snapshot references LSN"))
+        );
+    }
 
-        for i in 0..20 {
-            let dir = liveness_dir(&format!("drop_teardown_{i}"));
-            let adapter = WalStorageAdapter::new_with_config(liveness_config(&dir, 50, 65_536))
-                .expect("adapter opens");
-            notifies.push(adapter.inner.flush_notify.clone());
-            dirs.push(dir);
-            drop(adapter);
+    #[tokio::test]
+    async fn disabling_either_background_limit_leaves_the_gate_unclaimed() {
+        for (min_interval, min_wal_size_bytes) in
+            [(Duration::ZERO, 1), (Duration::from_secs(1), u64::MAX)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db = WalStorageAdapter::builder(dir.path().to_path_buf())
+                .with_compaction_config(crate::storage::CompactionConfig {
+                    min_interval,
+                    min_wal_size_bytes,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap();
+            let gate = Arc::new(BackgroundGate::default());
+            db.spawn_background_compaction(gate.clone());
+            assert_eq!(Arc::strong_count(&gate), 1);
         }
+    }
 
-        // Each `Arc` is held by the test and, until the task ends, by the flush loop.
-        wait_until(
-            "every dropped adapter's flush loop to end",
-            Duration::from_millis(300),
-            || notifies.iter().all(|notify| Arc::strong_count(notify) == 1),
-        )
-        .await;
+    async fn obsolete_segment(db: &WalStorageAdapter) {
+        db.put(b"k", b"old").await.unwrap();
+        db.inner.wal.roll().await.unwrap();
+        db.put(b"k", b"new").await.unwrap();
+    }
 
-        for dir in &dirs {
-            let _ = fs::remove_dir_all(dir);
+    #[tokio::test]
+    async fn blocking_compaction_reclaims_an_obsolete_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        obsolete_segment(&db).await;
+        let report = db.compact_blocking().unwrap();
+        assert_eq!(report.segments_removed, 1);
+        assert!(report.bytes_after < report.bytes_before);
+        assert_eq!(db.get(b"k").await.unwrap(), Some(b"new".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn background_limits_are_inclusive_and_both_must_be_met() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = adapter(&dir);
+        obsolete_segment(&reference).await;
+        let size = reference.inner.wal.log_bytes().unwrap();
+        for (min_wal_size_bytes, min_dead_ratio, ready) in [
+            (size + 1, 1.0, false),
+            (size, 1.0, true),
+            (size - 1, 0.5, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = WalStorageAdapter::builder(dir.path().to_path_buf())
+                .with_compaction_config(crate::storage::CompactionConfig {
+                    min_interval: Duration::ZERO,
+                    min_wal_size_bytes,
+                    min_dead_ratio,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap();
+            assert!(db.background_compaction_pass(&|| false).unwrap().is_none());
+            obsolete_segment(&db).await;
+            assert_eq!(db.inner.wal.log_bytes().unwrap(), size);
+            assert_eq!(
+                db.background_compaction_pass(&|| false).unwrap().is_some(),
+                ready
+            );
         }
+    }
+    #[tokio::test]
+    async fn change_scan_refuses_a_missing_acknowledged_frame() {
+        use prkdb_core::wal::segment::segment_file_name;
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        let loc = db
+            .write(vec![BatchOp::Put {
+                key: b"k".to_vec(),
+                value: vec![1],
+            }])
+            .await
+            .unwrap();
+        db.flush().await.unwrap();
+        assert_eq!(db.inner.wal.log_state().log_start, loc.lsn);
+        let path = db
+            .inner
+            .config
+            .wal
+            .log_dir
+            .join(segment_file_name(loc.segment));
+        // Simulate losing the entire acknowledged frame while the writer is idle.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(loc.offset)
+            .unwrap();
+        assert!(
+            matches!(db.scan_changes(0),Err(StorageError::Corruption(message)) if message.contains("before acknowledged LSN"))
+        );
+    }
+
+    #[tokio::test]
+    async fn reclaimable_distinguishes_shutdown_from_corruption() {
+        use prkdb_core::wal::segment::segment_file_name;
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        db.put(b"key", b"value").await.unwrap();
+        db.inner.wal.roll().await.unwrap();
+        let sealed = db.inner.wal.sealed_segments().unwrap();
+        assert_eq!(sealed.len(), 1);
+        assert_eq!(
+            compaction::reclaimable(&db.compaction_ctx(&|| true)).unwrap(),
+            (sealed[0].len, 0)
+        );
+        let file = dir.path().join(segment_file_name(sealed[0].first_lsn));
+        // Damage the header without changing the enumerated segment length.
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .write_all(&[0; 8])
+            .unwrap();
+        assert!(compaction::reclaimable(&db.compaction_ctx(&|| false)).is_err());
+    }
+
+    #[tokio::test]
+    async fn background_pass_skips_a_small_fraction_of_dead_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WalStorageAdapter::builder(dir.path().to_path_buf())
+            .with_compaction_config(crate::storage::CompactionConfig {
+                min_interval: Duration::ZERO,
+                min_wal_size_bytes: 0,
+                min_dead_ratio: 0.9,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        assert!(db.background_compaction_pass(&|| false).unwrap().is_none());
+        db.put(b"keep", &[7; 128]).await.unwrap();
+        db.put(b"other", b"old").await.unwrap();
+        db.inner.wal.roll().await.unwrap();
+        db.put(b"other", b"new").await.unwrap();
+        let (sealed, dead) = compaction::reclaimable(&db.compaction_ctx(&|| false)).unwrap();
+        assert!(dead > 0 && dead * 10 < sealed * 9);
+        assert!(db.background_compaction_pass(&|| false).unwrap().is_none());
+    }
+
+    use prkdb_core::vfs::{OpenMode, VfsFile};
+    type ReadHook = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+    #[derive(Default)]
+    struct MovingFs(ReadHook);
+    struct MovingFile(Arc<dyn VfsFile>, ReadHook);
+    impl VfsFile for MovingFile {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let callback = self.1.lock().unwrap().take();
+            if let Some(callback) = callback {
+                callback();
+            }
+            self.0.read_at(offset, buf)
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            self.0.write_at(offset, buf)
+        }
+        fn len(&self) -> std::io::Result<u64> {
+            self.0.len()
+        }
+        fn set_len(&self, len: u64) -> std::io::Result<()> {
+            self.0.set_len(len)
+        }
+        fn sync_data(&self) -> std::io::Result<()> {
+            self.0.sync_data()
+        }
+    }
+    impl Vfs for MovingFs {
+        fn open(&self, p: &Path, m: OpenMode) -> std::io::Result<Arc<dyn VfsFile>> {
+            Ok(Arc::new(MovingFile(StdVfs.open(p, m)?, self.0.clone())))
+        }
+        fn create(&self, p: &Path) -> std::io::Result<Arc<dyn VfsFile>> {
+            Ok(Arc::new(MovingFile(StdVfs.create(p)?, self.0.clone())))
+        }
+        fn rename(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            StdVfs.rename(a, b)
+        }
+        fn remove(&self, p: &Path) -> std::io::Result<()> {
+            StdVfs.remove(p)
+        }
+        fn create_dir_all(&self, p: &Path) -> std::io::Result<()> {
+            StdVfs.create_dir_all(p)
+        }
+        fn read_dir(&self, p: &Path) -> std::io::Result<Vec<PathBuf>> {
+            StdVfs.read_dir(p)
+        }
+        fn exists(&self, p: &Path) -> std::io::Result<bool> {
+            StdVfs.exists(p)
+        }
+        fn sync_dir(&self, d: &Path) -> std::io::Result<()> {
+            StdVfs.sync_dir(d)
+        }
+        fn lock_exclusive(&self, p: &Path) -> std::io::Result<Box<dyn LockGuard>> {
+            StdVfs.lock_exclusive(p)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changed_outbox_location_is_resolved_again_before_reporting_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = Arc::new(MovingFs::default());
+        let db =
+            WalStorageAdapter::open_with_vfs(StorageConfig::new(dir.path().to_owned()), fs.clone())
+                .unwrap();
+        let stale = db
+            .write(vec![BatchOp::Put {
+                key: b"k".to_vec(),
+                value: vec![2],
+            }])
+            .await
+            .unwrap();
+        let current = db
+            .write(vec![BatchOp::OutboxPut {
+                id: "a".into(),
+                payload: vec![8],
+            }])
+            .await
+            .unwrap();
+        let index = db.inner.outbox.clone();
+        // Model a snapshot whose old offset no longer contains this message.
+        // Publish the corrected mapping exactly between snapshot and read.
+        index.pin().insert("a".into(), stale);
+        *fs.0.lock().unwrap() = Some(Box::new(move || {
+            index.pin().insert("a".into(), current);
+        }));
+        assert_eq!(db.outbox_list().await.unwrap(), [("a".into(), vec![8])]);
+        assert!(fs.0.lock().unwrap().is_none());
     }
 }

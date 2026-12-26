@@ -80,14 +80,17 @@ jobs:
           } | tee benchmark_results/provenance.txt
           cat benchmark_results/provenance.txt >> "$GITHUB_STEP_SUMMARY"
 
+      # `throughput_bench` (WalStorageAdapter, Kafka perf-test parameters) replaced
+      # `comprehensive_bench` and `partitioned_bench`, which drove the streaming and
+      # partitioned-streaming adapters deleted in Task 2.9 (STO-06).
       - name: Build benchmarks
-        run: cargo build --release --example comprehensive_bench --example partitioned_bench
+        run: cargo build --release -p prkdb --example throughput_bench
 
       - name: Wait for Kafka
         run: |
           echo "Waiting for Kafka to be ready..."
           for i in {1..30}; do
-            if docker exec $(docker ps -q -f ancestor=confluentinc/cp-kafka:7.5.0) \
+            if docker exec "$(docker ps -q -f ancestor=confluentinc/cp-kafka:7.5.0)" \
                kafka-broker-api-versions --bootstrap-server localhost:9092 2>/dev/null; then
               echo "Kafka is ready!"
               break
@@ -98,7 +101,7 @@ jobs:
 
       - name: Create Kafka topic
         run: |
-          docker exec $(docker ps -q -f ancestor=confluentinc/cp-kafka:7.5.0) \
+          docker exec "$(docker ps -q -f ancestor=confluentinc/cp-kafka:7.5.0)" \
             kafka-topics --create \
             --topic benchmark-test \
             --bootstrap-server localhost:9092 \
@@ -123,7 +126,7 @@ jobs:
           for run in 1 2 3; do
             echo "--- Run $run/3 ---"
 
-            RESULT=$(docker exec $KAFKA_CONTAINER \
+            RESULT=$(docker exec "$KAFKA_CONTAINER" \
               kafka-producer-perf-test \
               --topic benchmark-test \
               --num-records 1000000 \
@@ -140,8 +143,8 @@ jobs:
 
             TOTAL_MBPS=$(echo "$TOTAL_MBPS + $MBPS" | bc)
             TOTAL_RPS=$(echo "$TOTAL_RPS + $RPS" | bc)
-            LATENCIES_AVG+=($AVG_LAT)
-            LATENCIES_P99+=($P99_LAT)
+            LATENCIES_AVG+=("$AVG_LAT")
+            LATENCIES_P99+=("$P99_LAT")
 
             sleep 2
           done
@@ -149,10 +152,12 @@ jobs:
           AVG_MBPS=$(echo "scale=2; $TOTAL_MBPS / 3" | bc)
           AVG_RPS=$(echo "scale=2; $TOTAL_RPS / 3" | bc)
 
-          echo "kafka_producer_mbps=$AVG_MBPS" >> $GITHUB_OUTPUT
-          echo "kafka_producer_rps=$AVG_RPS" >> $GITHUB_OUTPUT
-          echo "kafka_latency_avg=${LATENCIES_AVG[1]}" >> $GITHUB_OUTPUT
-          echo "kafka_latency_p99=${LATENCIES_P99[1]}" >> $GITHUB_OUTPUT
+          {
+            echo "kafka_producer_mbps=$AVG_MBPS"
+            echo "kafka_producer_rps=$AVG_RPS"
+            echo "kafka_latency_avg=${LATENCIES_AVG[1]}"
+            echo "kafka_latency_p99=${LATENCIES_P99[1]}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: "🔵 Kafka Consumer Benchmark (3 runs)"
         id: kafka_consumer
@@ -165,7 +170,7 @@ jobs:
           for run in 1 2 3; do
             echo "--- Run $run/3 ---"
 
-            RESULT=$(docker exec $KAFKA_CONTAINER \
+            RESULT=$(docker exec "$KAFKA_CONTAINER" \
               kafka-consumer-perf-test \
               --topic benchmark-test \
               --bootstrap-server localhost:9092 \
@@ -185,16 +190,16 @@ jobs:
           done
 
           AVG_MBPS=$(echo "scale=2; $TOTAL_MBPS / 3" | bc 2>/dev/null || echo "0")
-          echo "kafka_consumer_mbps=$AVG_MBPS" >> $GITHUB_OUTPUT
+          echo "kafka_consumer_mbps=$AVG_MBPS" >> "$GITHUB_OUTPUT"
 
       # ═══════════════════════════════════════════════════════════════════════
-      # PRKDB COMPREHENSIVE BENCHMARK
+      # PRKDB THROUGHPUT BENCHMARK
       # ═══════════════════════════════════════════════════════════════════════
-      - name: "🟢 PrkDB Comprehensive Benchmark (Producer + Consumer + Latency)"
+      - name: "🟢 PrkDB Throughput Benchmark (Producer + Consumer + Latency)"
         id: prkdb_comprehensive
         run: |
-          echo "Running PrkDB comprehensive benchmark..."
-          OUTPUT=$(./target/release/examples/comprehensive_bench 2>&1)
+          echo "Running PrkDB throughput benchmark..."
+          OUTPUT=$(./target/release/examples/throughput_bench 2>&1)
           echo "$OUTPUT"
 
           # Extract metrics from output
@@ -205,12 +210,15 @@ jobs:
           LATENCY_P95=$(echo "$OUTPUT" | grep "latency_p95_us=" | cut -d= -f2)
           LATENCY_P99=$(echo "$OUTPUT" | grep "latency_p99_us=" | cut -d= -f2)
 
-          echo "prkdb_producer_mbps=$PRODUCER_AVG" >> $GITHUB_OUTPUT
-          echo "prkdb_consumer_mbps=$CONSUMER_AVG" >> $GITHUB_OUTPUT
-          echo "prkdb_latency_avg_us=$LATENCY_AVG" >> $GITHUB_OUTPUT
-          echo "prkdb_latency_p50_us=$LATENCY_P50" >> $GITHUB_OUTPUT
-          echo "prkdb_latency_p95_us=$LATENCY_P95" >> $GITHUB_OUTPUT
-          echo "prkdb_latency_p99_us=$LATENCY_P99" >> $GITHUB_OUTPUT
+          {
+            echo "prkdb_producer_mbps=$PRODUCER_AVG"
+            echo "prkdb_consumer_mbps=$CONSUMER_AVG"
+            echo "prkdb_latency_avg_us=$LATENCY_AVG"
+            echo "prkdb_latency_p50_us=$LATENCY_P50"
+            echo "prkdb_latency_p95_us=$LATENCY_P95"
+            echo "prkdb_latency_p99_us=$LATENCY_P99"
+          } >> "$GITHUB_OUTPUT"
+          echo "prkdb_multi_task_mbps=$(echo "$OUTPUT" | grep "producer_multi_task_mbps=" | cut -d= -f2)" >> "$GITHUB_OUTPUT"
 
       # ═══════════════════════════════════════════════════════════════════════
       # SUSTAINED LOAD TEST (10M Records, ~1GB)
@@ -221,7 +229,7 @@ jobs:
           echo "Running Kafka sustained load test (10M records)..."
           KAFKA_CONTAINER=$(docker ps -q -f ancestor=confluentinc/cp-kafka:7.5.0)
 
-          RESULT=$(docker exec $KAFKA_CONTAINER \
+          RESULT=$(docker exec "$KAFKA_CONTAINER" \
             kafka-producer-perf-test \
             --topic benchmark-test \
             --num-records 10000000 \
@@ -232,27 +240,17 @@ jobs:
           echo "$RESULT"
 
           MBPS=$(echo "$RESULT" | grep -oE '[0-9]+\.[0-9]+ MB/sec' | grep -oE '[0-9]+\.[0-9]+' || echo "0")
-          echo "kafka_sustained_mbps=$MBPS" >> $GITHUB_OUTPUT
+          echo "kafka_sustained_mbps=$MBPS" >> "$GITHUB_OUTPUT"
 
       - name: "🟢 PrkDB Sustained Load (10M records)"
         id: prkdb_sustained
         run: |
           echo "Running PrkDB sustained load test (10M records)..."
-          OUTPUT=$(./target/release/examples/comprehensive_bench 10000000 2>&1)
+          OUTPUT=$(./target/release/examples/throughput_bench 10000000 --producer-only 2>&1)
           echo "$OUTPUT"
 
           MBPS=$(echo "$OUTPUT" | grep "producer_avg_mbps=" | cut -d= -f2)
-          echo "prkdb_sustained_mbps=$MBPS" >> $GITHUB_OUTPUT
-
-      - name: "🟢 PrkDB Partitioned Benchmark"
-        id: prkdb_partitioned
-        run: |
-          echo "Running PrkDB partitioned benchmark..."
-          OUTPUT=$(./target/release/examples/partitioned_bench 2>&1)
-          echo "$OUTPUT"
-
-          PEAK_MBPS=$(echo "$OUTPUT" | grep "Peak throughput" | grep -oE '[0-9]+\.[0-9]+' || echo "0")
-          echo "prkdb_peak_mbps=$PEAK_MBPS" >> $GITHUB_OUTPUT
+          echo "prkdb_sustained_mbps=$MBPS" >> "$GITHUB_OUTPUT"
 
       # ═══════════════════════════════════════════════════════════════════════
       # GENERATE COMPREHENSIVE REPORT
@@ -272,17 +270,26 @@ jobs:
           PRKDB_P50="${{ steps.prkdb_comprehensive.outputs.prkdb_latency_p50_us }}"
           PRKDB_P95="${{ steps.prkdb_comprehensive.outputs.prkdb_latency_p95_us }}"
           PRKDB_P99="${{ steps.prkdb_comprehensive.outputs.prkdb_latency_p99_us }}"
-          PRKDB_PEAK="${{ steps.prkdb_partitioned.outputs.prkdb_peak_mbps }}"
+          PRKDB_MT="${{ steps.prkdb_comprehensive.outputs.prkdb_multi_task_mbps }}"
 
           KAFKA_SUST="${{ steps.kafka_sustained.outputs.kafka_sustained_mbps }}"
           PRKDB_SUST="${{ steps.prkdb_sustained.outputs.prkdb_sustained_mbps }}"
+
+          # A key the bench stopped printing would otherwise become a 0 or invalid JSON
+          # here and publish as a result.
+          for v in PRKDB_PROD PRKDB_CONS PRKDB_LAT PRKDB_P50 PRKDB_P95 PRKDB_P99 PRKDB_MT PRKDB_SUST; do
+            if [ -z "${!v}" ]; then
+              echo "::error::$v is empty: throughput_bench no longer prints the key this job parses."
+              exit 1
+            fi
+          done
 
           # Generate JSON
           cat > benchmark_results/results.json << EOF
           {
             "timestamp": "$(date -Iseconds)",
             "runner": "${{ runner.os }}-${{ runner.arch }}",
-            "runs": 3,
+            "runs": {"kafka": 3, "prkdb": 1},
             "notes": "Kafka results are single-broker perf-tool reference runs. PrkDB results are local native storage-engine benchmarks. These numbers are not apples-to-apples product comparisons.",
             "kafka": {
               "producer_mbps": $KAFKA_PROD,
@@ -299,7 +306,7 @@ jobs:
               "latency_p50_us": $PRKDB_P50,
               "latency_p95_us": $PRKDB_P95,
               "latency_p99_us": $PRKDB_P99,
-              "partitioned_peak_mbps": ${PRKDB_PEAK:-0}
+              "multi_task_producer_mbps": ${PRKDB_MT:-0}
             }
           }
           EOF
@@ -314,16 +321,16 @@ jobs:
 
           They are useful for regression tracking in this repo, but they are **not** an apples-to-apples product comparison.
 
-          Produced by a **${{ github.event_name }}** run at **${{ github.sha }}**.
-          See `provenance.txt` for the actual compiler. Compare like triggers, compilers
-          and runner conditions. Scheduled/manual benchmarks run separately from CI's
-          mutation sweep; schedule separation does not guarantee exclusive hosted hardware.
+          Produced by a **${{ github.event_name }}** run. Compare figures only against runs
+          with the same trigger: a run that also carries the twenty-shard mutation sweep is
+          measuring that sweep as much as the database, and the difference is large enough
+          to look convincingly like a regression.
 
           **Test Configuration:**
           - Records: 1,000,000 (Standard) / 10,000,000 (Sustained)
           - Record Size: 100 bytes
           - Batch Size: 10,000
-          - Runs: 3 (averaged)
+          - Runs: Kafka 3 (averaged), PrkDB 1
 
           ## Kafka Reference
 
@@ -331,11 +338,13 @@ jobs:
           |--------|-------|
           EOF
 
-          echo "| **Producer (1M)** | ${KAFKA_PROD} MB/s |" >> benchmark_results/BENCHMARK_RESULTS.md
-          echo "| **Sustained (10M)** | ${KAFKA_SUST:-N/A} MB/s |" >> benchmark_results/BENCHMARK_RESULTS.md
-          echo "| **Consumer** | ${KAFKA_CONS:-N/A} MB/s |" >> benchmark_results/BENCHMARK_RESULTS.md
-          echo "| **Average latency** | ${KAFKA_LAT} ms |" >> benchmark_results/BENCHMARK_RESULTS.md
-          echo "| **p99 latency** | ${KAFKA_P99} ms |" >> benchmark_results/BENCHMARK_RESULTS.md
+          {
+            echo "| **Producer (1M)** | ${KAFKA_PROD} MB/s |"
+            echo "| **Sustained (10M)** | ${KAFKA_SUST:-N/A} MB/s |"
+            echo "| **Consumer** | ${KAFKA_CONS:-N/A} MB/s |"
+            echo "| **Average latency** | ${KAFKA_LAT} ms |"
+            echo "| **p99 latency** | ${KAFKA_P99} ms |"
+          } >> benchmark_results/BENCHMARK_RESULTS.md
 
           cat >> benchmark_results/BENCHMARK_RESULTS.md << EOF
 
@@ -346,7 +355,7 @@ jobs:
           | **Producer (1M)** | ${PRKDB_PROD} MB/s |
           | **Sustained (10M)** | ${PRKDB_SUST:-N/A} MB/s |
           | **Consumer** | ${PRKDB_CONS} MB/s |
-          | **Partitioned peak** | ${PRKDB_PEAK:-N/A} MB/s |
+          | **Producer (4 tasks)** | ${PRKDB_MT:-N/A} MB/s |
           | **Average batch latency** | ${PRKDB_LAT} μs |
           | **p50 batch latency** | ${PRKDB_P50} μs |
           | **p95 batch latency** | ${PRKDB_P95} μs |
@@ -355,9 +364,9 @@ jobs:
           ## 🔬 Methodology
 
           - **Kafka**: Official \`kafka-producer-perf-test\` and \`kafka-consumer-perf-test\`
-          - **PrkDB**: Native Rust local benchmarks with mmap WAL
+          - **PrkDB**: Native Rust local benchmarks on the single WAL (\`throughput_bench\`, WalStorageAdapter)
           - **Environment**: GitHub Actions ubuntu-latest
-          - **Runs**: 3 runs per test, results averaged
+          - **Runs**: Kafka 3 runs per test, averaged; PrkDB 1 run
           - **Interpretation**: use for trend tracking, not apples-to-apples claims
 
           ---
@@ -375,4 +384,4 @@ jobs:
 
       - name: "📝 Post to Step Summary"
         run: |
-          cat benchmark_results/BENCHMARK_RESULTS.md >> $GITHUB_STEP_SUMMARY
+          cat benchmark_results/BENCHMARK_RESULTS.md >> "$GITHUB_STEP_SUMMARY"

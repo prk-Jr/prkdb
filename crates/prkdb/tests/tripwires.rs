@@ -1,12 +1,14 @@
 //! Tripwires assert that a known bug STILL EXISTS. They pass today and fail the
 //! moment the bug is fixed, forcing the fixer to invert them into regression tests
 //! and update docs/remediation/ledger.toml. See spec §4.1.
+//! Inverted tripwires stay here under their regression names, so the history of each
+//! finding is in one file.
 //!
 //! Tests that need a fresh process re-run this test binary as a child with
 //! PRKDB_TRIPWIRE_CHILD set; the child prints `CHILD_RESULT=<value>`.
 
 use prkdb::indexed_storage::IndexedStorage;
-use prkdb::storage::{InMemoryAdapter, WalStorageAdapter};
+use prkdb::storage::WalStorageAdapter;
 use prkdb_core::wal::WalConfig;
 use prkdb_macros::Collection;
 use prkdb_types::storage::StorageAdapter;
@@ -16,15 +18,27 @@ use std::sync::Arc;
 const CHILD_ENV: &str = "PRKDB_TRIPWIRE_CHILD";
 
 fn child_result(test_name: &str) -> String {
+    child_result_in(test_name, None)
+}
+fn child_result_in(test_name: &str, dir: Option<&std::path::Path>) -> String {
     // The env var carries the exact test name so the child can confirm it's the
     // process this call spawned; an incidentally-exported PRKDB_TRIPWIRE_CHILD in
     // the parent's own environment then can't make the parent branch vacuously
     // pass as if it were the child (see `is_child`).
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    if let Some(dir) = dir {
+        cmd.env("PRKDB_TRIPWIRE_DIR", dir);
+    }
+    let out = cmd
         .args([test_name, "--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD_ENV, test_name)
         .output()
         .expect("spawn child");
+    assert!(
+        out.status.success(),
+        "child failure: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     // libtest's `--nocapture` writes `test <name> ... ` without a trailing
     // newline before the test body's own output, so the marker can appear
@@ -61,9 +75,9 @@ fn wal_config(dir: &std::path::Path) -> WalConfig {
     }
 }
 
-/// STO-01: keys written before a checkpoint vanish after reopen.
+/// STO-01 regression (was the tripwire): keys written before a checkpoint survive reopen.
 #[tokio::test(flavor = "multi_thread")]
-async fn sto01_checkpoint_drops_pre_checkpoint_keys_tripwire() {
+async fn sto01_checkpoint_keeps_pre_checkpoint_keys() {
     let dir = tempfile::tempdir().unwrap();
     {
         let a = WalStorageAdapter::new(wal_config(dir.path())).unwrap();
@@ -71,25 +85,23 @@ async fn sto01_checkpoint_drops_pre_checkpoint_keys_tripwire() {
             a.put(&[b'k', i], b"v").await.unwrap();
         }
         a.flush().await.unwrap();
-        a.save_checkpoint().unwrap();
+        a.save_checkpoint_async().await.unwrap();
+        a.put(b"after", b"checkpoint").await.unwrap();
     }
     let b = WalStorageAdapter::open_async(wal_config(dir.path()))
         .await
         .unwrap();
-    // Checkpoint recovery replays only from `max_offset` onward, so every key
-    // written before the checkpoint is dropped on reopen. Count how many of the
-    // 5 keys survive rather than pinning exact indices: because all 5 keys route
-    // to the same segment (collection is "") and the recovery scan's bound is
-    // inclusive, asserting on a specific index (e.g. k0 vs k4) would fail for
-    // reasons unrelated to STO-01 itself (segment/routing changes, off-by-one
-    // fixes elsewhere) rather than tracking the bug this tripwire is for.
-    let mut recovered = 0;
     for i in 0..5u8 {
-        if b.get(&[b'k', i]).await.unwrap().is_some() {
-            recovered += 1;
-        }
+        assert_eq!(
+            b.get(&[b'k', i]).await.unwrap().as_deref(),
+            Some(&b"v"[..]),
+            "k{i}"
+        );
     }
-    assert!(recovered < 5, "STO-01 appears fixed: invert this tripwire");
+    assert_eq!(
+        b.get(b"after").await.unwrap().as_deref(),
+        Some(&b"checkpoint"[..])
+    );
 }
 
 #[derive(Collection, Serialize, Deserialize, Clone, Debug)]
@@ -108,81 +120,105 @@ struct TwProject {
     name: String,
 }
 
-/// KEY-01: two collections with the same id overwrite each other.
-#[tokio::test]
-async fn key01_collections_share_primary_keys_tripwire() {
-    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
-    db.insert(&TwUser {
-        id: 1,
-        name: "Alice".into(),
-    })
-    .await
-    .unwrap();
-    db.insert(&TwProject {
-        id: 1,
-        name: "Project".into(),
-    })
-    .await
-    .unwrap();
-    // Match rather than unwrap the result chain: a fix that makes `get` return an
-    // error or `None` for the colliding id (instead of quietly returning the
-    // wrong record) should also read as "fixed" here, not panic with an
-    // unrelated unwrap failure.
-    match db.get::<TwUser>(&1).await {
-        Ok(Some(user)) if user.name == "Project" => {}
-        other => panic!("KEY-01 appears fixed: invert this tripwire (got {other:?})"),
+/// KEY-01 regression (was the tripwire): same id in two collections, through get,
+/// query, delete and a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn key01_collections_with_same_id_are_independent() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = IndexedStorage::new(Arc::new(
+            WalStorageAdapter::new(wal_config(dir.path())).unwrap(),
+        ));
+        db.insert(&TwUser {
+            id: 1,
+            name: "Alice".into(),
+        })
+        .await
+        .unwrap();
+        db.insert(&TwProject {
+            id: 1,
+            name: "Project".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(db.get::<TwUser>(&1).await.unwrap().unwrap().name, "Alice");
+        assert_eq!(
+            db.get::<TwProject>(&1).await.unwrap().unwrap().name,
+            "Project"
+        );
+        assert_eq!(
+            db.query_by::<TwUser>("name", &"Alice").await.unwrap().len(),
+            1
+        );
+        assert!(db
+            .query_by::<TwUser>("name", &"Project")
+            .await
+            .unwrap()
+            .is_empty());
+        db.delete(&TwProject {
+            id: 1,
+            name: "Project".into(),
+        })
+        .await
+        .unwrap();
+        assert!(db.get::<TwProject>(&1).await.unwrap().is_none());
+        assert_eq!(db.get::<TwUser>(&1).await.unwrap().unwrap().name, "Alice");
+        db.inner().flush().await.unwrap();
     }
+    let db = IndexedStorage::new(Arc::new(
+        WalStorageAdapter::open_async(wal_config(dir.path()))
+            .await
+            .unwrap(),
+    ));
+    assert_eq!(db.get::<TwUser>(&1).await.unwrap().unwrap().name, "Alice");
+    assert!(db.get::<TwProject>(&1).await.unwrap().is_none());
 }
 
-/// KEY-03: the default partitioner is seeded per process.
-///
-/// Blind spot: this also flips (falsely reading as "fixed") if ahash's
-/// runtime random seeding is disabled (e.g. building without the default
-/// `runtime-rng` feature, or pinning a fixed seed), since the partitioner would
-/// then hash deterministically across processes for reasons unrelated to
-/// KEY-03 being fixed in `DefaultPartitioner` itself.
+/// KEY-03 regression (was the tripwire): a key's partition is the same in every process.
 #[test]
-fn key03_partition_differs_across_processes_tripwire() {
+fn key03_partition_is_stable_across_processes() {
     use prkdb::partitioning::{DefaultPartitioner, Partitioner};
-    if is_child("key03_partition_differs_across_processes_tripwire") {
+    if is_child("key03_partition_is_stable_across_processes") {
         let p = DefaultPartitioner::<String>::new().partition(&"user-42".to_string(), 1_000_000);
         println!("CHILD_RESULT={p}");
         return;
     }
     let results: Vec<String> = (0..3)
-        .map(|_| child_result("key03_partition_differs_across_processes_tripwire"))
+        .map(|_| child_result("key03_partition_is_stable_across_processes"))
         .collect();
     assert!(
-        !(results[0] == results[1] && results[1] == results[2]),
-        "KEY-03 appears fixed (stable across processes: {results:?}): invert this tripwire"
+        results.windows(2).all(|w| w[0] == w[1]),
+        "partition changed across processes: {results:?}"
     );
 }
 
-#[derive(Collection, Serialize, Deserialize, Clone, Debug)]
-struct TwEvent {
-    #[id]
-    id: u64,
-}
-
-/// EVT-01: the outbox sequence restarts at 1 in every process.
-///
-/// Blind spot: a fix that seeds `OUTBOX_SEQ` from persisted storage on startup
-/// would still restart at 1 here, because this child process never opens any
-/// storage — there is nothing to seed from. Such a fix would make this
-/// tripwire keep passing even though EVT-01 is fixed for real deployments, so
-/// the fixer must invert it by hand rather than rely on it turning red.
+/// EVT-01 regression (was the tripwire): event ids never repeat across processes that
+/// share a data directory, and later processes hand out larger ones.
 #[test]
-fn evt01_outbox_sequence_restarts_per_process_tripwire() {
-    if is_child("evt01_outbox_sequence_restarts_per_process_tripwire") {
-        println!(
-            "CHILD_RESULT={}",
-            prkdb::outbox::make_outbox_id_for_type::<TwEvent>(None)
-        );
+fn evt01_event_ids_do_not_repeat_across_processes() {
+    const NAME: &str = "evt01_event_ids_do_not_repeat_across_processes";
+    if is_child(NAME) {
+        let dir = std::env::var("PRKDB_TRIPWIRE_DIR").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let seq = rt.block_on(async {
+            let db = WalStorageAdapter::new(wal_config(std::path::Path::new(&dir))).unwrap();
+            db.event_append("tw_event:0", b"e").await.unwrap()
+        });
+        println!("CHILD_RESULT={}", seq.raw());
         return;
     }
-    let first = child_result("evt01_outbox_sequence_restarts_per_process_tripwire");
-    let second = child_result("evt01_outbox_sequence_restarts_per_process_tripwire");
-    assert_eq!(first, second, "EVT-01 appears fixed: invert this tripwire");
+    let dir = tempfile::tempdir().unwrap();
+    let run = || {
+        child_result_in(NAME, Some(dir.path()))
+            .parse::<u64>()
+            .unwrap()
+    };
+    let first = run();
+    let second = run();
+    assert!(second > first, "event ID reused {first} then {second}");
 }
 
 /// TXN-04: default isolation is ReadCommitted (D5 makes it Serializable).
@@ -194,4 +230,54 @@ fn txn04_default_isolation_is_read_committed_tripwire() {
         IsolationLevel::ReadCommitted,
         "TXN-04 appears fixed: invert this tripwire"
     );
+}
+
+/// Appends three frames to a fresh log in `dir`, closes it, then writes one hand-encoded
+/// frame with kind 99 and a valid CRC after them, at the end of the only segment. Returns
+/// the segment's path and its length with the extra frame.
+fn log_ending_in_a_valid_frame_of_unknown_kind(dir: &std::path::Path) -> (std::path::PathBuf, u64) {
+    use prkdb_core::vfs::StdVfs;
+    use prkdb_core::wal::{segment::segment_file_name, Wal, WalOptions};
+    let opts = WalOptions::from_config(&wal_config(dir));
+    let (wal, _) = Wal::open(Arc::new(StdVfs), dir, opts, 1, &mut |_, _, _| Ok(())).unwrap();
+    for i in 0..3u8 {
+        wal.append_blocking(vec![i; 16], None).unwrap();
+    }
+    wal.close().unwrap();
+
+    let (lsn, kind, payload) = (4u64, 99u8, b"a later build's frame");
+    let mut crc_input = lsn.to_le_bytes().to_vec();
+    crc_input.push(kind);
+    crc_input.extend_from_slice(payload);
+    let mut frame = (payload.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(&crc32fast::hash(&crc_input).to_le_bytes());
+    frame.extend_from_slice(&lsn.to_le_bytes());
+    frame.push(kind);
+    frame.extend_from_slice(payload);
+
+    let path = dir.join(segment_file_name(1));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend_from_slice(&frame);
+    std::fs::write(&path, &bytes).unwrap();
+    (path, bytes.len() as u64)
+}
+
+/// STO-11 regression (was the tripwire): a valid frame of a kind this build does not
+/// know, at the end of the last segment, refuses the open as `UnsupportedFormat` and is
+/// never truncated as a torn tail.
+#[test]
+fn sto11_valid_frame_of_unknown_kind_refuses_and_is_never_truncated() {
+    use prkdb_core::vfs::StdVfs;
+    use prkdb_core::wal::{Wal, WalError, WalOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let (path, len) = log_ending_in_a_valid_frame_of_unknown_kind(dir.path());
+    let opts = WalOptions::from_config(&wal_config(dir.path()));
+    let err = Wal::open(Arc::new(StdVfs), dir.path(), opts, 1, &mut |_, _, _| Ok(()))
+        .err()
+        .expect("must refuse to open");
+    assert!(
+        matches!(err, WalError::UnsupportedFormat { path: ref p, .. } if *p == path),
+        "{err}"
+    );
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
 }

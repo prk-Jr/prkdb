@@ -10,42 +10,54 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 |---|---|---|---|
 | 0 | Honesty and tracking | gate_passed | 6/6 |
 | 1 | Harness and baseline | gate_passed | 2/2 |
-| 2 | Format v2 and single-node root fixes | not_started | 0/20 |
+| 2 | Format v2 and single-node root fixes | in_progress | 0/44 |
 | 3 | Semantics | not_started | 0/9 |
-| 4 | Raft | not_started | 0/13 |
+| 4 | Raft | not_started | 0/15 |
 | 5 | Documentation and release | not_started | 0/9 |
 
 ## Findings
 
 | ID | Severity | Phase | Status | Title |
 |---|---|---|---|---|
-| EVT-01 | critical | 2 | open | static OUTBOX_SEQ resets on restart; persisted consumer offsets skip new events |
+| EVT-01 | critical | 2 | fixed | static OUTBOX_SEQ resets on restart; persisted consumer offsets skip new events |
 | RFT-01 | critical | 4 | open | current_term/voted_for start at 0/None and are never persisted; double vote produces two leaders |
 | RFT-02 | critical | 4 | open | Raft log never reloaded; entries stored under a random UUID without index/term |
-| RFT-03 | critical | 4 | open | Commit index computed by ascending sort()/indices[len/2]; wrong majority on even node counts |
+| RFT-03 | critical | 4 | fixed | Commit index computed by ascending sort()/indices[len/2]; wrong majority on even node counts |
 | RFT-04 | critical | 4 | open | log_start_index ignored after compaction/snapshot install; apply loop advances last_applied over gaps |
-| STO-01 | critical | 2 | open | Checkpoint recovery drops pre-checkpoint keys |
-| STO-02 | critical | 2 | open | Writes acked before fsync; SyncMode::Durable never honored |
+| STO-01 | critical | 2 | fixed | Checkpoint recovery drops pre-checkpoint keys |
+| STO-02 | critical | 2 | fixed | Writes acked before fsync; SyncMode::Durable never honored |
 | DOC-02 | high | 5 | open | Rust client samples use PrkDbClient::new without credentials; Python client has no credential parameter |
 | DOC-03 | high | 5 | open | Transactions, TTL, secondary-index, custom-adapter, and ORM doc samples do not compile |
-| EVT-02 | high | 2 | open | Default WAL adapter keeps outbox in memory only; partitioned adapter discards outbox writes and returns Ok |
+| EVT-02 | high | 2 | fixed | Default WAL adapter keeps outbox in memory only; partitioned adapter discards outbox writes and returns Ok |
 | EVT-03 | high | 3 | open | Mixed-partition batch routes all events to the first item's partition |
 | EVT-04 | high | 3 | open | Sled "atomic" outbox methods apply two independent tree batches |
 | EVT-05 | high | 3 | open | put_with_outbox errors fall back to a non-atomic path, hiding real errors |
 | EVT-06 | high | 3 | open | Auto-commit commits inside poll() before processing; no generation fencing; unassigned consumer falls back to partition 0 |
-| KEY-01 | high | 2 | open | Primary keys not namespaced by collection; different types can overwrite each other |
+| KEY-01 | high | 2 | fixed | Primary keys not namespaced by collection; different types can overwrite each other |
 | KEY-02 | high | 2 | open | upsert removes the new record's index entries instead of the old; unique index unenforced |
-| KEY-03 | high | 2 | open | AHasher::default() is randomly seeded per process; a key's partition changes after restart |
+| KEY-03 | high | 2 | fixed | AHasher::default() is randomly seeded per process; a key's partition changes after restart |
 | REL-01 | high | 5 | open | prkdb-client path dep has no version; dry-run failures suppressed; validate_all.sh reports success on failure |
 | RFT-05 | high | 4 | open | Commit waiters keyed by index only; not failed on step-down, so a deposed leader's client can see another leader's entry |
 | RFT-06 | high | 4 | open | ReadIndex heartbeat sends prev_log_index:0 with leader_commit; no no-op on election lets a linearizable read miss an acked write |
 | RFT-07 | high | 4 | open | Failed InstallSnapshot counts toward commit; restore never clears old keys; stale snapshots accepted |
 | RFT-10 | high | 4 | open | CLUSTER_NODES rejects hostnames; 3-node compose cluster cannot start |
-| SCH-02 | high | 2 | open | Schema reload accepts missing descriptors; non-atomic writes; concurrent registrations can reuse a version |
-| STO-06 | high | 2 | open | Four WAL implementations in use; all data writes hash to one shard so fixes do not propagate |
-| STO-07 | high | 2 | open | BatchAccumulator::flush() sleeps and returns Ok while dropping executor errors |
+| RFT-11 | high | 2 | fixed | Peer- or disk-supplied lengths trusted: unbounded bincode decodes, InstallSnapshot length overflow, unbounded snapshot entries |
+| SCH-02 | high | 2 | fixed | Schema reload accepts missing descriptors; non-atomic writes; concurrent registrations can reuse a version |
+| STO-06 | high | 2 | fixed | Four WAL implementations in use; all data writes hash to one shard so fixes do not propagate |
+| STO-07 | high | 2 | fixed | BatchAccumulator::flush() sleeps and returns Ok while dropping executor errors |
+| STO-10 | high | 2 | fixed | No data-directory lock: two processes can open and corrupt the same WAL |
+| STO-11 | high | 2 | fixed | decode_frame checks the frame kind before the CRC: a valid frame of an unknown kind is treated as a torn tail and the active segment is truncated |
+| STO-12 | high | 2 | fixed | Batch::encode accepts an uncompressed batch over MAX_PAYLOAD_LEN when it compresses small; the write is acknowledged and the next open fails with ReplayFailed |
+| STO-13 | high | 2 | fixed | Dropping the last handle does not release the data-directory lock: a reopen right after the drop is refused as Locked |
+| STO-16 | high | 2 | fixed | Opening a data directory under several missing directories syncs only the immediate parent: a power cut can drop the ancestors and an acknowledged Durable write |
+| STO-17 | high | 2 | fixed | The WAL accepts an empty payload and writes a 0-length frame that recovery truncates together with every later acknowledged frame |
+| STO-19 | high | 2 | fixed | WAL short reads expose fabricated bytes and recovery truncates acknowledged Durable frames |
+| STO-22 | high | 2 | fixed | Published stream partitions can be recreated at LSN 1 after identity or WAL loss, while extra numeric directories are ignored |
 | TST-01 | high | 4 | open | Chaos monkey tolerates 20% of acknowledged writes missing |
 | TST-09 | high | 2 | in_progress | Perf gate async WAL and index benchmarks exclude operation work from instruction counts |
+| TST-11 | high | 2 | fixed | FaultFs::power_loss keeps the pre-crash synced baseline: a second power loss can resurrect data the first one lost |
+| TST-12 | high | 2 | fixed | Perf and CI gates pass vacuously: WAL bench rule fails open, compaction tail unenforced, blanket perf_note override, WAL core never mutated |
+| TST-14 | high | 2 | fixed | CLI startup reports success before both transports bind; port fixtures race and can leak failed startup children |
 | TXN-01 | high | 3 | open | Commit writes puts then deletes in separate append_batch calls; crash between leaves a torn commit |
 | TXN-02 | high | 3 | open | Indexed "atomic" transaction loops over independent puts |
 | TXN-03 | high | 3 | open | Serializable read set keeps only the last read hash; ReadCommitted writers bypass the barrier, losing updates |
@@ -54,22 +66,36 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | DOC-07 | medium | 5 | open | prkdb_writer_healthy alert only exported by prkdb-cli serve; /metrics needs Admin; capability split undocumented |
 | DOC-08 | medium | 5 | open | Missing pages: consumer groups, Docker, CLI reference, Raft ops, troubleshooting, Python client, upgrade |
 | DOC-12 | medium | 5 | open | Nothing in CI runs the documented deploy recipes (docker compose up, 3-node setup) |
+| EVT-07 | medium | 2 | fixed | Fast-mode power loss reissues acked LSNs; a change-feed consumer that committed past them silently skips the new records |
 | EVT-09 | medium | 2 | fixed | WebSocket client announces readiness before the server captures the latest offset |
+| KEY-05 | medium | 4 | open | Multi-raft collection catalog is node-local; name-addressed records on multi-raft use raw name:id keys |
+| KEY-09 | medium | 2 | fixed | Stream key routing uses platform-sized Rust Hash framing |
 | RFT-08 | medium | 4 | open | RPC client never sends x-prkdb-cluster-secret; mTLS mode configures no server TLS, so cluster cannot elect |
 | RFT-09 | medium | 4 | open | a_committed_write_replicates_to_every_node failed the unmutated baseline in CI run 34021601202 |
-| STO-03 | medium | 2 | open | WAL append outside publish_barrier can leave the live index pointing at a stale offset |
-| STO-04 | medium | 2 | open | scan_mmap skips CRC on open; torn records become invisible; directories never fsynced |
-| STO-05 | medium | 2 | open | WAL routing uses unstable DefaultHasher; replay ordered by segment id, not global order |
+| STO-03 | medium | 2 | fixed | WAL append outside publish_barrier can leave the live index pointing at a stale offset |
+| STO-04 | medium | 2 | fixed | scan_mmap skips CRC on open; torn records become invisible; directories never fsynced |
+| STO-05 | medium | 2 | fixed | WAL routing uses unstable DefaultHasher; replay ordered by segment id, not global order |
+| STO-14 | medium | 2 | fixed | A runtime WAL scan silently skips the tail of a sealed segment cut exactly between two frames |
+| STO-15 | medium | 2 | fixed | A roll between sampling a scan's cap and listing the segments lets the scan visit frames above the cap |
+| STO-18 | medium | 2 | fixed | RecordBatch has no aggregate decoded-header limit: a 64 MiB body can allocate about 535 MB of empty header tuples |
+| STO-20 | medium | 2 | fixed | A stream directory's kind is unprotected: one flipped bit in FORMAT opens a stream as key/value, and migrations cannot see the kind |
+| STO-21 | medium | 2 | fixed | Unbounded stream partition counts amplify manifests into OS writer threads and file handles |
+| STO-23 | medium | 2 | fixed | Unknown stream and Records versions are classified as corruption, and future FORMAT markers are parsed using the current checksum schema |
+| STO-24 | medium | 2 | fixed | The kind-aware migration marker writer advertises the build's final version instead of each completed step's target |
 | TST-02 | medium | 4 | open | Linearizability workloads use 1 writer, 1 reader, ~25 ops; failed reads dropped |
-| TST-05 | medium | 2 | open | No power-loss (unsynced-data) testing; needs the WAL routed through Vfs |
+| TST-05 | medium | 2 | fixed | No power-loss (unsynced-data) testing; needs the WAL routed through Vfs |
 | TST-06 | medium | 4 | open | No deterministic simulation of the cluster |
+| TST-10 | medium | 4 | open | mTLS cluster test intermittently misses its 15 s replication deadline |
+| TST-13 | medium | 2 | fixed | Wall-clock TTL and timeout tests flake when durable I/O or scheduling is slow |
 | TST-15 | medium | 2 | fixed | Aggregate publish counter test compares snapshots before all writes are accounted |
 | TST-16 | medium | 2 | fixed | Concurrent WebSocket test servers can choose the same random gRPC port |
 | TTL-01 | medium | 3 | open | Expiry deletes without re-checking the version; value and TTL metadata written non-atomically |
 | TXN-04 | medium | 3 | open | Default isolation is ReadCommitted; D5 makes Serializable the default |
 | DOC-10 | low | 5 | open | ignoreDeadLinks: true hides orphaned methodology/status pages |
-| STO-08 | low | 2 | open | WalConfig::segment_bytes ignored by the mmap WAL (segment size hardcoded to 64 MB) |
-| TST-07 | low | 2 | open | No fuzzing of WAL record, segment, snapshot, and proto decoding |
+| EVT-08 | low | 2 | fixed | Versioned group offset decoding changed the public error classification |
+| STO-08 | low | 2 | fixed | WalConfig::segment_bytes ignored by the mmap WAL (segment size hardcoded to 64 MB) |
+| STO-09 | low | 2 | fixed | WalStorageAdapter::new_with_config ignores StorageConfig::cache_capacity (hard-coded 100,000 entries) |
+| TST-07 | low | 2 | fixed | No fuzzing of WAL record, segment, snapshot, and proto decoding |
 | DOC-01 | high | 0 | verified | Cluster docs and compose files misdescribe multi-node setup (env vars, peer auth, metrics auth) |
 | SCH-01 | high | 0 | verified | Schema collection name joined into a path allows writes outside the registry dir |
 | DOC-11 | medium | 0 | verified | Transactions page claims Serializable is the default; code defaults to ReadCommitted |
