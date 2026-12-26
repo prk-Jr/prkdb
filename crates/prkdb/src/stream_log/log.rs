@@ -358,11 +358,7 @@ impl StreamLog {
                 if self.next_offset() > after {
                     return Ok(true);
                 }
-                match self.health() {
-                    WalHealth::Closed => return Err(wal_err(WalError::Closed)),
-                    WalHealth::Poisoned(reason) => return Err(wal_err(WalError::Poisoned(reason))),
-                    _ => {}
-                }
+                check_wait_health(self.health())?;
                 rx.changed().await.map_err(|_| wal_err(WalError::Closed))?;
             }
         };
@@ -436,9 +432,35 @@ impl StreamLog {
     }
 }
 
+fn check_wait_health(health: WalHealth) -> Result<(), StorageError> {
+    match health {
+        WalHealth::Closed => Err(wal_err(WalError::Closed)),
+        WalHealth::Poisoned(reason) => Err(wal_err(WalError::Poisoned(reason))),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_health_surfaces_terminal_errors_only() {
+        check_wait_health(WalHealth::Healthy).unwrap();
+        check_wait_health(WalHealth::Stalled {
+            queued_bytes: 1,
+            oldest_ms: 2,
+        })
+        .unwrap();
+        assert!(matches!(
+            check_wait_health(WalHealth::Closed),
+            Err(StorageError::WriteAbandoned(_))
+        ));
+        assert!(matches!(
+            check_wait_health(WalHealth::Poisoned("sync failed".into())),
+            Err(StorageError::Internal(reason)) if reason.contains("sync failed")
+        ));
+    }
 
     #[test]
     fn replay_schema_failure_keeps_location_and_unsupported_version() {
