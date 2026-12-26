@@ -84,11 +84,18 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLruCache<K, V> {
 
     /// Borrow guarantees the lookup hashes like the stored key, including
     /// when selecting the shard before taking its lock.
+    #[inline]
     pub(super) async fn get_borrowed<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
     {
-        let mut shard = self.shards[self.shard_index(key)].write().await;
+        let lock = &self.shards[self.shard_index(key)];
+        // Avoid constructing the async acquisition future on a quiet shard.
+        // Contended hits still queue for exclusive LRU promotion.
+        let mut shard = match lock.try_write() {
+            Ok(guard) => guard,
+            Err(_) => lock.write().await,
+        };
         shard.map.to_back(key).cloned()
     }
 
@@ -579,6 +586,21 @@ mod tests {
         assert_eq!(cache.len().await, 6);
         cache.clear().await;
         assert!(cache.is_empty().await);
+    }
+
+    #[tokio::test]
+    async fn a_busy_cache_shard_waits_and_promotes_the_hit() {
+        let cache = ShardedLruCache::with_shard_count(2, 1);
+        cache.put(b"one".to_vec(), 1).await;
+        cache.put(b"two".to_vec(), 2).await;
+        let guard = cache.shards[0].write().await;
+        let hit = cache.get_borrowed(&b"one"[..]);
+        tokio::pin!(hit);
+        assert!(futures::poll!(&mut hit).is_pending());
+        drop(guard);
+        assert_eq!(hit.await, Some(1));
+        cache.put(b"three".to_vec(), 3).await;
+        assert_eq!(cache.get_borrowed(&b"two"[..]).await, None);
     }
 
     #[tokio::test]

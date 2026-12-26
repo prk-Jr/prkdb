@@ -288,21 +288,7 @@ impl LogRecord {
         }
 
         let header = ZeroCopyLogHeader::read_from_prefix(bytes)
-            .ok_or_else(|| WalError::Serialization("invalid header".to_string()))?; // read_from_prefix returns Option in recent zerocopy? Or Result?
-                                                                                    // Actually read_from_prefix is for unaligned?
-                                                                                    // Let's use ref_from_prefix or read_from.
-                                                                                    // read_from takes a prefix.
-                                                                                    // Wait, read_from_prefix is available in 0.7?
-                                                                                    // Let's check docs or assume standard usage.
-                                                                                    // If it fails, we'll fix.
-                                                                                    // Actually, `read_from` is safer if we want a copy.
-
-        // Let's use `read_from` on the slice.
-        // But `read_from` might not be available on slice directly without `zerocopy::ByteSlice`.
-        // `ZeroCopyLogHeader::read_from(bytes)`? No.
-        // `ZeroCopyLogHeader::ref_from_prefix(bytes)` returns reference.
-        // We want a value.
-        // Let's try `ZeroCopyLogHeader::read_from_prefix(bytes)`.
+            .ok_or_else(|| WalError::Serialization("invalid header".to_string()))?;
 
         let payload_len = header.payload_len as usize;
 
@@ -314,13 +300,9 @@ impl LogRecord {
 
         let payload = &bytes[ZeroCopyLogHeader::SIZE..ZeroCopyLogHeader::SIZE + payload_len];
 
-        let (operation, _): (LogOperation, usize) = prkdb_types::codec::decode(payload)
-            .map_err(|e| WalError::Serialization(e.to_string()))?;
+        let operation =
+            decode_operation(payload).map_err(|e| WalError::Serialization(e.to_string()))?;
 
-        // Verify checksum
-        // Note: We should verify checksum of the payload bytes directly if possible to avoid re-serialization?
-        // Original implementation calculated checksum of `op_bytes`.
-        // Here `payload` IS `op_bytes`.
         let computed_checksum = crc32fast::hash(payload);
         if computed_checksum != header.checksum {
             return Err(WalError::ChecksumMismatch {
@@ -355,6 +337,44 @@ impl LogRecord {
     }
 }
 
+/// For single writes in the smallest codec tier, validate the lengths
+/// and UTF-8 on borrowed slices before allocating any owned fields. The
+/// leading enum discriminant is a standard bincode u32. Other encodings
+/// and larger inputs use the derived decoder and its scaled claim limit.
+fn decode_operation(payload: &[u8]) -> Result<LogOperation, bincode::error::DecodeError> {
+    use prkdb_types::codec;
+    const LIMIT: usize = 1 << 20;
+    if payload.len() <= LIMIT / codec::CLAIM_PER_INPUT_BYTE {
+        match payload.first() {
+            Some(0) => {
+                let ((_, collection, id, data), _) =
+                    bincode::borrow_decode_from_slice::<(u32, &str, &[u8], &[u8]), _>(
+                        payload,
+                        codec::bounded::<LIMIT>(),
+                    )?;
+                return Ok(LogOperation::Put {
+                    collection: collection.to_owned(),
+                    id: id.to_vec(),
+                    data: data.to_vec(),
+                });
+            }
+            Some(1) => {
+                let ((_, collection, id), _) =
+                    bincode::borrow_decode_from_slice::<(u32, &str, &[u8]), _>(
+                        payload,
+                        codec::bounded::<LIMIT>(),
+                    )?;
+                return Ok(LogOperation::Delete {
+                    collection: collection.to_owned(),
+                    id: id.to_vec(),
+                });
+            }
+            _ => {}
+        }
+    }
+    codec::decode(payload).map(|(operation, _)| operation)
+}
+
 /// Get current timestamp in milliseconds
 fn current_timestamp_ms() -> u64 {
     SystemTime::now()
@@ -366,6 +386,40 @@ fn current_timestamp_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_operation_decoding_agrees_with_bounded_codec() {
+        for size in [0, 1, 250, 251, 65536, 131072] {
+            for op in [
+                LogOperation::Put {
+                    collection: "Δ".into(),
+                    id: vec![2; size],
+                    data: vec![1; 9],
+                },
+                LogOperation::Delete {
+                    collection: "Δ".into(),
+                    id: vec![2; size],
+                },
+            ] {
+                let mut bytes = bincode::encode_to_vec(op, bincode::config::standard()).unwrap();
+                let encoded_len = bytes.len();
+                bytes.push(7);
+                for end in (0..=bytes.len().min(32)).chain(encoded_len - 1..=bytes.len()) {
+                    let input = &bytes[..end];
+                    let expected = prkdb_types::codec::decode::<LogOperation>(input);
+                    let actual = decode_operation(input);
+                    match (actual, expected) {
+                        (Ok(op), Ok((_, used))) => assert_eq!(
+                            bincode::encode_to_vec(op, bincode::config::standard()).unwrap(),
+                            input[..used]
+                        ),
+                        (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                        _ => panic!("different acceptance at size {size}, end {end}"),
+                    }
+                }
+            }
+        }
+    }
 
     /// RFT-11: a payload whose `collection` string declares 2^62 bytes is an error, not
     /// an allocation (the payload is decoded before its checksum is checked).

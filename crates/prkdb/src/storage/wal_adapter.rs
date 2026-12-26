@@ -1142,6 +1142,7 @@ impl WalStorageAdapter {
     /// while the index has moved on from `loc`. A frame without the key that the index
     /// still points at reads as absent (a stale or corrupt entry must not answer with
     /// another key's value).
+    #[inline]
     async fn read_at(&self, key: &[u8], loc: RecordLoc) -> Result<ReadAt, StorageError> {
         let metrics = &self.inner.metrics;
         if let Some((lsn, value)) = self.inner.cache.get_borrowed(key).await {
@@ -1153,6 +1154,13 @@ impl WalStorageAdapter {
         }
         metrics.record_cache_miss();
 
+        self.read_uncached(key, loc).await
+    }
+
+    // Keep WAL reads and batch decoding out of the cache-hit path.
+    #[inline(never)]
+    async fn read_uncached(&self, key: &[u8], loc: RecordLoc) -> Result<ReadAt, StorageError> {
+        let metrics = &self.inner.metrics;
         let payload = match self.inner.wal.read(loc) {
             Ok(payload) => payload,
             Err(WalError::Moved { .. }) => return Ok(ReadAt::Stale),
@@ -1179,6 +1187,7 @@ impl WalStorageAdapter {
     /// [`STALE_READ_RETRIES`] times) when compaction moved its frame. A key the index no
     /// longer holds reads as absent; one whose location is still stale after the retries
     /// is reported as corruption.
+    #[inline]
     async fn read_value(
         &self,
         key: &[u8],
@@ -2352,6 +2361,24 @@ mod tests {
 
         // Clean up
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_cached_value_is_a_single_miss_then_a_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WalStorageAdapter::builder(dir.path().to_owned())
+            .build()
+            .unwrap();
+        db.put(b"k", b"old").await.unwrap();
+        let stale = db.inner.cache.get_borrowed(&b"k"[..]).await.unwrap();
+        db.put(b"k", b"new").await.unwrap();
+        db.inner.cache.put(b"k".to_vec(), stale).await;
+        let before = db.metrics();
+        assert_eq!(db.get(b"k").await.unwrap().unwrap(), b"new");
+        assert_eq!(db.get(b"k").await.unwrap().unwrap(), b"new");
+        let after = db.metrics();
+        assert_eq!(after.cache_misses - before.cache_misses, 1);
+        assert_eq!(after.cache_hits - before.cache_hits, 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

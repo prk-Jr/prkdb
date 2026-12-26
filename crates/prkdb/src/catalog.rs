@@ -138,7 +138,6 @@ fn registry_for(lock: &AllocationLock) -> Arc<TypeRegistry> {
 pub struct Catalog {
     storage: Arc<dyn StorageAdapter>,
     ns: Vec<u8>,
-    cache: DashMap<String, CollectionId>,
     names: DashMap<CollectionId, String>,
     /// Ids already resolved for a type in this catalog: the typed hot path (one
     /// `TypeId` hash, no name hashing, no registry check after the first use).
@@ -160,7 +159,6 @@ impl Catalog {
         Self {
             storage,
             ns,
-            cache: DashMap::new(),
             names: DashMap::new(),
             typed: DashMap::new(),
             records: DashMap::new(),
@@ -246,7 +244,7 @@ impl Catalog {
         }
         self.claim(ty, name)?;
         let id = self.allocate(name, ty.name, ty.encoding).await?;
-        self.check_recorded_type(ty, name).await?;
+        self.check_recorded_type(ty, name)?;
         self.typed.insert(ty.id, id);
         Ok(id)
     }
@@ -263,7 +261,7 @@ impl Catalog {
         let Some(id) = self.lookup(name).await? else {
             return Ok(None);
         };
-        self.check_recorded_type(ty, name).await?;
+        self.check_recorded_type(ty, name)?;
         self.typed.insert(ty.id, id);
         Ok(Some(id))
     }
@@ -289,25 +287,26 @@ impl Catalog {
     /// Logs (never refuses) a forward entry recorded by a different type name: after a
     /// restart the registry is empty, and a type moved to another module must keep its
     /// data.
-    async fn check_recorded_type(
-        &self,
-        ty: CollectionType,
-        name: &str,
-    ) -> Result<(), StorageError> {
-        if let Some(entry) = self.read_forward_entry(name).await? {
-            let recorded = entry.type_name;
-            if !recorded.is_empty() && recorded != ty.name {
-                tracing::warn!(
-                    collection = name,
-                    recorded = %recorded,
-                    current = ty.name,
-                    "collection {name} was created by type {recorded} and is now used by \
-                     {}; if these are different types they share records (pin a name with \
-                     #[collection(name = \"...\")])",
-                    ty.name
-                );
-            }
+    fn check_recorded_type(&self, ty: CollectionType, name: &str) -> Result<(), StorageError> {
+        // Both lookup and allocation cache the complete immutable entry.
+        // Release the map guard before invoking a subscriber.
+        let entry = self.records.get(name).ok_or_else(|| {
+            StorageError::Internal("resolved collection missing from catalog cache".into())
+        })?;
+        if entry.type_name.is_empty() || entry.type_name == ty.name {
+            return Ok(());
         }
+        let recorded = entry.type_name.clone();
+        drop(entry);
+        tracing::warn!(
+            collection = name,
+            recorded = %recorded,
+            current = ty.name,
+            "collection {name} was created by type {recorded} and is now used by \
+             {}; if these are different types they share records (pin a name with \
+             #[collection(name = \"...\")])",
+            ty.name
+        );
         Ok(())
     }
 
@@ -319,15 +318,15 @@ impl Catalog {
         encoding: ValueEncoding,
     ) -> Result<CollectionId, StorageError> {
         Self::validate_name(name)?;
-        if let Some(id) = self.cache.get(name) {
-            return Ok(*id);
+        if let Some(entry) = self.records.get(name) {
+            return Ok(entry.id);
         }
         // The key is stable across the allocation lock. Read the entry again
         // under the lock, reusing the encoding even when another writer won.
         let forward_key = self.forward_key(name)?;
         if let Some(entry) = self.read_forward_at(name, &forward_key).await? {
             let id = entry.id;
-            self.remember(name, id);
+            self.remember_reverse(name, id);
             return Ok(id);
         }
 
@@ -336,7 +335,7 @@ impl Catalog {
         // Another `Catalog` over this storage may have allocated it while this one waited.
         if let Some(entry) = self.read_forward_at(name, &forward_key).await? {
             let id = entry.id;
-            self.remember(name, id);
+            self.remember_reverse(name, id);
             return Ok(id);
         }
 
@@ -367,7 +366,17 @@ impl Catalog {
         ]
         .concat();
         self.storage.put(&forward_key, &forward).await?;
-        self.remember(name, id);
+        // The forward entry is immutable. Publish to the same cache as
+        // read_forward_at only after the last storage write succeeds.
+        self.records.insert(
+            name.to_owned(),
+            CollectionRecord {
+                id,
+                encoding,
+                type_name: type_name.to_owned(),
+            },
+        );
+        self.remember_reverse(name, id);
         Ok(id)
     }
 
@@ -377,12 +386,12 @@ impl Catalog {
         if Self::validate_name(name).is_err() {
             return Ok(None);
         }
-        if let Some(id) = self.cache.get(name) {
-            return Ok(Some(*id));
+        if let Some(entry) = self.records.get(name) {
+            return Ok(Some(entry.id));
         }
         let found = self.read_forward(name).await?;
         if let Some(id) = found {
-            self.remember(name, id);
+            self.remember_reverse(name, id);
         }
         Ok(found)
     }
@@ -419,7 +428,7 @@ impl Catalog {
         if Self::validate_name(&name).is_err() || self.read_forward(&name).await? != Some(id) {
             return Ok(None);
         }
-        self.remember(&name, id);
+        self.remember_reverse(&name, id);
         Ok(Some(name))
     }
 
@@ -431,16 +440,17 @@ impl Catalog {
             let Ok(name) = String::from_utf8(key[prefix.len()..].to_vec()) else {
                 continue;
             };
-            let id = decode_forward(&value)?.id;
-            self.remember(&name, id);
+            let entry = decode_forward(&value)?;
+            let id = entry.id;
+            self.records.insert(name.clone(), entry);
+            self.remember_reverse(&name, id);
             out.push((name, id));
         }
         out.sort();
         Ok(out)
     }
 
-    fn remember(&self, name: &str, id: CollectionId) {
-        self.cache.insert(name.to_string(), id);
+    fn remember_reverse(&self, name: &str, id: CollectionId) {
         self.names.insert(id, name.to_string());
     }
 
@@ -517,6 +527,72 @@ fn decode_u32(bytes: &[u8], what: &str) -> Result<u32, StorageError> {
 mod tests {
     use super::*;
     use crate::storage::InMemoryAdapter;
+
+    #[tokio::test]
+    async fn typed_registration_does_not_read_back_its_own_publication() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Default)]
+        struct Store {
+            inner: InMemoryAdapter,
+            reads: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl StorageAdapter for Store {
+            async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.get(key).await
+            }
+            async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+                self.inner.put(key, value).await
+            }
+            async fn scan_prefix(
+                &self,
+                prefix: &[u8],
+            ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+                self.inner.scan_prefix(prefix).await
+            }
+            async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+                self.inner.delete(key).await
+            }
+        }
+        let store = Arc::new(Store::default());
+        let ty = CollectionType {
+            id: TypeId::of::<Store>(),
+            name: "Store",
+            encoding: ValueEncoding::Json,
+        };
+        let cat = Catalog::new(store.clone(), vec![]);
+        let id = cat.id_for_type(ty, "orders").await.unwrap();
+        let expected = CollectionRecord {
+            id,
+            type_name: "Store".to_owned(),
+            encoding: ValueEncoding::Json,
+        };
+        assert_eq!(
+            cat.recorded("orders").await.unwrap().as_ref(),
+            Some(&expected)
+        );
+        // Two forward lookups straddle the allocation lock, then one counter read.
+        assert_eq!(store.reads.swap(0, Ordering::Relaxed), 3);
+        let reopened = Catalog::new(store.clone(), vec![]);
+        assert_eq!(reopened.id_for_type(ty, "orders").await.unwrap(), id);
+        assert_eq!(
+            reopened.recorded("orders").await.unwrap().as_ref(),
+            Some(&expected)
+        );
+        assert_eq!(store.reads.swap(0, Ordering::Relaxed), 1);
+        let listed = Catalog::new(store.clone(), vec![]);
+        assert_eq!(
+            listed.list().await.unwrap(),
+            vec![("orders".to_owned(), id)]
+        );
+        assert_eq!(listed.lookup_type(ty, "orders").await.unwrap(), Some(id));
+        assert_eq!(
+            listed.recorded("orders").await.unwrap().as_ref(),
+            Some(&expected)
+        );
+        assert_eq!(store.reads.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn names_are_validated() {
