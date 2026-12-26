@@ -392,6 +392,22 @@ impl InProcessCluster {
         None
     }
 
+    /// Bracket the role and identity reads with term reads so a changing
+    /// term cannot assign one term's leader to a different election.
+    pub async fn election_observations(&self) -> Vec<(u64, u64, RaftState, Option<u64>, u64)> {
+        let mut sample = Vec::new();
+        for (id, raft) in self.running() {
+            sample.push((
+                id,
+                raft.current_term().await,
+                raft.get_state().await,
+                raft.get_leader().await,
+                raft.current_term().await,
+            ));
+        }
+        sample
+    }
+
     /// Leaders in the highest term any node currently reports.
     ///
     /// Election safety is a per-term property: two nodes both claiming leadership is
