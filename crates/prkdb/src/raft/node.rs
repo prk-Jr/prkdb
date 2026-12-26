@@ -2520,6 +2520,12 @@ mod tests {
         assert!(node.replication_guard(4).await.is_some());
         let (tx, mut rx) = oneshot::channel();
         node.register_commit_waiter(4, 1, tx).await;
+        node.observe_term(4).await;
+        assert!(node.replication_guard(4).await.is_some());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
         node.observe_term(5).await;
         assert!(node.replication_guard(4).await.is_none());
         assert!(node.replication_guard(5).await.is_none());
