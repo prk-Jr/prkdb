@@ -794,3 +794,26 @@ async fn batch_delete_removes_each_requested_record_and_reports_each_result() {
     assert!(items.get(&3).await.unwrap().is_none());
     assert!(items.get(&2).await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn batch_get_preserves_misses_duplicates_and_request_order() {
+    let db = prkdb::PrkDb::builder()
+        .with_storage(InMemoryAdapter::new())
+        .build()
+        .unwrap();
+    let items = db.collection::<RangeItem>();
+    assert!(items.get_batch(vec![]).await.unwrap().is_empty());
+    assert_eq!(items.get_batch(vec![1, 2]).await.unwrap(), vec![None, None]);
+    for id in [1, 3] {
+        items.put(RangeItem { id }).await.unwrap();
+    }
+    assert_eq!(
+        items.get_batch(vec![3, 2, 1, 3]).await.unwrap(),
+        vec![
+            Some(RangeItem { id: 3 }),
+            None,
+            Some(RangeItem { id: 1 }),
+            Some(RangeItem { id: 3 })
+        ]
+    );
+}

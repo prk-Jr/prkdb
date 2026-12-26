@@ -75,3 +75,51 @@ async fn every_clone_of_a_batched_handle_sees_the_failure() {
         );
     }
 }
+
+// A record can be serialized even when its standalone primary key is invalid.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize)]
+struct CheckedId(u64);
+
+impl serde::Serialize for CheckedId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0 == 0 {
+            return Err(serde::ser::Error::custom("invalid zero key"));
+        }
+        serializer.serialize_u64(self.0)
+    }
+}
+
+fn raw_id<S: serde::Serializer>(id: &CheckedId, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(id.0)
+}
+
+#[derive(Collection, serde::Serialize, serde::Deserialize, Clone, Debug)]
+struct CheckedItem {
+    #[id]
+    #[serde(serialize_with = "raw_id")]
+    id: CheckedId,
+}
+
+#[tokio::test]
+async fn flush_counts_each_rejected_key_and_reports_the_first_error() {
+    let db = PrkDb::builder().build().unwrap();
+    let handle =
+        db.collection::<CheckedItem>()
+            .with_batching(prkdb_core::batch_config::BatchConfig {
+                max_batch_size: 3,
+                ..Default::default()
+            });
+    for key in [0, 1, 0] {
+        handle
+            .put(CheckedItem { id: CheckedId(key) })
+            .await
+            .unwrap();
+    }
+    let err = handle.flush().await.unwrap_err();
+    assert!(
+        matches!(err, DbError::Storage(StorageError::Serialization(ref msg))
+        if msg.contains("2 of 3 batched writes failed") && msg.contains("invalid zero key")),
+        "{err:?}"
+    );
+    assert!(handle.get(&CheckedId(1)).await.unwrap().is_some());
+}
