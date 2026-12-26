@@ -817,3 +817,78 @@ async fn batch_get_preserves_misses_duplicates_and_request_order() {
         ]
     );
 }
+
+#[tokio::test]
+async fn latest_offset_tracks_the_next_sequence_in_each_partition() {
+    let db = prkdb::PrkDb::builder().build().unwrap();
+    let store = db.storage();
+    store.event_append("orders:2", b"old").await.unwrap();
+    let last = store.event_append("orders:2", b"new").await.unwrap();
+    let other = store.event_append("orders:1", b"other").await.unwrap();
+    store
+        .event_append("customers:2", b"unrelated")
+        .await
+        .unwrap();
+    for (partition, expected) in [(2, last.raw() + 1), (1, other.raw() + 1), (0, 0)] {
+        assert_eq!(
+            db.get_collection_latest_offset("orders", partition)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn collection_samples_return_the_selected_records_and_respect_the_limit() {
+    let db = prkdb::PrkDb::builder()
+        .with_namespace("shop")
+        .build()
+        .unwrap();
+    db.put_collection_record("orders", "2", br#"{"id":"2"}"#)
+        .await
+        .unwrap();
+    db.put_collection_record("orders", "1", br#"{"id":"1"}"#)
+        .await
+        .unwrap();
+    db.put_collection_record("people", "1", br#"{"id":"other"}"#)
+        .await
+        .unwrap();
+    assert!(db.sample_collection("orders", 0).await.unwrap().is_empty());
+    let one = db.sample_collection("orders", 1).await.unwrap();
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0]["value"], serde_json::json!({"id":"1"}));
+    let both = db.sample_collection("orders", 3).await.unwrap();
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0], one[0]);
+    assert_eq!(both[1]["value"], serde_json::json!({"id":"2"}));
+}
+
+#[tokio::test]
+async fn partition_reports_count_event_keys_and_payloads_in_each_stream() {
+    let db = prkdb::PrkDb::builder().build().unwrap();
+    let store = db.storage();
+    let first = store.event_append("orders:4", b"first").await.unwrap();
+    let other = store.event_append("orders:2", b"x").await.unwrap();
+    let last = store.event_append("orders:4", b"last").await.unwrap();
+    store.event_append("other:4", b"ignore").await.unwrap();
+    let bytes2 = (format!("orders:2:{other}").len() + 1) as u64;
+    let bytes4 =
+        (format!("orders:4:{first}").len() + 5 + format!("orders:4:{last}").len() + 4) as u64;
+    let expected = vec![(2, 1, bytes2), (4, 2, bytes4)];
+    assert_eq!(db.get_partitions("orders").await.unwrap(), expected);
+    // Only produced counts and bytes are measured by this API.
+    let produced: Vec<_> = db
+        .get_partition_metrics("orders")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(partition, count, _, bytes, _, _)| (partition, count, bytes))
+        .collect();
+    assert_eq!(produced, expected);
+    assert_eq!(
+        db.get_partition_details("orders", 4).await.unwrap(),
+        Some((2, bytes4, first.raw(), last.raw()))
+    );
+    assert_eq!(db.get_partition_details("orders", 3).await.unwrap(), None);
+}
