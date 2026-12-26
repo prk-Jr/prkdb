@@ -319,6 +319,14 @@ mod snapshot_parse_tests {
     }
 
     #[test]
+    fn snapshot_count_is_bounded_before_allocating_or_parsing_entries() {
+        let body = entry(b"", b"");
+        assert_eq!(parse_snapshot(&snapshot(1, &body)).unwrap().len(), 1);
+        let err = parse_snapshot(&snapshot(2, &body)).unwrap_err();
+        assert!(err.to_string().contains("2 entries cannot fit"), "{err}");
+    }
+
+    #[test]
     fn a_valid_snapshot_parses() {
         let mut body = entry(b"a", b"1");
         body.extend(entry(b"", b""));

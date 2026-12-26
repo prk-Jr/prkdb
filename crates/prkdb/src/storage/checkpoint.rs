@@ -496,6 +496,47 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_buffer_reserves_the_wire_size_for_long_keys() {
+        // A key length multiplied by the fixed entry size can waste nearly
+        // 32 times the necessary memory even when the bytes are correct.
+        let rows = [(vec![42; 4096], loc(1))];
+        let bytes = encode_checkpoint(1, &rows);
+        assert_eq!(bytes.len(), HEADER_LEN + MIN_ENTRY_LEN + 4096 + CRC_LEN);
+        assert_eq!(bytes.capacity(), bytes.len());
+    }
+
+    #[test]
+    fn checkpoint_short_header_fails_before_checksum_validation() {
+        let bytes = encode_checkpoint(0, &[]);
+        assert_eq!(bytes.len(), HEADER_LEN + CRC_LEN);
+        let err = decode_checkpoint(&bytes[..bytes.len() - 1]).unwrap_err();
+        assert!(err.to_string().contains("shorter than"), "{err}");
+    }
+
+    #[test]
+    fn checkpoint_count_is_bounded_by_remaining_bytes_before_allocation() {
+        let mut bytes = encode_checkpoint(1, &[(Vec::new(), loc(1))]);
+        // One minimum entry fits exactly. Claim two and repair the checksum.
+        bytes[HEADER_LEN - 8..HEADER_LEN].copy_from_slice(&2u64.to_le_bytes());
+        let end = bytes.len() - CRC_LEN;
+        let checksum = crc32fast::hash(&bytes[..end]);
+        bytes[end..].copy_from_slice(&checksum.to_le_bytes());
+        let err = decode_checkpoint(&bytes).unwrap_err();
+        assert!(err.to_string().contains("2 entries cannot fit"), "{err}");
+    }
+
+    #[test]
+    fn checkpoint_accepts_the_maximum_payload_length() {
+        let mut location = loc(1);
+        location.payload_len = MAX_PAYLOAD_LEN as u32;
+        let rows = vec![(Vec::new(), location)];
+        assert_eq!(
+            decode_checkpoint(&encode_checkpoint(1, &rows)).unwrap(),
+            (1, rows)
+        );
+    }
+
+    #[test]
     fn outbox_section_is_checked_independently() {
         let rows = vec![(b"key".to_vec(), loc(1))];
         let bytes = encode_indexes(1, &rows, &rows);
