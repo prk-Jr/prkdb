@@ -1251,3 +1251,15 @@ phase = 2
 status = "fixed"
 regression_tests = ["test:crates/prkdb/tests/consumer_tests.rs::offset_group_decode_errors_preserve_deserialization_classification", "test:crates/prkdb/tests/consumer_tests.rs::offset_group_backend_scan_errors_preserve_storage_classification"]
 changes = ["9ff52fda117c3944deac1b0c88f5bd8b9d4f42ad"]
+
+[[finding]]
+id = "KEY-13"
+title = "Maximum cursor page size overflows and loses matching records"
+area = "keys"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["pr-107-review-8bf6f59"]
+evidence = ["crates/prkdb/src/indexed_storage.rs:5610"]
+regression_tests = ["test:crates/prkdb/tests/key_codec.rs::indexed_cursor_handles_the_maximum_page_size", "test:crates/prkdb/tests/key_codec.rs::indexed_cursor_resumes_after_the_last_encoded_key"]
+changes = ["390d5ac78a59dcd190c7aab25fea15945992b4f9"]
