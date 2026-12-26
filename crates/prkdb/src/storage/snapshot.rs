@@ -149,12 +149,25 @@ impl SnapshotReader {
                 Err(e) => Err(StorageError::BackendError(e.to_string())),
             };
         }
-        if let Err(e) = self.reader.read_exact(&mut len_bytes) {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                return Ok(None);
+        // The header count is an upper bound. EOF is valid before the next
+        // entry, but once any length byte arrives all four are required.
+        let read = loop {
+            match self.reader.read(&mut len_bytes) {
+                Ok(0) => return Ok(None),
+                Ok(n) => break n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(StorageError::BackendError(e.to_string())),
             }
-            return Err(StorageError::BackendError(e.to_string()));
-        }
+        };
+        self.reader
+            .read_exact(&mut len_bytes[read..])
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    StorageError::Corruption("truncated snapshot key length".into())
+                } else {
+                    StorageError::BackendError(e.to_string())
+                }
+            })?;
         let key = read_prefixed(&mut self.reader, u32::from_le_bytes(len_bytes))?;
 
         self.reader
@@ -286,6 +299,91 @@ mod tests {
             } else {
                 assert!(matches!(result, Err(StorageError::Corruption(_))));
             }
+        }
+    }
+
+    fn check_key_length_eof(compression: CompressionType) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("partial");
+        for n in 0..4 {
+            let mut writer =
+                SnapshotWriter::new(&path, SnapshotHeader::new(1, 2, compression)).unwrap();
+            writer.write_entry(b"first", b"value").unwrap();
+            // The gzip member itself is complete. Only the next key length is torn.
+            writer.writer.write_all(&5u32.to_le_bytes()[..n]).unwrap();
+            writer.finish().unwrap();
+            let mut reader = SnapshotReader::open(&path).unwrap();
+            assert_eq!(
+                reader.next_entry().unwrap(),
+                Some((b"first".to_vec(), b"value".to_vec()))
+            );
+            let next = reader.next_entry();
+            if n == 0 {
+                // Concurrent deletes may leave fewer entries than the header count.
+                assert_eq!(next.unwrap(), None);
+            } else {
+                assert!(
+                    matches!(&next, Err(StorageError::Corruption(m)) if m.contains("key length")),
+                    "{compression:?}, {n} bytes: {next:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plain_snapshot_rejects_partial_key_lengths() {
+        check_key_length_eof(CompressionType::None);
+    }
+
+    #[test]
+    fn gzip_snapshot_rejects_partial_key_lengths() {
+        check_key_length_eof(CompressionType::Gzip);
+    }
+
+    #[test]
+    fn key_length_handles_interrupted_and_short_reads() {
+        struct Fragmented(&'static [u8], bool);
+        impl Read for Fragmented {
+            fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let count = dst.len().min(1);
+                self.0.read(&mut dst[..count])
+            }
+        }
+        let mut reader = SnapshotReader {
+            reader: Box::new(Fragmented(b"\x01\0\0\0k\x01\0\0\0v", false)),
+            header: SnapshotHeader::new(1, 2, CompressionType::None),
+            entries_read: 0,
+        };
+        assert_eq!(reader.next_entry().unwrap(), Some((vec![b'k'], vec![b'v'])));
+        assert_eq!(reader.next_entry().unwrap(), None);
+    }
+
+    #[test]
+    fn key_length_propagates_io_failure_before_or_during_a_prefix() {
+        struct FailOnce(bool);
+        impl Read for FailOnce {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    return Err(std::io::Error::other("snapshot source failed"));
+                }
+                Ok(0)
+            }
+        }
+        for prefix in [&b""[..], &b"\x01"[..]] {
+            let mut reader = SnapshotReader {
+                reader: Box::new(prefix.chain(FailOnce(true))),
+                header: SnapshotHeader::new(1, 1, CompressionType::None),
+                entries_read: 0,
+            };
+            let result = reader.next_entry();
+            assert!(
+                matches!(result, Err(StorageError::BackendError(ref m)) if m.contains("snapshot source failed")),
+                "{result:?}"
+            );
         }
     }
 }
