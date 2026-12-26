@@ -1001,3 +1001,337 @@ async fn indexed_cursor_handles_the_maximum_page_size() {
     assert_eq!(records, vec![row(42)]);
     assert!(next.is_none());
 }
+
+async fn populated_index() -> prkdb::indexed_storage::IndexedStorage<InMemoryAdapter> {
+    let db = prkdb::indexed_storage::IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    for (id, label) in [(1, "alpine blue"), (2, "alpha"), (3, "blue")] {
+        db.insert(&IndexedRow {
+            id,
+            label: label.into(),
+        })
+        .await
+        .unwrap();
+    }
+    db
+}
+
+fn ids(rows: Vec<IndexedRow>) -> Vec<u64> {
+    let mut ids: Vec<_> = rows.into_iter().map(|r| r.id).collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn indexed_text_creation_and_search_share_postings() {
+    let db = populated_index().await;
+    for _ in 0..2 {
+        assert_eq!(
+            db.create_text_index::<IndexedRow, _>("label", |item| &item.label)
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            ids(db.search::<IndexedRow>("label", "BLUE").await.unwrap()),
+            [1, 3]
+        );
+        assert_eq!(
+            ids(db.search::<IndexedRow>("label", "alpha").await.unwrap()),
+            [2]
+        );
+    }
+}
+
+#[tokio::test]
+async fn indexed_range_finds_ordinary_inserts() {
+    let db = populated_index().await;
+    let expected = vec![1, 2];
+    assert_eq!(
+        ids(db
+            .query_range_lockfree::<IndexedRow>("label", &"alpha", &"alpine blue")
+            .await
+            .unwrap()),
+        expected
+    );
+    assert_eq!(
+        ids(db
+            .query_range::<IndexedRow>("label", &"alpha", &"alpine blue")
+            .await
+            .unwrap()),
+        [2]
+    );
+    let ordered = db
+        .query_range::<IndexedRow>("label", &"alpha", &"b")
+        .await
+        .unwrap();
+    assert_eq!(
+        ordered.into_iter().map(|r| r.id).collect::<Vec<_>>(),
+        [2, 1]
+    );
+}
+
+#[tokio::test]
+async fn indexed_prefix_uses_the_string_prefix_without_a_closing_json_quote() {
+    let db = populated_index().await;
+    assert_eq!(
+        ids(db.query_prefix::<IndexedRow>("label", "alp").await.unwrap()),
+        [1, 2]
+    );
+    assert_eq!(
+        ids(db
+            .query_prefix::<IndexedRow>("label", "alpha")
+            .await
+            .unwrap()),
+        [2]
+    );
+    assert_eq!(
+        ids(db.query_prefix::<IndexedRow>("label", "").await.unwrap()),
+        [1, 2, 3]
+    );
+}
+
+#[tokio::test]
+async fn indexed_compound_lookup_and_filtered_pages_return_matching_rows() {
+    let db = populated_index().await;
+    assert_eq!(db.count::<IndexedRow>().await.unwrap(), 3);
+    assert!(db.exists::<IndexedRow>(&2).await.unwrap());
+    assert!(!db.exists::<IndexedRow>(&4).await.unwrap());
+    assert_eq!(
+        db.create_compound_index::<IndexedRow, _>("pair", |r| vec![
+            r.label.clone(),
+            r.id.to_string()
+        ])
+        .await
+        .unwrap(),
+        3
+    );
+    assert_eq!(
+        ids(db
+            .query_compound::<IndexedRow>("pair", vec!["blue".into(), "3".into()])
+            .await
+            .unwrap()),
+        [3]
+    );
+    assert_eq!(
+        ids(db.filter::<IndexedRow, _>(|r| r.id != 2).await.unwrap()),
+        [1, 3]
+    );
+    assert_eq!(ids(db.paginate::<IndexedRow>(1, 1).await.unwrap()), [2]);
+    assert_eq!(
+        ids(db
+            .filter_paginated::<IndexedRow, _>(|r| r.id != 2, 1, 1)
+            .await
+            .unwrap()),
+        [3]
+    );
+}
+
+#[tokio::test]
+async fn indexed_pages_use_live_postings() {
+    let db = populated_index().await;
+    db.insert(&IndexedRow {
+        id: 4,
+        label: "blue".into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        ids(db
+            .query_by_paginated::<IndexedRow>("label", &"blue", 1, 1)
+            .await
+            .unwrap()),
+        [4]
+    );
+}
+
+#[tokio::test]
+async fn indexed_reopen_restores_query_indexes() {
+    use prkdb::indexed_storage::IndexedStorage;
+    let db = populated_index().await;
+    db.create_text_index::<IndexedRow, _>("label", |r| &r.label)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("indexes");
+    db.save_indexes(&path).await.unwrap();
+    let reopened = IndexedStorage::load_from(db.inner().clone(), &path)
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(reopened
+            .query_by::<IndexedRow>("label", &"blue")
+            .await
+            .unwrap()),
+        [3]
+    );
+    assert_eq!(
+        ids(reopened
+            .search::<IndexedRow>("label", "blue!")
+            .await
+            .unwrap()),
+        [1, 3]
+    );
+}
+
+#[tokio::test]
+async fn indexed_batch_writes_and_removals_share_one_ordered_view() {
+    use prkdb::indexed_storage::IndexedStorage;
+    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    let rows = [row(10), row(11), row(12)];
+    assert_eq!(db.insert_batch(&rows).await.unwrap(), 3);
+    assert_eq!(
+        ids(db.query_prefix::<IndexedRow>("label", "sa").await.unwrap()),
+        [10, 11, 12]
+    );
+    assert_eq!(
+        db.upsert_batch(&[row(10), row(11), row(13)]).await.unwrap(),
+        2
+    );
+    assert_eq!(db.delete_batch(&rows[1..]).await.unwrap(), 2);
+    db.delete(&rows[0]).await.unwrap();
+    assert_eq!(db.index_stats().await["indexed_rows"], 1);
+    assert_eq!(db.collection_stats::<IndexedRow>().await.total_entries, 1);
+    assert_eq!(
+        db.all_collection_stats().await["indexed_rows"].unique_values,
+        1
+    );
+    assert_eq!(db.all::<IndexedRow>().await.unwrap(), [row(13)]);
+    assert_eq!(
+        db.query_range::<IndexedRow>("label", &"s", &"t")
+            .await
+            .unwrap(),
+        [row(13)]
+    );
+}
+
+#[tokio::test]
+async fn indexed_boundaries_and_escaped_prefixes() {
+    let db = populated_index().await;
+    let special = IndexedRow {
+        id: 4,
+        label: "東京\n\"\\street".into(),
+    };
+    db.insert(&special).await.unwrap();
+    assert_eq!(
+        ids(db
+            .query_prefix::<IndexedRow>("label", "東京\n\"\\")
+            .await
+            .unwrap()),
+        [4]
+    );
+    assert!(db
+        .query_range::<IndexedRow>("label", &"blue", &"alpha")
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(db
+        .query_range_lockfree::<IndexedRow>("label", &"blue", &"alpha")
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        ids(db
+            .query_range_lockfree::<IndexedRow>("label", &"blue", &"blue")
+            .await
+            .unwrap()),
+        [3]
+    );
+    assert!(db
+        .query_range::<IndexedRow>("label", &"blue", &"blue")
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn indexed_rebuild_replaces_prior_postings_and_preserves_other_fields() {
+    use prkdb::indexed_storage::IndexedStorage;
+    let db = populated_index().await;
+    db.create_text_index::<IndexedRow, _>("body", |r| &r.label)
+        .await
+        .unwrap();
+    let ranked = db
+        .search::<IndexedRow>("body", "blue,alpine")
+        .await
+        .unwrap();
+    assert_eq!(ranked[0].id, 1);
+    assert_eq!(ids(ranked), [1, 3]);
+    db.create_text_index::<IndexedRow, _>("body", |_| "updated")
+        .await
+        .unwrap();
+    assert!(db
+        .search::<IndexedRow>("body", "blue")
+        .await
+        .unwrap()
+        .is_empty());
+    db.create_compound_index::<IndexedRow, _>("pair", |r| vec![r.label.clone(), r.id.to_string()])
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("manual");
+    db.save_indexes(&path).await.unwrap();
+    let restored = IndexedStorage::new(db.inner().clone());
+    restored.load_indexes(&path).await.unwrap();
+    assert_eq!(
+        ids(restored
+            .query_compound::<IndexedRow>("pair", vec!["blue".into(), "3".into()])
+            .await
+            .unwrap()),
+        [3]
+    );
+    assert_eq!(
+        ids(restored
+            .search::<IndexedRow>("body", "updated")
+            .await
+            .unwrap()),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        ids(restored
+            .query_prefix::<IndexedRow>("label", "al")
+            .await
+            .unwrap()),
+        [1, 2]
+    );
+}
+
+#[tokio::test]
+async fn indexed_v1_snapshot_preserves_the_existing_byte_layout() {
+    use prkdb::indexed_storage::IndexedStorage;
+    use prkdb_types::storage::StorageAdapter;
+    use std::collections::BTreeMap;
+    let storage = Arc::new(InMemoryAdapter::new());
+    let db = IndexedStorage::new(storage.clone());
+    db.insert(&row(7)).await.unwrap();
+    let encoded = serde_json::to_vec(&row(7)).unwrap();
+    let key = storage
+        .scan_prefix(&[])
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(_, data)| *data == encoded)
+        .unwrap()
+        .0;
+    let values = BTreeMap::from([(serde_json::to_vec("same").unwrap(), vec![key])]);
+    let fields = BTreeMap::from([("label", values)]);
+    // v1 stores the version and collection map, then field, compound and text maps.
+    let empty = BTreeMap::<String, Vec<u8>>::new();
+    let snapshot = (
+        1u32,
+        BTreeMap::from([("indexed_rows", (fields, &empty, &empty))]),
+    );
+    let bytes = bincode::serde::encode_to_vec(snapshot, bincode::config::standard()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v1");
+    std::fs::write(&path, &bytes).unwrap();
+    let reopened = IndexedStorage::load_from(storage, &path).await.unwrap();
+    assert_eq!(
+        reopened
+            .query_by::<IndexedRow>("label", &"same")
+            .await
+            .unwrap(),
+        [row(7)]
+    );
+    reopened.save_indexes(&path).await.unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
