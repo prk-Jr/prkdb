@@ -52,6 +52,7 @@
 #![allow(dead_code)]
 
 use prkdb::raft::command::Command;
+use prkdb::raft::{rpc::raft_service_server::RaftServiceServer, service::RaftServiceImpl};
 use prkdb::raft::{
     ClusterConfig, PartitionManager, PrkDbStateMachine, RaftNode, RaftState, RpcClientPool,
 };
@@ -62,6 +63,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 
 /// How a read is served. Mirrors the three modes the database actually offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,25 +243,21 @@ impl InProcessCluster {
         let base = cluster_id * 1_000 + 1;
         let ids: Vec<u64> = (0..n as u64).map(|i| base + i).collect();
 
-        let ports = super::free_ports(n).await;
-        let peers: Vec<(u64, SocketAddr)> = ids
-            .iter()
-            .zip(&ports)
-            .map(|(id, port)| {
-                (
-                    *id,
-                    format!("127.0.0.1:{port}")
-                        .parse()
-                        .expect("loopback address with a valid port"),
-                )
-            })
-            .collect();
+        // Keep every endpoint bound from discovery through serving. A
+        // quorum can otherwise hide a third server that failed to bind.
+        let mut peers = Vec::with_capacity(n);
+        let mut listeners = Vec::with_capacity(n);
+        for &id in &ids {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            peers.push((id, listener.local_addr()?));
+            listeners.push((id, listener));
+        }
 
         let mut nodes = HashMap::new();
-        for (id, addr) in &peers {
+        for (id, listener) in listeners {
             nodes.insert(
-                *id,
-                Self::spawn_node(*id, *addr, peers.clone(), pki.clone())?,
+                id,
+                Self::spawn_node(id, listener, peers.clone(), pki.clone())?,
             );
         }
 
@@ -273,10 +272,11 @@ impl InProcessCluster {
 
     fn spawn_node(
         id: u64,
-        addr: SocketAddr,
+        listener: TcpListener,
         peers: Vec<(u64, SocketAddr)>,
         pki: Option<Arc<ClusterPki>>,
     ) -> anyhow::Result<Node> {
+        let addr = listener.local_addr()?;
         let dir = TempDir::new()?;
         let config = ClusterConfig {
             local_node_id: id,
@@ -308,27 +308,23 @@ impl InProcessCluster {
                 domain: "localhost".to_string(),
             }),
         };
-        manager.start_all(Arc::new(pool), &[]);
-
-        let serving = manager.clone();
-        let server = match &pki {
-            None => tokio::spawn(async move {
-                let _ = prkdb::raft::server::start_raft_server(serving, addr).await;
-            }),
-            Some(pki) => {
-                let tls = prkdb::raft::server::TlsConfig {
-                    cert_path: pki.cert_path.clone(),
-                    key_path: pki.key_path.clone(),
-                    // Requiring a client CA is what makes this mutual rather than
-                    // one-way TLS; without it the interceptor sees no certificate and
-                    // refuses every peer.
-                    ca_path: Some(pki.ca_path.clone()),
-                };
-                tokio::spawn(async move {
-                    let _ = prkdb::raft::server::start_raft_server_tls(serving, addr, tls).await;
-                })
+        let mut builder = Server::builder();
+        if let Some(pki) = &pki {
+            let tls = ServerTlsConfig::new()
+                .identity(Identity::from_pem(&pki.cert_pem, &pki.key_pem))
+                .client_ca_root(Certificate::from_pem(&pki.ca_pem));
+            builder = builder.tls_config(tls)?;
+        }
+        let router = builder.add_service(RaftServiceServer::new(RaftServiceImpl::new(
+            manager.clone(),
+        )));
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server = tokio::spawn(async move {
+            if let Err(error) = router.serve_with_incoming(incoming).await {
+                eprintln!("Raft node {id} at {addr} stopped serving: {error}");
             }
-        };
+        });
+        manager.start_all(Arc::new(pool), &[]);
 
         let raft = manager
             .get_partition(0)
@@ -342,6 +338,13 @@ impl InProcessCluster {
             _dir: dir,
             server,
         })
+    }
+
+    pub fn peer_address(&self, id: u64) -> Option<SocketAddr> {
+        self.peers
+            .iter()
+            .find(|(peer, _)| *peer == id)
+            .map(|(_, addr)| *addr)
     }
 
     /// Node ids in this cluster.
@@ -459,8 +462,12 @@ impl InProcessCluster {
         let others: Vec<u64> = self.ids.iter().copied().filter(|n| *n != id).collect();
         self.isolate(&[id], &others).await;
 
-        if let Some(node) = self.nodes.lock().expect("nodes mutex").remove(&id) {
+        let stopped = self.nodes.lock().expect("nodes mutex").remove(&id);
+        if let Some(node) = stopped {
             node.server.abort();
+            if let Err(err) = node.server.await {
+                assert!(err.is_cancelled(), "Raft server {id} failed: {err}");
+            }
         }
     }
 
@@ -498,7 +505,8 @@ impl InProcessCluster {
             .map(|(_, addr)| *addr)
             .ok_or_else(|| anyhow::anyhow!("node {id} is not part of this cluster"))?;
 
-        let node = Self::spawn_node(id, addr, self.peers.clone(), self.pki.clone())?;
+        let listener = TcpListener::bind(addr).await?;
+        let node = Self::spawn_node(id, listener, self.peers.clone(), self.pki.clone())?;
         self.nodes.lock().expect("nodes mutex").insert(id, node);
         Ok(())
     }
@@ -671,6 +679,26 @@ impl InProcessCluster {
             }
         }
         true
+    }
+
+    /// Failure diagnostics only. Each field is sampled independently.
+    pub async fn replication_report(&self, key: &[u8]) -> Vec<String> {
+        let mut report = Vec::new();
+        for &id in &self.ids {
+            let Some(raft) = self.raft_of(id) else {
+                report.push(format!("node {id} stopped"));
+                continue;
+            };
+            let finished = self
+                .nodes
+                .lock()
+                .expect("nodes mutex")
+                .get(&id)
+                .map(|node| node.server.is_finished());
+            report.push(format!("node {id} server_finished={finished:?} term={} role={:?} commit={} applied={} value={:?}",
+                raft.current_term().await, raft.get_state().await, raft.commit_index().await, raft.last_applied().await, self.read_local(id, key).await));
+        }
+        report
     }
 
     /// Block until a leader exists, or fail with a message naming what was waited for.

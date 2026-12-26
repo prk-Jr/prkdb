@@ -68,7 +68,10 @@ async fn a_proposal_commits_and_replicates() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("a committed proposal did not reach every node within 10s");
+    panic!(
+        "a committed proposal did not reach every node within 10s: {:?}",
+        cluster.replication_report(b"users:proposed").await
+    );
 }
 
 /// Writes to different keys all commit and are all visible. Guards against a routing bug
@@ -115,4 +118,21 @@ async fn many_keys_all_commit() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[cfg(feature = "chaos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_reports_an_occupied_peer_address_before_replacing_the_node() {
+    let cluster = InProcessCluster::new(3).await.unwrap();
+    let id = cluster.await_leader(Duration::from_secs(15)).await.unwrap();
+    let addr = cluster.peer_address(id).unwrap();
+    // Hold this exact address through the restart.
+    cluster.stop_node(id).await;
+    let _occupied = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let err = cluster.restart_node(id).await.unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::AddrInUse
+    );
+    assert!(cluster.read_local(id, b"missing").await.is_err());
 }
