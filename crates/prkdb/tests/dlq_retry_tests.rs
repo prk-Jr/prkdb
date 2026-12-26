@@ -56,10 +56,13 @@ async fn dlq_retry_flow() {
         attempts: 0,
         last_error: None,
     };
+    assert!(dlq_is_empty_for::<Ev>(&db).await.unwrap());
     save_dlq_event_for::<Ev>(&db, &rec).await.unwrap();
+    assert!(!dlq_is_empty_for::<Ev>(&db).await.unwrap());
 
     // Retry twice; first will re-enqueue with attempts=1, second should succeed and remove
     drain_dlq_for::<Ev>(&db, 3).await.unwrap();
+    assert!(!dlq_is_empty_for::<Ev>(&db).await.unwrap());
     drain_dlq_for::<Ev>(&db, 3).await.unwrap();
 
     // Ensure outbox (DLQ entries for Ev) is empty now

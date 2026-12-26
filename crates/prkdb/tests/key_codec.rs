@@ -1335,3 +1335,13 @@ async fn indexed_v1_snapshot_preserves_the_existing_byte_layout() {
     reopened.save_indexes(&path).await.unwrap();
     assert_eq!(std::fs::read(path).unwrap(), bytes);
 }
+
+#[test]
+fn id_hints_distinguish_an_empty_string_from_missing_or_trailing_bytes() {
+    use prkdb::keys::{decode_id_hint, encode_id};
+    let empty = encode_id(&"").unwrap();
+    assert_eq!(empty, [0]);
+    assert_eq!(decode_id_hint(&empty).as_deref(), Some(""));
+    assert_eq!(decode_id_hint(&[]), None);
+    assert_eq!(decode_id_hint(&[0, 1]), None);
+}
