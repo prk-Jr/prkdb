@@ -3030,6 +3030,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn future_read_terms_are_refused_before_consulting_local_leadership() {
+        let (storage, _dir) = create_test_storage();
+        let node = RaftNode::new(
+            ClusterConfig::default(),
+            storage,
+            Arc::new(MockStateMachine),
+        );
+        *node.current_term.write().await = 3;
+        // A future-term caller cannot start a quorum round in a term we haven't entered.
+        let _state = node.state.write().await;
+        let request = node.handle_read_index(4);
+        tokio::pin!(request);
+        assert!(matches!(
+            futures::poll!(&mut request),
+            std::task::Poll::Ready(Err(RaftError::NotLeader(None)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_confirmation_rechecks_both_term_and_role_after_quorum() {
+        let (storage, _dir) = create_test_storage();
+        let node = RaftNode::new(
+            ClusterConfig::default(),
+            storage,
+            Arc::new(MockStateMachine),
+        );
+        for (role, term) in [(RaftState::Follower, 3), (RaftState::Leader, 4)] {
+            *node.state.write().await = RaftState::Leader;
+            let mut current = node.current_term.write().await;
+            *current = 3;
+            // A single voter confirms immediately. Holding the term lock parks
+            // the read at its final validation, after that confirmation.
+            let read = node.confirmed_read_index(3);
+            tokio::pin!(read);
+            assert!(futures::poll!(&mut read).is_pending());
+            *current = term;
+            *node.state.write().await = role;
+            drop(current);
+            assert!(matches!(read.await, Err(RaftError::NotLeader(None))));
+        }
+    }
+
+    #[tokio::test]
     async fn a_single_voter_commits_without_a_heartbeat() {
         let (storage, _dir) = create_test_storage();
         let node = Arc::new(RaftNode::new(
