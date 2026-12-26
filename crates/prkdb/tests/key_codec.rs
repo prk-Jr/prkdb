@@ -892,3 +892,93 @@ async fn partition_reports_count_event_keys_and_payloads_in_each_stream() {
     );
     assert_eq!(db.get_partition_details("orders", 3).await.unwrap(), None);
 }
+
+#[derive(
+    prkdb_macros::Collection, serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq,
+)]
+#[collection(name = "indexed_rows")]
+struct IndexedRow {
+    #[id]
+    id: u64,
+    #[index]
+    label: String,
+}
+
+fn row(id: u64) -> IndexedRow {
+    IndexedRow {
+        id,
+        label: "same".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn indexed_changes_report_the_encoded_id_without_its_catalog_prefix() {
+    use prkdb::indexed_storage::{ChangeEvent, IndexedStorage};
+    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    let mut changes = db.watch();
+    let item = row(65537);
+    let encoded = prkdb::keys::encode_id(&item.id).unwrap();
+    db.insert(&item).await.unwrap();
+    let ChangeEvent::Inserted {
+        collection,
+        id,
+        data,
+    } = changes.try_recv().unwrap()
+    else {
+        panic!("missing insert")
+    };
+    assert_eq!(collection, "indexed_rows");
+    assert_eq!(id, encoded);
+    assert_eq!(serde_json::from_slice::<IndexedRow>(&data).unwrap(), item);
+    db.delete(&item).await.unwrap();
+    let ChangeEvent::Deleted { collection, id } = changes.try_recv().unwrap() else {
+        panic!("missing deletion")
+    };
+    assert_eq!(collection, "indexed_rows");
+    assert_eq!(id, encoded);
+}
+
+#[tokio::test]
+async fn indexed_transaction_counts_and_applies_every_buffered_key() {
+    use prkdb::indexed_storage::IndexedStorage;
+    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    db.insert(&row(7)).await.unwrap();
+    let mut tx = db.transaction();
+    tx.insert(&row(251)).unwrap();
+    tx.insert(&row(256)).unwrap();
+    tx.delete(&row(7)).unwrap();
+    assert_eq!(tx.len(), 3);
+    assert_eq!(tx.commit().await.unwrap(), 3);
+    assert_eq!(db.get::<IndexedRow>(&7).await.unwrap(), None);
+    for id in [251, 256] {
+        assert_eq!(db.get::<IndexedRow>(&id).await.unwrap(), Some(row(id)));
+    }
+}
+
+#[tokio::test]
+async fn indexed_cursor_resumes_after_the_last_encoded_key() {
+    use prkdb::indexed_storage::IndexedStorage;
+    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    assert_eq!(
+        db.insert_batch(&[row(256), row(1), row(251)])
+            .await
+            .unwrap(),
+        3
+    );
+    let (first, next) = db
+        .query_with_cursor::<IndexedRow>("label", &"same", None, 2)
+        .await
+        .unwrap();
+    assert_eq!(first, vec![row(1), row(251)]);
+    let cursor = next.unwrap();
+    assert_eq!(
+        decode_key(&cursor).unwrap().2,
+        prkdb::keys::encode_id(&251u64).unwrap()
+    );
+    let (last, end) = db
+        .query_with_cursor::<IndexedRow>("label", &"same", Some(&cursor), 2)
+        .await
+        .unwrap();
+    assert_eq!(last, vec![row(256)]);
+    assert!(end.is_none());
+}
