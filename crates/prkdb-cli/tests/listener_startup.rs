@@ -227,3 +227,28 @@ async fn sigterm_immediately_after_listening_record_exits_gracefully() {
         process.diagnostics()
     );
 }
+
+#[tokio::test]
+async fn table_startup_routes_tracing_to_stdout_and_refuses_an_ambiguous_public_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = ServerProcess::command_with_format(dir.path(), "0.0.0.0", "table");
+    command
+        .args(["--port", "0", "--grpc-port", "0"])
+        .env("RUST_LOG", "info");
+    let mut process = ServerProcess::spawn_command(command, dir);
+    assert!(!process.wait_for_exit().await.unwrap().success());
+    assert_no_startup_success(&process);
+    assert!(
+        process
+            .stderr()
+            .contains("A public gRPC address must be provided"),
+        "{}",
+        process.diagnostics()
+    );
+    assert!(
+        process.stdout().contains("Peer HTTP addresses:"),
+        "{}",
+        process.diagnostics()
+    );
+    assert!(!process.stderr().contains("Peer HTTP addresses:"));
+}

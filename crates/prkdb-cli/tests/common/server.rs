@@ -38,11 +38,15 @@ impl ServerProcess {
     }
 
     pub fn command(db_path: &std::path::Path, host: &str) -> Command {
+        Self::command_with_format(db_path, host, "json")
+    }
+
+    pub fn command_with_format(db_path: &std::path::Path, host: &str, format: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_prkdb-cli"));
         command
             .arg("--database")
             .arg(db_path)
-            .args(["--format", "json", "serve", "--host", host])
+            .args(["--format", format, "serve", "--host", host])
             .arg("--allow-anonymous")
             .env_remove("PRKDB_BOOTSTRAP_TOKEN")
             .env_remove("PRKDB_ADMIN_TOKEN")
