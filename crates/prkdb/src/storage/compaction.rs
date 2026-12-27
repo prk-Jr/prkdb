@@ -979,6 +979,7 @@ mod rewrite_contract_tests {
         let outbox = LockFreeHashMap::new();
         outbox.pin().insert("live".into(), first);
         outbox.pin().insert("old".into(), newer);
+        let checked = std::cell::Cell::new(false);
         let ctx = Ctx {
             wal: &wal,
             index: &Index::new(),
@@ -988,7 +989,16 @@ mod rewrite_contract_tests {
             compression: &compression,
             tombstone_retention_lsns: 0,
             max_bytes_per_sec: None,
-            stop: &|| false,
+            // This segment contains one frame. At u64::MAX bytes per second
+            // both charges round to zero. Only the frame's entry check may
+            // poll for cancellation. Fail before a broken throttle can sleep.
+            stop: &|| {
+                assert!(
+                    !checked.replace(true),
+                    "unexpected pacing of a zero-delay rewrite"
+                );
+                false
+            },
         };
         let seg = wal.sealed_segments().unwrap().remove(0);
         for (horizon, expected) in [
@@ -997,9 +1007,11 @@ mod rewrite_contract_tests {
         ] {
             let path = dir.path().join(format!("{horizon}.compact"));
             let file = StdVfs.create(&path).unwrap();
+            checked.set(false);
             let mut throttle = Throttle::new(Some(u64::MAX));
             let plan =
                 plan_segment(&ctx, &seg, Some((&*file, &path)), horizon, &mut throttle).unwrap();
+            assert!(checked.get(), "missing frame cancellation check");
             assert!(plan.changed);
             assert_eq!(plan.durable_needed, newer.lsn);
             assert_eq!(plan.relocations.len(), 1);
