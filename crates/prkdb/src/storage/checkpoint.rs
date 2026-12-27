@@ -459,7 +459,7 @@ pub(crate) fn read_indexes(
     let mut buf = vec![0u8; len];
     let mut read = 0;
     while read < len {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         let start = {
             assert!(!buf[read..].is_empty(), "checkpoint read after EOF");
             read
@@ -471,7 +471,7 @@ pub(crate) fn read_indexes(
             break;
         }
         read += n;
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         assert!(read > start, "checkpoint read made no progress");
     }
     buf.truncate(read);

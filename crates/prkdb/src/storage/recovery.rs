@@ -425,7 +425,7 @@ impl RecoveryManager {
             let mut offset = 0;
             while offset < len {
                 let size = (len - offset).min(buffer.len() as u64) as usize;
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 assert!(
                     offset + size as u64 <= len,
                     "backup read exceeds source length"
@@ -442,10 +442,10 @@ impl RecoveryManager {
                 output
                     .write_at(offset, &buffer[..n])
                     .map_err(|e| io(&dest, e))?;
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 let previous_offset = offset;
                 offset += n as u64;
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 assert!(offset > previous_offset, "backup copy made no progress");
             }
             output.sync_data().map_err(|e| io(&dest, e))?;

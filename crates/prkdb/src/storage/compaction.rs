@@ -649,7 +649,7 @@ pub(crate) fn run(
     };
 
     while next < sealed.len() {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         let batch_start = next;
         // 1. Plan and write a batch of rewrites.
         let mut pending = Pending {
@@ -660,6 +660,8 @@ pub(crate) fn run(
         while next < sealed.len() && pending.rewrites.len() < BATCH_SEGMENTS && budget.has_room() {
             let (i, seg) = (next, &sealed[next]);
             next += 1;
+            #[cfg(any(test, debug_assertions))]
+            assert!(next > i, "compaction segment scan made no progress");
             let dry = match plan_segment(ctx, seg, None, horizon, &mut throttle) {
                 Ok(plan) => plan,
                 Err(e) if is_stop(&e) => return stopped(report, &lengths),
@@ -703,7 +705,7 @@ pub(crate) fn run(
             )?;
         }
         // Even a dry pass with no rewrites must consume at least one segment.
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         assert!(next > batch_start, "compaction batch made no progress");
         if pending.rewrites.is_empty() {
             continue;

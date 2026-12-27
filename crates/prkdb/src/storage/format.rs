@@ -105,7 +105,7 @@ fn split_checksum(text: &str) -> Result<Option<(&str, &str)>, MarkerParseError> 
         let end = text[start..]
             .find('\n')
             .map_or(text.len(), |i| start + i + 1);
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         assert!(end > start, "FORMAT checksum scanner made no progress");
         if let Some((key, value)) = text[start..end].split_once('=') {
             if key.trim() == CHECKSUM_KEY {
@@ -321,7 +321,7 @@ pub fn read_format_with(vfs: &dyn Vfs, dir: &Path) -> Result<Option<FormatMarker
     let mut buf = vec![0u8; len as usize];
     let mut read = 0;
     while read < buf.len() {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         let start = {
             assert!(read < buf.len(), "FORMAT read after EOF");
             read
@@ -333,7 +333,7 @@ pub fn read_format_with(vfs: &dyn Vfs, dir: &Path) -> Result<Option<FormatMarker
             break;
         }
         read += n;
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         assert!(read > start, "FORMAT read made no progress");
     }
     buf.truncate(read);
