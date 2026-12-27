@@ -6797,6 +6797,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_auto_sync_stop_releases_indexes_while_owner_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(crate::storage::InMemoryAdapter::new());
+        let mut db = IndexedStorage::load_from(storage, dir.path().join("indexes"))
+            .await
+            .unwrap();
+        let owners = Arc::strong_count(&db.indexes);
+        db.start_auto_sync(std::time::Duration::from_secs(60)).await;
+        assert_eq!(Arc::strong_count(&db.indexes), owners + 1);
+        db.stop_auto_sync();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while Arc::strong_count(&db.indexes) != owners {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("explicit stop must release the worker's indexes before owner drop");
+    }
+
+    #[tokio::test]
     async fn dropping_auto_sync_releases_the_collection_indexes() {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(crate::storage::InMemoryAdapter::new());

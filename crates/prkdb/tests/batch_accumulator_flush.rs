@@ -180,6 +180,14 @@ async fn batch_effects_only_include_successful_writes() {
     assert_eq!(*observed.0.lock().unwrap(), vec![2, 1]);
     assert_eq!(db.metrics().puts(), 2);
     assert_eq!(db.metrics().outbox_saved(), 2);
+    // Each accepted ID is a one-byte varint. The logical outbox put
+    // adds its one-byte variant discriminant and the same encoded item.
+    assert_eq!(
+        db.metrics()
+            .get_partition_aggregate_stats()
+            .total_bytes_produced,
+        2 * (1 + 2)
+    );
 
     let deleted = handle
         .delete_batch(vec![CheckedId(7), CheckedId(1)])
