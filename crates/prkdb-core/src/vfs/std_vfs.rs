@@ -445,11 +445,14 @@ mod tests {
             });
             // Acquired carries a retained table guard; Contended precedes its blocking
             // acquisition. Either marker fixes the schedule before retirement ends.
-            let observation = observed_rx.recv().unwrap();
+            // Even a contender that skips the registry must release the
+            // retiring thread before the scope can report the missing marker.
+            let observation = observed_rx.recv();
             finish_tx.send(()).unwrap();
             retiring.join().unwrap();
             let acquired = contender.join().unwrap();
             ProcessLocks::release(&key);
+            let observation = observation.expect("contender never consulted the lock registry");
             assert!(
                 acquired,
                 "fresh lock identity spuriously refused during retirement: {observation:?}"
