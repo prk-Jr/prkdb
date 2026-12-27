@@ -958,3 +958,25 @@ fn extract_readable_strings(data: &[u8]) -> Vec<String> {
 
     strings
 }
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    #[test]
+    fn binary_id_fallback_keeps_zeroes_and_lowercase_hex() {
+        let record = prkdb::db::NamedRecord {
+            key: vec![],
+            id: vec![0, 10, 255],
+            id_hint: None,
+            value: vec![],
+        };
+        assert_eq!(record_id(&record), "0x000aff");
+    }
+
+    #[test]
+    fn binary_decode_requires_the_entire_value() {
+        assert_eq!(decode_exact::<u64>(&[42]), Some(42));
+        assert_eq!(decode_exact::<u64>(&[42, 0]), None);
+    }
+}
