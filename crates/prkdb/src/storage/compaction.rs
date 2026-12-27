@@ -246,14 +246,18 @@ impl Throttle {
 
     /// Accounts for `bytes` and sleeps while the run is ahead of its rate, in slices of
     /// at most 10 ms so that a stop request is noticed promptly.
-    fn charge(&mut self, bytes: u64, stop: &dyn Fn() -> bool) {
-        let Some(rate) = self.rate else { return };
+    fn charge(&mut self, bytes: u64, stop: &dyn Fn() -> bool) -> Result<(), WalError> {
+        let Some(rate) = self.rate else { return Ok(()) };
         self.bytes += bytes;
         let due = Duration::from_secs_f64(self.bytes as f64 / rate as f64);
         loop {
             let ahead = due.saturating_sub(self.started.elapsed());
-            if Self::below_sleep_threshold(ahead) || stop() {
-                return;
+            if Self::below_sleep_threshold(ahead) {
+                return Ok(());
+            }
+            if stop() {
+                // Do not resume decoding or writing a discarded frame on shutdown.
+                return Err(WalError::CompactionRefused(STOPPED.to_string()));
             }
             std::thread::sleep(ahead.min(Duration::from_millis(10)));
         }
@@ -380,7 +384,7 @@ fn plan_segment(
             if (ctx.stop)() {
                 return Err(WalError::CompactionRefused(STOPPED.to_string()));
             }
-            throttle.charge((FRAME_HEADER_LEN + payload.len()) as u64, ctx.stop);
+            throttle.charge((FRAME_HEADER_LEN + payload.len()) as u64, ctx.stop)?;
             if kind == FrameKind::Elided {
                 return sink.frame(loc.lsn, FrameKind::Elided, &[]);
             }
@@ -482,7 +486,7 @@ fn plan_segment(
                 });
             }
             if sink.file.is_some() {
-                throttle.charge((FRAME_HEADER_LEN + new_payload.len()) as u64, ctx.stop);
+                throttle.charge((FRAME_HEADER_LEN + new_payload.len()) as u64, ctx.stop)?;
             }
             sink.frame(loc.lsn, FrameKind::Batch, new_payload)
         })?;
@@ -848,8 +852,10 @@ mod rewrite_contract_tests {
         assert_eq!(BATCH_BYTES, 268_435_456);
         let mut throttle = Throttle::new(Some(1));
         // Cancellation ends pacing immediately, but cannot erase work.
-        throttle.charge(23, &|| true);
-        throttle.charge(42, &|| true);
+        for size in [23, 42] {
+            let err = throttle.charge(size, &|| true).unwrap_err();
+            assert!(is_stop(&err));
+        }
         assert_eq!(throttle.bytes, 65);
     }
 
@@ -890,6 +896,60 @@ mod rewrite_contract_tests {
             .unwrap();
         assert!(sink.buf.is_empty());
         assert_eq!(file.len().unwrap(), WRITE_CHUNK as u64);
+    }
+
+    #[tokio::test]
+    async fn stop_during_throttle_does_not_write_a_discarded_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wal, _) = Wal::open(
+            std::sync::Arc::new(StdVfs),
+            dir.path(),
+            WalOptions::from_config(&WalConfig::default()),
+            1,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap();
+        let compression = CompressionConfig::default();
+        let batch = Batch {
+            ops: vec![BatchOp::OutboxPut {
+                id: "old".into(),
+                payload: vec![1; 100],
+            }],
+        };
+        wal.append(batch.encode(&compression).unwrap(), None)
+            .await
+            .unwrap();
+        wal.roll().await.unwrap();
+        let seg = wal.sealed_segments().unwrap().remove(0);
+        let path = dir.path().join("scratch");
+        let file = StdVfs.create(&path).unwrap();
+        // The frame starts while the adapter is open. The first throttle
+        // poll then observes shutdown, before any sleep or payload write.
+        let started = std::cell::Cell::new(false);
+        let ctx = Ctx {
+            wal: &wal,
+            index: &Index::new(),
+            outbox: &LockFreeHashMap::new(),
+            vfs: &StdVfs,
+            log_dir: dir.path(),
+            compression: &compression,
+            tombstone_retention_lsns: 0,
+            max_bytes_per_sec: Some(1),
+            stop: &|| started.replace(true),
+        };
+        let result = plan_segment(
+            &ctx,
+            &seg,
+            Some((&*file, &path)),
+            0,
+            &mut Throttle::new(ctx.max_bytes_per_sec),
+        );
+        assert_eq!(
+            file.len().unwrap(),
+            SEGMENT_HEADER_LEN,
+            "wrote a cancelled frame"
+        );
+        assert!(matches!(result, Err(ref e) if is_stop(e)));
     }
 
     #[tokio::test]
