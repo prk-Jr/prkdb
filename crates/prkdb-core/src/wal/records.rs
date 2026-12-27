@@ -1135,3 +1135,36 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod inclusive_limits {
+    use super::*;
+
+    #[test]
+    fn body_and_header_accept_the_exact_payload_ceiling() {
+        let batch = RecordBatch {
+            append_time_ms: 0,
+            records: vec![Record {
+                value: vec![0; MAX_PAYLOAD_LEN - MIN_RECORD_LEN],
+                ..Default::default()
+            }],
+        };
+        assert_eq!(batch.body_len().unwrap(), MAX_PAYLOAD_LEN);
+        let mut header = Vec::new();
+        batch.write_header(&mut header, CompressionType::None, MAX_PAYLOAD_LEN);
+        assert_eq!(read_header(&header).unwrap().raw_len, MAX_PAYLOAD_LEN);
+    }
+
+    #[test]
+    fn longest_header_name_round_trips_without_truncation() {
+        let batch = RecordBatch {
+            append_time_ms: 0,
+            records: vec![Record {
+                headers: vec![("h".repeat(u16::MAX as usize), vec![])],
+                ..Default::default()
+            }],
+        };
+        let bytes = batch.encode(&CompressionConfig::none()).unwrap();
+        assert_eq!(RecordBatch::decode(&bytes).unwrap(), batch);
+    }
+}

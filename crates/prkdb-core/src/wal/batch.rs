@@ -396,6 +396,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn codec_matches_body_on_both_sides_of_compression_threshold() {
+        let config = CompressionConfig {
+            min_compress_bytes: 256,
+            ..lz4()
+        };
+        for (len, codec) in [(255, CompressionType::None), (256, CompressionType::Lz4)] {
+            let batch = one_put_of_raw_len(len);
+            let bytes = batch.encode(&config).unwrap();
+            assert_eq!(bytes[1], codec as u8);
+            assert_eq!(Batch::decode(&bytes).unwrap(), batch);
+        }
+    }
+
     /// STO-12: `decode` refuses `raw_len > MAX_PAYLOAD_LEN`, so `encode` refuses it too
     /// (`RecordTooLarge`), however small it compresses, and in every codec.
     #[test]
