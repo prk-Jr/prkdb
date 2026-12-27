@@ -315,4 +315,73 @@ mod tests {
         assert!(matches!(log.health(), WalHealth::Healthy));
         log.close().unwrap();
     }
+
+    #[tokio::test]
+    async fn each_policy_needs_a_nonzero_interval_and_drop_cancels_the_task() {
+        let age = Some(Duration::from_secs(60));
+        for (max_age, max_bytes, segment_age, seconds, scheduled) in [
+            (None, None, None, 1, false),
+            (age, None, None, 1, true),
+            (None, Some(0), None, 1, true),
+            (None, None, age, 1, true),
+            (None, Some(0), None, 0, false),
+        ] {
+            let fs = Arc::new(FaultFs::default());
+            let path = Path::new("/retention-policy");
+            fs.mkdir_durable(path).unwrap();
+            let mut cfg = StreamConfig::new(path);
+            cfg.retention.max_age = max_age;
+            cfg.retention.max_bytes = max_bytes;
+            cfg.segment_max_age = segment_age;
+            cfg.retention_interval = Duration::from_secs(seconds);
+            let log = StreamLog::open_with_vfs(fs, cfg).await.unwrap();
+            let task = RetentionTask::start(&log.inner);
+            assert_eq!(task.abort.is_some(), scheduled);
+            let stopped = task.stopped.clone();
+            assert!(!stopped.load(Ordering::Acquire));
+            drop(task);
+            assert!(stopped.load(Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_floor_commit_preserves_the_prefix_and_next_pass_counts_it() {
+        let fs = Arc::new(FaultFs::default());
+        let path = Path::new("/retention-cancel");
+        fs.mkdir_durable(path).unwrap();
+        let mut cfg = StreamConfig::new(path);
+        cfg.wal.segment_bytes = 4096;
+        cfg.wal.compression = CompressionConfig::none();
+        cfg.retention.max_bytes = Some(0);
+        cfg.retention_interval = Duration::ZERO;
+        let log = StreamLog::open_with_vfs(fs, cfg).await.unwrap();
+        let record = || {
+            vec![Record {
+                key: None,
+                value: vec![1; 3000],
+                headers: Vec::new(),
+            }]
+        };
+        let first = log.append(record()).await.unwrap();
+        let second = log.append(record()).await.unwrap();
+        let sealed = log.inner.wal.sealed_segments().unwrap();
+        assert_eq!(sealed.len(), 1);
+
+        // Stop after the initial check, pending cleanup and possible roll.
+        let checks = std::cell::Cell::new(0);
+        let cancelled = apply(&log.inner, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() >= 4
+        })
+        .unwrap();
+        assert!(checks.get() >= 4);
+        assert_eq!(cancelled.earliest_after, first.first());
+        assert_eq!(log.earliest(), first.first());
+        assert_eq!(cancelled.segments_removed, 0);
+        assert_eq!(cancelled.bytes_removed, 0);
+        let report = log.apply_retention().unwrap();
+        assert_eq!(report.earliest_after, second.first());
+        assert_eq!(report.segments_removed, 1);
+        assert_eq!(report.bytes_removed, sealed[0].len);
+    }
 }

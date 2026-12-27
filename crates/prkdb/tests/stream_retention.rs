@@ -343,6 +343,7 @@ impl Vfs for RemovalFs {
         }
         self.fs.remove(p)?;
         let removed = self.removes.fetch_add(1, Ordering::SeqCst) + 1;
+        self.attempted.notify_one();
         self.pending_remove.store(true, Ordering::SeqCst);
         if matches!(point, Some(CrashPoint::AfterRemove(n)) if n == removed) {
             return self.power_loss();
@@ -686,4 +687,30 @@ async fn poisoned_writer_refuses_retention_before_advancing_floor_or_removing_fi
 #[tokio::test]
 async fn poisoned_writer_refuses_pending_retention_cleanup() {
     refuse_poisoned(true).await;
+}
+
+#[tokio::test]
+async fn background_worker_survives_its_own_failed_pass() {
+    let fs = Arc::new(RemovalFs::default());
+    let clock = Arc::new(TestClock::default());
+    let mut cfg = fault_config(&fs, clock.clone());
+    cfg.retention.max_bytes = Some(0);
+    cfg.retention_interval = Duration::from_millis(10);
+    fs.failures.store(1, Ordering::SeqCst);
+    let log = StreamLog::open_with_vfs(fs.clone(), cfg).await.unwrap();
+    append(&log, &clock, 0, 1).await;
+    let second = append(&log, &clock, 0, 2).await;
+
+    // No manual pass can hide a worker that exits after the first error.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fs.removes.load(Ordering::SeqCst) == 0 {
+            fs.attempted.notified().await;
+        }
+    })
+    .await
+    .expect("background retention stopped before retrying the failed removal");
+    assert_eq!(log.earliest(), second);
+    assert_eq!(fs.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(fs.removes.load(Ordering::SeqCst), 1);
+    log.close().unwrap();
 }
