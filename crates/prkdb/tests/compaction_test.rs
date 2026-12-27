@@ -311,6 +311,48 @@ fn segment_files(dir: &std::path::Path) -> usize {
         .count()
 }
 
+/// A fully obsolete prefix can have one removal per rewrite. Equal counts
+/// still invalidate the old checkpoint and require a replacement.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_every_rewritten_segment_still_publishes_a_checkpoint() {
+    use prkdb::storage::compaction::CompactionStep;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = || compaction_cfg(dir.path(), 4096);
+    let db = WalStorageAdapter::new(cfg()).unwrap();
+    for version in 0..16u8 {
+        db.put(b"only", &[version; 1024]).await.unwrap();
+    }
+    db.flush().await.unwrap();
+    let published = Arc::new(AtomicUsize::new(0));
+    let observed = published.clone();
+    let report = db
+        .compact_with_hook(move |step| {
+            if matches!(step, CompactionStep::CheckpointWritten) {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(report.segments_removed > 0, "{report:?}");
+    assert_eq!(
+        report.segments_rewritten, report.segments_removed,
+        "{report:?}"
+    );
+    assert_eq!(
+        published.load(Ordering::SeqCst),
+        1,
+        "missing fresh checkpoint"
+    );
+    drop(db);
+
+    let reopened = WalStorageAdapter::new(cfg()).unwrap();
+    assert!(reopened.last_recovery().checkpoint_lsn.is_some());
+    assert_eq!(reopened.get(b"only").await.unwrap(), Some(vec![15; 1024]));
+}
+
 /// The crash window between compaction's last segment swap and its fresh checkpoint: the
 /// checkpoint taken before the run was deleted before the first rename, so a crash right
 /// there reopens with no checkpoint (a full replay), never with a stale one whose offsets
