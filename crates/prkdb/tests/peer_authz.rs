@@ -248,7 +248,10 @@ async fn a_cluster_elects_and_replicates_with_peer_auth_configured() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    panic!("replication stopped working with peer authentication configured");
+    panic!(
+        "replication stopped working with peer authentication configured: {:?}",
+        cluster.replication_report(b"users:replicated").await
+    );
 }
 
 /// The policy a node picks must not silently downgrade a configured cluster.

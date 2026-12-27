@@ -1142,6 +1142,7 @@ impl RaftNode {
         let mut index = self.snapshot_index.write().await;
         let mut saved_term = self.snapshot_term.write().await;
         let mut saved_data = self.snapshot_data.write().await;
+        let mut contact = self.last_heartbeat_time.write().await;
         // Retain any suffix proven to extend this exact boundary.
         let retained = last_included_index
             .checked_sub(*start)
@@ -1164,6 +1165,8 @@ impl RaftNode {
         *commit = last_included_index;
         self.apply_failed
             .store(false, std::sync::atomic::Ordering::Release);
+        *contact = Instant::now();
+        self.heartbeat_notify.notify_waiters();
         self.commit_notify.notify_waiters();
         (*current_term, true)
     }
@@ -1223,12 +1226,6 @@ impl RaftNode {
         let mut commit_index = self.commit_index.write().await;
         let mut voted_for = self.voted_for.write().await;
 
-        // Notify heartbeat received
-        self.heartbeat_notify.notify_waiters();
-
-        // Update last heartbeat time for Pre-Vote leader lease check
-        *self.last_heartbeat_time.write().await = Instant::now();
-
         // 1. Reply false if term < currentTerm
         if term < *current_term {
             return AppendEntriesResult {
@@ -1252,6 +1249,11 @@ impl RaftNode {
                 conflict_term: 0,
             };
         }
+
+        // A stale sender cannot extend the lease. A current leader can be
+        // repairing our prefix, so contact counts even on a log mismatch.
+        *self.last_heartbeat_time.write().await = Instant::now();
+        self.heartbeat_notify.notify_waiters();
 
         if term > *current_term {
             *current_term = term;
@@ -1584,6 +1586,11 @@ impl RaftNode {
     async fn run_election_timer(self: Arc<Self>, rpc_pool: Arc<super::rpc_client::RpcClientPool>) {
         loop {
             let timeout = self.random_election_timeout();
+            // Keep this notification alive through the RPCs and the wait
+            // for the term lock. notify_waiters does not retain a permit
+            // for a future created after a heartbeat or vote.
+            let reset = self.heartbeat_notify.notified();
+            tokio::pin!(reset);
 
             tokio::select! {
                 _ = tokio::time::sleep(timeout) => {
@@ -1594,15 +1601,14 @@ impl RaftNode {
 
                     if should_elect {
                         // Pre-Vote phase: check if we would win before incrementing term
-                        let pre_vote_success = self.clone().start_pre_vote(rpc_pool.clone()).await;
-                        if pre_vote_success {
-                            self.clone().start_election(rpc_pool.clone()).await;
+                        if let Some(term) = self.clone().start_pre_vote(rpc_pool.clone()).await {
+                            self.clone().start_election(rpc_pool.clone(), term, reset.as_mut()).await;
                         } else {
                             tracing::debug!("Pre-vote failed, not starting election");
                         }
                     }
                 }
-                _ = self.heartbeat_notify.notified() => {
+                _ = &mut reset => {
                     // Received heartbeat, reset timer
                     continue;
                 }
@@ -1611,22 +1617,21 @@ impl RaftNode {
     }
 
     /// Start pre-vote phase before real election (§9.6 Pre-Vote protocol)
-    /// Returns true if majority granted pre-vote
+    /// Return the term observed before collecting a majority of pre-votes.
     async fn start_pre_vote(
         self: Arc<Self>,
         rpc_pool: Arc<super::rpc_client::RpcClientPool>,
-    ) -> bool {
-        let Some(majority) = self.majority else {
-            return false;
-        };
+    ) -> Option<u64> {
+        let majority = self.majority?;
         let current_term = *self.current_term.read().await;
+        let next_term = current_term.checked_add(1)?;
         let (last_log_index, last_log_term) = self.get_last_log_info().await;
 
         tracing::debug!(
             "Node {} starting pre-vote for term {} (would be {})",
             self.config.local_node_id,
             current_term,
-            current_term + 1
+            next_term
         );
 
         // Request pre-votes from all peers concurrently
@@ -1641,9 +1646,8 @@ impl RaftNode {
             let pool = rpc_pool.clone();
             let node_id = *node_id;
             let addr = addr.to_string();
-            // PreVote uses current term (NOT incremented)
             let request = super::rpc::PreVoteRequest {
-                term: current_term + 1, // What term we WOULD have
+                term: next_term, // What term we WOULD have
                 candidate_id: self.config.local_node_id,
                 last_log_index,
                 last_log_term,
@@ -1679,7 +1683,7 @@ impl RaftNode {
             success
         );
 
-        success
+        success.then_some(current_term)
     }
 
     /// Start a leader election
@@ -1744,7 +1748,12 @@ impl RaftNode {
         true
     }
 
-    async fn start_election(self: Arc<Self>, rpc_pool: Arc<super::rpc_client::RpcClientPool>) {
+    async fn start_election(
+        self: Arc<Self>,
+        rpc_pool: Arc<super::rpc_client::RpcClientPool>,
+        observed_term: u64,
+        reset: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+    ) {
         let Some(majority) = self.majority else {
             return;
         };
@@ -1752,6 +1761,11 @@ impl RaftNode {
         // candidate can claim this vote while the log lookup is blocked.
         let current_term = {
             let mut term = self.current_term.write().await;
+            // RPC handlers reset the timer under this same lock. enable()
+            // reports an already delivered notification without waiting.
+            if *term != observed_term || reset.enable() {
+                return;
+            }
             let mut state = self.state.write().await;
             if *state == RaftState::Leader || self.ensure_applying().is_err() {
                 return;
@@ -2886,6 +2900,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn election_reset_exhausted_term_cannot_solicit_a_wrapped_pre_vote() {
+        let (storage, _dir) = create_test_storage();
+        let node = Arc::new(RaftNode::new(
+            two_voter_config(),
+            storage,
+            Arc::new(MockStateMachine),
+        ));
+        *node.current_term.write().await = u64::MAX;
+        let pool = Arc::new(crate::raft::rpc_client::RpcClientPool::new(1));
+        assert_eq!(node.clone().start_pre_vote(pool).await, None);
+        assert_eq!(node.current_term().await, u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn election_reset_rejects_stale_heartbeats_without_renewing_the_lease() {
+        let (storage, _dir) = create_test_storage();
+        let node = RaftNode::new(
+            ClusterConfig::default(),
+            storage,
+            Arc::new(MockStateMachine),
+        );
+        *node.current_term.write().await = 4;
+        let expired = Instant::now() - node.election_timeout_min;
+        *node.last_heartbeat_time.write().await = expired;
+        let reset = node.heartbeat_notify.notified();
+        tokio::pin!(reset);
+        assert_eq!(
+            node.handle_append_entries(3, 2, 0, 0, 0, vec![]).await,
+            (4, false)
+        );
+        assert_eq!(*node.last_heartbeat_time.read().await, expired);
+        assert!(futures::poll!(&mut reset).is_pending());
+        assert_eq!(node.handle_pre_vote(5, 3, 0, 0).await, (4, true));
+        // A real leader trying to repair a missing prefix still counts.
+        assert_eq!(
+            node.handle_append_entries(4, 2, 10, 4, 0, vec![]).await,
+            (4, false)
+        );
+        assert!(futures::poll!(&mut reset).is_ready());
+        assert!(*node.last_heartbeat_time.read().await > expired);
+    }
+
+    #[tokio::test]
+    async fn election_reset_invalidates_a_completed_pre_vote_before_term_publication() {
+        use crate::raft::rpc_client::RpcClientPool;
+        for event in ["heartbeat", "grant", "higher term", "snapshot"] {
+            let (storage, _dir) = create_test_storage();
+            let node = Arc::new(RaftNode::new(
+                ClusterConfig::default(),
+                storage,
+                Arc::new(MockStateMachine),
+            ));
+            let pool = Arc::new(RpcClientPool::new(1));
+            *node.current_term.write().await = 4;
+            let reset = node.heartbeat_notify.notified();
+            tokio::pin!(reset);
+            assert!(futures::poll!(&mut reset).is_pending());
+            let observed = node.clone().start_pre_vote(pool.clone()).await.unwrap();
+            assert_eq!(observed, 4);
+            // Queue the RPC before the election on the fair term lock.
+            // The election must check for a reset after acquiring the lock.
+            let held = node.current_term.read().await;
+            let rpc = async {
+                match event {
+                    "heartbeat" => assert_eq!(
+                        node.handle_append_entries(4, 2, 0, 0, 0, vec![]).await,
+                        (4, true)
+                    ),
+                    "higher term" => node.observe_term(5).await,
+                    "snapshot" => assert_eq!(
+                        node.handle_install_snapshot(4, 2, 1, 4, vec![]).await,
+                        (4, true)
+                    ),
+                    "grant" => assert_eq!(node.handle_request_vote(4, 2, 0, 0).await, (4, true)),
+                    _ => unreachable!(),
+                }
+            };
+            tokio::pin!(rpc);
+            assert!(futures::poll!(&mut rpc).is_pending());
+            let election = node.clone().start_election(pool, observed, reset.as_mut());
+            tokio::pin!(election);
+            // RequestVote drops and reacquires the term lock before granting.
+            // Only a completed grant can invalidate the pre-vote.
+            if event != "grant" {
+                assert!(futures::poll!(&mut election).is_pending());
+            }
+            drop(held);
+            rpc.await;
+            election.await;
+            assert_eq!(
+                node.current_term().await,
+                if event == "higher term" { 5 } else { 4 },
+                "{event}"
+            );
+            assert_eq!(node.get_state().await, RaftState::Follower, "{event}");
+            assert_eq!(
+                *node.voted_for.read().await,
+                (event == "grant").then_some(2),
+                "{event}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn self_vote_is_visible_before_election_log_lookup() {
         use crate::raft::rpc_client::RpcClientPool;
         let (storage, _temp) = create_test_storage();
@@ -2895,7 +3013,10 @@ mod tests {
             Arc::new(MockStateMachine),
         ));
         let held = node.log.write().await;
-        let election = node.clone().start_election(Arc::new(RpcClientPool::new(1)));
+        let reset = std::pin::pin!(node.heartbeat_notify.notified());
+        let election = node
+            .clone()
+            .start_election(Arc::new(RpcClientPool::new(1)), 0, reset);
         tokio::pin!(election);
         assert!(futures::poll!(&mut election).is_pending());
         assert_eq!(*node.current_term.read().await, 1);
@@ -3325,8 +3446,14 @@ mod tests {
                 let pool = Arc::new(RpcClientPool::new(1));
                 *node.rpc_pool.write().await = Some(pool.clone());
                 *node.current_term.write().await = 1;
-                assert!(!node.clone().start_pre_vote(pool.clone()).await);
-                node.clone().start_election(pool.clone()).await;
+                assert_eq!(node.clone().start_pre_vote(pool.clone()).await, None);
+                node.clone()
+                    .start_election(
+                        pool.clone(),
+                        1,
+                        std::pin::pin!(node.heartbeat_notify.notified()),
+                    )
+                    .await;
                 assert_eq!(node.current_term().await, peer_term.max(2));
                 assert_eq!(
                     node.get_state().await,
@@ -3339,7 +3466,9 @@ mod tests {
                 // Start an independent leadership check at term two.
                 *node.current_term.write().await = 2;
                 *node.state.write().await = RaftState::Leader;
-                node.clone().start_election(pool).await;
+                node.clone()
+                    .start_election(pool, 2, std::pin::pin!(node.heartbeat_notify.notified()))
+                    .await;
                 assert_eq!(node.current_term().await, 2);
                 assert_eq!(node.confirm_leadership(2).await.is_ok(), peer_term == 2);
                 assert_eq!(node.current_term().await, peer_term.max(2));
