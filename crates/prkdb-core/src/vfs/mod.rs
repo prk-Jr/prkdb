@@ -166,5 +166,7 @@ mod tests {
     fn std_vfs_conformance() {
         let tmp = tempfile::tempdir().unwrap();
         super::conformance::run(&super::StdVfs, tmp.path());
+        assert!(tmp.path().join("d/LOCK").is_file());
+        assert!(!tmp.path().join("d/b.log").exists());
     }
 }

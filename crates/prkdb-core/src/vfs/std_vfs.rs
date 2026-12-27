@@ -345,6 +345,23 @@ fn lock_file(path: &Path) -> io::Result<StdLock> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn directory_identity_propagates_non_directory_errors() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().join("child");
+        let error = StdVfs.directory_identity(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn syncing_missing_directory_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let error = StdVfs.sync_dir(&tmp.path().join("missing")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
     /// The process-wide registry refuses an in-process second lock by itself, as it must
     /// where the OS lock is per process (Linux NFS), and the guard's drop clears it.
     #[test]
