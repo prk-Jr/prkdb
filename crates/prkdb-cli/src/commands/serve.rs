@@ -2078,6 +2078,19 @@ fn build_cors_layer(host: &str, port: u16) -> Result<CorsLayer> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn binary_storage_key_display_uses_the_collection_and_optional_hint() {
+        let mut record = CollectionRecord {
+            key: vec![0xff],
+            collection: "users".into(),
+            id_hint: Some("1".into()),
+            value: vec![],
+        };
+        assert_eq!(storage_key_display(&record), "users:1");
+        record.id_hint = None;
+        assert_eq!(storage_key_display(&record), "users");
+    }
+
     #[tokio::test]
     async fn grpc_failure_propagates_and_drops_http_serving() {
         let http_dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

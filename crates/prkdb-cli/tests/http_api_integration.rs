@@ -169,6 +169,27 @@ async fn test_http_can_get_item_by_id_and_report_count() {
 
     assert_eq!(put_response.status(), StatusCode::OK);
 
+    let page: Value = client
+        .get(format!(
+            "{base_url}/collections/users/data?limit=1&offset=0"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["success"], true, "{page}");
+    let listing = &page["data"];
+    assert_eq!(listing["collection"], "users");
+    assert_eq!(listing["total"], 1);
+    assert_eq!(listing["returned"], 1);
+    assert_eq!(listing["limit"], 1);
+    assert_eq!(listing["data"][0]["name"], "Ada Lovelace");
+    assert_eq!(listing["data"][0]["_collection"], "users");
+
     let item_response = client
         .get(format!("{base_url}/collections/users/data/1"))
         .send()
@@ -298,4 +319,26 @@ async fn test_metrics_endpoint_exports_prometheus_registry() {
         !body.contains("prkdb_requests_total"),
         "placeholder HTTP metrics should not be exposed anymore"
     );
+}
+
+#[tokio::test]
+async fn json_startup_keeps_log_filter_output_on_stderr_and_advertises_plain_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = ServerProcess::command(dir.path(), "127.0.0.1");
+    command
+        .args(["--port", "0", "--grpc-port", "0"])
+        .env("RUST_LOG", "info");
+    let mut server = ServerProcess::spawn_command(command, dir);
+    let listening = server.listening().await.unwrap();
+    server.stop();
+    let stderr = server.stderr();
+    let expected = format!("http://{}", listening.http_address);
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("Peer HTTP addresses:") && line.contains(&expected)),
+        "{}",
+        server.diagnostics()
+    );
+    assert!(!server.stdout().contains("Peer HTTP addresses:"));
 }

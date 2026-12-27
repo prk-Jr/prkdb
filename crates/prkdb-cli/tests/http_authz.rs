@@ -262,7 +262,7 @@ fn refuses_to_start_without_principals() {
 /// The escape hatch still exists, and is explicit.
 #[test]
 fn allow_anonymous_serves_without_credentials() {
-    let Some(srv) = spawn(None, &["--allow-anonymous"]) else {
+    let Some(mut srv) = spawn(None, &["--allow-anonymous"]) else {
         panic!("--allow-anonymous must start");
     };
 
@@ -274,6 +274,12 @@ fn allow_anonymous_serves_without_credentials() {
         resp.status().is_success(),
         "--allow-anonymous must serve without a credential, got {}",
         resp.status()
+    );
+    srv._process.stop();
+    assert!(
+        !srv._process.stderr().contains("Loaded 0 principal(s)"),
+        "{}",
+        srv._process.diagnostics()
     );
 }
 
@@ -335,7 +341,7 @@ fn the_server_loads_persisted_principals_at_startup() {
     use prkdb::authz::Principal;
 
     let admin = Principal::admin("seeded-admin", "seeded-admin-credential");
-    let Some(srv) = spawn_seeded(Some(BOOTSTRAP), &[], std::slice::from_ref(&admin)) else {
+    let Some(mut srv) = spawn_seeded(Some(BOOTSTRAP), &[], std::slice::from_ref(&admin)) else {
         panic!("server must start");
     };
 
@@ -349,6 +355,14 @@ fn the_server_loads_persisted_principals_at_startup() {
         resp.status().is_success(),
         "a principal persisted before startup must authenticate afterwards; got {}",
         resp.status()
+    );
+    srv._process.stop();
+    assert!(
+        srv._process
+            .stderr()
+            .contains("Loaded 2 principal(s) from storage"),
+        "{}",
+        srv._process.diagnostics()
     );
 }
 
