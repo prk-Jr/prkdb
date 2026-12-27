@@ -246,22 +246,37 @@ async fn an_isolated_node_catches_up_after_healing() {
     cluster.heal_partitions().await;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut errors = 0usize;
+    let mut last_error = None;
     loop {
-        if cluster
-            .read_local(follower, key)
-            .await
-            .ok()
-            .flatten()
-            .as_deref()
-            == Some(b"written-while-split".as_slice())
-        {
-            return;
+        let observation =
+            tokio::time::timeout_at(deadline, cluster.read_local(follower, key)).await;
+        match &observation {
+            Ok(Ok(Some(value)))
+                if value == b"written-while-split" && tokio::time::Instant::now() < deadline =>
+            {
+                return
+            }
+            Ok(Err(error)) => {
+                errors += 1;
+                last_error = Some(format!("{error:#}"));
+            }
+            _ => {}
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the previously isolated node never caught up after the partition healed"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if tokio::time::Instant::now() >= deadline {
+            // Never wait on a stuck peer to diagnose an expired deadline.
+            use futures::FutureExt;
+            let peers = cluster.replication_report(key).now_or_never();
+            panic!(
+                "the previously isolated node never caught up after the partition healed: \
+                 initial leader={leader}, follower={follower}, last read={observation:?}, \
+                 read errors={errors}, last error={last_error:?}, peers={peers:?}"
+            );
+        }
+        tokio::time::sleep_until(
+            deadline.min(tokio::time::Instant::now() + Duration::from_millis(50)),
+        )
+        .await;
     }
 }
 
