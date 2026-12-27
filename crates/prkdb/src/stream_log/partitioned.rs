@@ -68,7 +68,12 @@ fn read_manifest(vfs: &dyn Vfs, path: &Path) -> Result<StreamManifest, StorageEr
         if n == 0 {
             return Err(corruption(path, "short STREAM manifest read"));
         }
+        // Integration tests link a library built without cfg(test).
+        #[cfg(any(test, debug_assertions))]
+        let before = read;
         read += n;
+        #[cfg(any(test, debug_assertions))]
+        assert!(read > before, "STREAM manifest read made no progress");
     }
     if file.len().map_err(|e| io_error(path, e))? != len {
         return Err(corruption(path, "STREAM manifest changed during read"));

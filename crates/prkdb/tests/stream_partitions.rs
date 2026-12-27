@@ -545,6 +545,8 @@ async fn legacy_routing_manifest_is_refused_before_partition_recovery() {
         matches!(error, StorageError::UnsupportedFormat(_)),
         "{error}"
     );
+    assert!(error.to_string().contains("older PrkDB"), "{error}");
+    assert!(error.to_string().contains("STREAM version 1)"), "{error}");
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(std::fs::read(&wal).unwrap(), wal_bytes);
 }
@@ -567,6 +569,7 @@ async fn crc_valid_future_manifest_is_unsupported_and_preserved() {
         "{error}"
     );
     assert!(error.to_string().contains("newer PrkDB"), "{error}");
+    assert!(error.to_string().contains("STREAM version 99)"), "{error}");
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     bytes[8] ^= 1; // Same version bytes without resealing remain corruption.
     std::fs::write(&path, &bytes).unwrap();
