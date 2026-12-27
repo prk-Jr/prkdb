@@ -1222,3 +1222,52 @@ async fn event_ids_survive_compaction_and_reopen() {
         "ids or payloads changed by compaction + reopen"
     );
 }
+
+/// Hold the compactor at a known rewrite boundary. A concurrent put must
+/// finish before the compactor is allowed to publish that rewrite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_rewrite_allows_a_durable_put_and_preserves_it_on_reopen() {
+    use prkdb::storage::compaction::CompactionStep;
+    use prkdb_core::wal::SyncMode;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let config = || prkdb_core::wal::WalConfig {
+        sync_mode: SyncMode::Durable,
+        ..compaction_cfg(dir.path(), 4096)
+    };
+    let db = Arc::new(WalStorageAdapter::new(config()).unwrap());
+    for round in 0..4 {
+        for id in 0..8 {
+            db.put(&[id], &[round; 512]).await.unwrap();
+        }
+    }
+    let (entered, parked) = tokio::sync::oneshot::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    let other = db.clone();
+    let task = tokio::spawn(async move {
+        let mut entered = Some(entered);
+        other
+            .compact_with_hook(move |step| {
+                if matches!(step, CompactionStep::CompactFileWritten { .. }) {
+                    if let Some(notify) = entered.take() {
+                        notify.send(()).map_err(|_| "writer gone".to_owned())?;
+                        resumed.recv().map_err(|_| "writer cancelled".to_owned())?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+    });
+    parked.await.expect("expected a sealed segment rewrite");
+    let write = tokio::time::timeout(Duration::from_secs(1), db.put(&[1], b"new")).await;
+    resume.send(()).unwrap();
+    let report = task.await.unwrap().unwrap();
+    write
+        .expect("write waited for the parked compactor")
+        .unwrap();
+    assert!(report.segments_rewritten > 0);
+    assert_eq!(db.get(&[1]).await.unwrap().as_deref(), Some(&b"new"[..]));
+    drop(db);
+    let db = WalStorageAdapter::new(config()).unwrap();
+    assert_eq!(db.get(&[1]).await.unwrap().as_deref(), Some(&b"new"[..]));
+}
