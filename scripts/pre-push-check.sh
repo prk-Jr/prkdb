@@ -8,6 +8,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 step() { printf '\n==> %s\n' "$*"; }
+# Mirror CI's Ignore Discipline job before building the workspace.
+step ignore-reasons; bash scripts/check_ignore_reasons.sh
+step chaos-coverage; bash scripts/check_chaos_tests_run.sh
 step fmt;          cargo fmt --all -- --check
 step let-underscore; bash scripts/check_let_underscore.sh
 step clippy;       cargo clippy --workspace --all-targets -- -D warnings
