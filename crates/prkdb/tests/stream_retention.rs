@@ -382,7 +382,10 @@ async fn removal_failure_keeps_durable_floor_and_retries_without_poisoning() {
     assert_eq!(log.earliest(), b);
     assert!(matches!(log.health(), WalHealth::Healthy));
     clock.set(0); // no age-eligible segment now; released prefix must still be retried
+    let before = log.log_bytes().unwrap();
     let report = log.apply_retention().unwrap();
+    assert!(report.bytes_removed > 0);
+    assert_eq!(report.bytes_removed, before - log.log_bytes().unwrap());
     assert_eq!(report.segments_removed, 1);
     assert_eq!(report.earliest_before, b);
     assert_eq!(report.earliest_after, b);

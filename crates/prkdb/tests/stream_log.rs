@@ -1538,3 +1538,35 @@ fn manifest_length_includes_the_checksum_even_for_an_empty_creator() {
         );
     }
 }
+
+#[tokio::test]
+async fn partitioned_close_reports_sync_failure_and_closes_remaining_partitions() {
+    use prkdb::stream_log::PartitionedStream;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("events");
+    let counters = Arc::new(ReadCounters::default());
+    let mut config = cfg(&root);
+    config.wal.sync_mode = SyncMode::Fast;
+    config.wal.sync_interval_ms = 3_600_000;
+    let stream =
+        PartitionedStream::open_with_vfs(Arc::new(CountingVfs(counters.clone())), &root, 2, config)
+            .await
+            .unwrap();
+    for p in 0..2 {
+        let log = stream.partition(p).unwrap();
+        log.append(recs(&["pending"])).await.unwrap();
+        assert_eq!(log.durable_end(), log.earliest());
+    }
+    let before = counters.syncs.load(Ordering::SeqCst);
+    counters.fail_sync.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        stream.close(),
+        Err(StorageError::Internal(message)) if message.contains("injected stream sync failure")
+    ));
+    assert!(counters.syncs.load(Ordering::SeqCst) > before);
+    PartitionedStream::open(&root, 2, cfg(&root))
+        .await
+        .unwrap()
+        .close()
+        .unwrap();
+}
