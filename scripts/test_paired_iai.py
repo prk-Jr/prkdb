@@ -86,9 +86,26 @@ class ProbeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pair.check_refs("a" * 40, bad)
 
-    def test_workflow_keeps_single_and_paired_paths_distinct(self):
+    def iai_job(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/remediation-gate.yml").read_text()
-        job = workflow.split("  probe-iai:\n")[1].split("  probe-stream-read-profile:")[0]
+        return workflow.split("  probe-iai:\n")[1].split("  probe-stream-read-profile:")[0]
+
+    def test_apt_refresh_is_mandatory_before_any_probe_package_install(self):
+        job = self.iai_job()
+        steps = [step for step in job.split("\n      - ") if "apt-get" in step]
+        # An unconditional block must fail even on partial index refresh errors.
+        self.assertEqual(len(steps), 1)
+        self.assertEqual([line.strip() for line in steps[0].splitlines() if line.strip()], [
+            "name: Install instruction probe dependencies",
+            "run: |",
+            "set -euo pipefail",
+            "sudo apt-get -o APT::Update::Error-Mode=any update",
+            "sudo apt-get install -y protobuf-compiler valgrind",
+        ])
+        self.assertLess(job.index(steps[0]), job.index("cargo install gungraun-runner"))
+
+    def test_workflow_keeps_single_and_paired_paths_distinct(self):
+        job = self.iai_job()
         self.assertIn("if: ${{ inputs.base_ref == '' }}", job)
         self.assertIn("if: ${{ inputs.base_ref != '' }}", job)
         self.assertIn("always() && inputs.base_ref != ''", job)

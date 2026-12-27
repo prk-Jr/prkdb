@@ -325,13 +325,15 @@ jobs:
           ref: ${{ inputs.base_ref != '' && github.sha || needs.resolve.outputs.sha }}
           fetch-depth: ${{ inputs.base_ref != '' && '0' || '1' }}
           persist-credentials: false
-      - name: Install Protoc
-        run: sudo apt-get install -y protobuf-compiler
+      - name: Install instruction probe dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y protobuf-compiler valgrind
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - run: |
           echo "**PROBE — not gate evidence**" >> "$GITHUB_STEP_SUMMARY"
-      - run: sudo apt-get install -y valgrind
       - run: cargo install gungraun-runner --version 0.19.4 --locked
       - name: Instruction counts, one thread per summary
         if: ${{ inputs.base_ref == '' }}
