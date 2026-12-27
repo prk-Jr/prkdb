@@ -545,6 +545,11 @@ impl InProcessCluster {
     /// The retry is bounded and re-resolves the leader each time, so a cluster that
     /// genuinely cannot commit still fails rather than looping.
     pub async fn put(&self, key: &[u8], value: &[u8]) -> anyhow::Result<()> {
+        self.put_among(self.node_ids(), key, value).await
+    }
+
+    /// A client on one side of a split can submit only to that side.
+    pub async fn put_among(&self, ids: &[u64], key: &[u8], value: &[u8]) -> anyhow::Result<()> {
         const ATTEMPTS: usize = 3;
         let mut last_error = None;
 
@@ -558,7 +563,7 @@ impl InProcessCluster {
             //
             // `many_keys_all_commit` failed as "no leader to accept a write" on a loaded
             // machine for exactly this reason, twice taking a mutation baseline with it.
-            let leader_id = match self.await_leader(Duration::from_secs(10)).await {
+            let leader_id = match self.await_leader_among(ids, Duration::from_secs(10)).await {
                 Ok(id) => id,
                 Err(e) => {
                     last_error = Some(format!("attempt {attempt}: {e}"));
@@ -594,6 +599,31 @@ impl InProcessCluster {
         ))
     }
 
+    pub async fn linearizable_among(
+        &self,
+        ids: &[u64],
+        key: &[u8],
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let leader_id = self
+            .leader_among(ids)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no leader to serve a linearizable read"))?;
+        // A ReadIndex round-trip confirms this node still leads and that its
+        // commit index is applied; without it the "leader" may be deposed and
+        // serving stale state, which is precisely what R14 asks us to prove.
+        let raft = self
+            .raft_of(leader_id)
+            .ok_or_else(|| anyhow::anyhow!("leader {leader_id} vanished"))?;
+        let index = raft
+            .read_index()
+            .await
+            .map_err(|e| anyhow::anyhow!("read_index failed: {e}"))?;
+        raft.wait_for_apply(index)
+            .await
+            .map_err(|e| anyhow::anyhow!("wait_for_apply failed: {e}"))?;
+        self.read_local(leader_id, key).await
+    }
+
     /// Read a key under the requested consistency.
     pub async fn get(
         &self,
@@ -601,26 +631,7 @@ impl InProcessCluster {
         consistency: ReadConsistency,
     ) -> anyhow::Result<Option<Vec<u8>>> {
         match consistency {
-            ReadConsistency::Linearizable => {
-                let leader_id = self
-                    .leader()
-                    .await
-                    .ok_or_else(|| anyhow::anyhow!("no leader to serve a linearizable read"))?;
-                // A ReadIndex round-trip confirms this node still leads and that its
-                // commit index is applied; without it the "leader" may be deposed and
-                // serving stale state, which is precisely what R14 asks us to prove.
-                let raft = self
-                    .raft_of(leader_id)
-                    .ok_or_else(|| anyhow::anyhow!("leader {leader_id} vanished"))?;
-                let index = raft
-                    .read_index()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("read_index failed: {e}"))?;
-                raft.wait_for_apply(index)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("wait_for_apply failed: {e}"))?;
-                self.read_local(leader_id, key).await
-            }
+            ReadConsistency::Linearizable => self.linearizable_among(self.node_ids(), key).await,
             ReadConsistency::Stale => {
                 let (id, _) = self
                     .running()
@@ -719,9 +730,13 @@ impl InProcessCluster {
 
     /// Block until a leader exists, or fail with a message naming what was waited for.
     pub async fn await_leader(&self, within: Duration) -> anyhow::Result<u64> {
+        self.await_leader_among(self.node_ids(), within).await
+    }
+
+    pub async fn await_leader_among(&self, ids: &[u64], within: Duration) -> anyhow::Result<u64> {
         let deadline = tokio::time::Instant::now() + within;
         loop {
-            if let Some(id) = self.leader().await {
+            if let Some(id) = self.leader_among(ids).await {
                 return Ok(id);
             }
             if tokio::time::Instant::now() >= deadline {

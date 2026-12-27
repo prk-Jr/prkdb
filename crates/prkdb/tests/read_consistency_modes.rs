@@ -171,10 +171,10 @@ async fn a_stale_read_can_lag_a_linearizable_one() {
         .copied()
         .filter(|id| *id != follower)
         .collect();
-    cluster.partition(vec![follower], rest).await;
+    cluster.partition(vec![follower], rest.clone()).await;
 
     cluster
-        .put(key, b"second")
+        .put_among(&rest, key, b"second")
         .await
         .expect("the majority commits without the isolated follower");
 
@@ -193,7 +193,7 @@ async fn a_stale_read_can_lag_a_linearizable_one() {
 
     // A linearizable read, served by the leader, sees the new value.
     let fresh = cluster
-        .get(key, ReadConsistency::Linearizable)
+        .linearizable_among(&rest, key)
         .await
         .expect("linearizable read");
     assert_eq!(
@@ -238,9 +238,9 @@ async fn an_isolated_node_catches_up_after_healing() {
         .filter(|id| *id != follower)
         .collect();
 
-    cluster.partition(vec![follower], rest).await;
+    cluster.partition(vec![follower], rest.clone()).await;
     cluster
-        .put(key, b"written-while-split")
+        .put_among(&rest, key, b"written-while-split")
         .await
         .expect("commit");
     cluster.heal_partitions().await;
@@ -312,4 +312,30 @@ async fn an_isolated_leader_refuses_a_linearizable_read() {
     );
 
     cluster.heal_partitions().await;
+}
+
+#[cfg(feature = "chaos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn isolated_leader_is_not_a_majority_client_target() {
+    let cluster = InProcessCluster::new(3).await.unwrap();
+    let leader = cluster.await_leader(Duration::from_secs(15)).await.unwrap();
+    let rest: Vec<_> = cluster
+        .node_ids()
+        .iter()
+        .copied()
+        .filter(|&id| id != leader)
+        .collect();
+    // Model the client's reachable set while the old leader still believes it leads.
+    // An empty set also excludes a replacement leader under any election schedule.
+    let selected = cluster.await_leader_among(&rest, Duration::ZERO).await;
+    assert_ne!(selected.ok(), Some(leader));
+    assert!(cluster
+        .await_leader_among(&[], Duration::ZERO)
+        .await
+        .is_err());
+    let err = cluster
+        .linearizable_among(&[], b"unreachable")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no leader"), "{err}");
 }
