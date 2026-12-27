@@ -354,13 +354,22 @@ impl Catalog {
         // The key is stable across the allocation lock. Read the entry again
         // under the lock, reusing the encoding even when another writer won.
         let forward_key = self.forward_key(name)?;
-        if let Some(entry) = self.read_forward_at(name, &forward_key).await? {
-            let id = entry.id;
-            self.remember_reverse(name, id);
-            return Ok(Allocation { id, created: false });
-        }
-
-        let _guard = self.lock.lock().await;
+        // A cold lookup normally takes the allocation lock immediately. Only
+        // probe outside the lock when doing so can avoid a wait for another
+        // allocator. A miss there is never authority to allocate.
+        let _guard = match self.lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Some(entry) = self.read_forward_at(name, &forward_key).await? {
+                    self.remember_reverse(name, entry.id);
+                    return Ok(Allocation {
+                        id: entry.id,
+                        created: false,
+                    });
+                }
+                self.lock.lock().await
+            }
+        };
 
         // Another `Catalog` over this storage may have allocated it while this one waited.
         if let Some(entry) = self.read_forward_at(name, &forward_key).await? {
@@ -602,8 +611,18 @@ mod tests {
             cat.recorded("orders").await.unwrap().as_ref(),
             Some(&expected)
         );
-        // Two forward lookups straddle the allocation lock, then one counter read.
-        assert_eq!(store.reads.swap(0, Ordering::Relaxed), 3);
+        // An uncontended allocation reads the forward entry under the lock,
+        // then the counter. It never rereads its own publication.
+        assert_eq!(store.reads.swap(0, Ordering::Relaxed), 2);
+        // An existing name remains available without waiting for the
+        // allocator currently publishing an unrelated name.
+        let reader = Catalog::new(store.clone(), vec![]);
+        let held = reader.lock.lock().await;
+        let lookup = reader.id_for_type(ty, "orders");
+        tokio::pin!(lookup);
+        assert!(matches!(futures::poll!(lookup), std::task::Poll::Ready(Ok(found)) if found == id));
+        assert_eq!(store.reads.swap(0, Ordering::Relaxed), 1);
+        drop(held);
         let reopened = Catalog::new(store.clone(), vec![]);
         assert_eq!(reopened.id_for_type(ty, "orders").await.unwrap(), id);
         assert_eq!(
