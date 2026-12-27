@@ -2,7 +2,6 @@
 use super::log::{position, Inner};
 use super::{EventSeq, StreamLog};
 use crate::storage::wal_adapter::wal_err;
-use prkdb_core::wal::{WalError, WalHealth};
 use prkdb_types::error::StorageError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -57,11 +56,7 @@ fn apply(inner: &Inner, stopped: &dyn Fn() -> bool) -> Result<RetentionReport, S
     }
     // A failed writer must be reopened before retention can free space, including
     // files whose floor was committed during an earlier successful writer epoch.
-    match inner.wal.health() {
-        WalHealth::Poisoned(reason) => return Err(wal_err(WalError::Poisoned(reason))),
-        WalHealth::Closed => return Err(wal_err(WalError::Closed)),
-        _ => {}
-    }
+    super::log::check_stream_health(inner.wal.health())?;
     // Complete an already-released prefix even if a backward clock jump makes
     // those segments ineligible now. The committed floor can never be undone.
     let pending: Vec<_> = inner
@@ -217,6 +212,7 @@ mod tests {
     use crate::stream_log::{ReadLimits, Record, StartAt, StreamConfig};
     use prkdb_core::vfs::{LockGuard, OpenMode, Vfs, VfsFile};
     use prkdb_core::wal::CompressionConfig;
+    use prkdb_core::wal::WalHealth;
     use std::io;
     use std::path::{Path, PathBuf};
 
@@ -342,6 +338,27 @@ mod tests {
             drop(task);
             assert!(stopped.load(Ordering::Acquire));
         }
+    }
+
+    #[tokio::test]
+    async fn unchanged_floor_skips_commit_and_removal_checks() {
+        let fs = Arc::new(FaultFs::default());
+        let path = Path::new("/retention-noop");
+        fs.mkdir_durable(path).unwrap();
+        let mut cfg = StreamConfig::new(path);
+        cfg.retention.max_bytes = Some(0);
+        cfg.retention_interval = Duration::ZERO;
+        let log = StreamLog::open_with_vfs(fs, cfg).await.unwrap();
+        let checks = std::cell::Cell::new(0);
+        let report = apply(&log.inner, &|| {
+            checks.set(checks.get() + 1);
+            false
+        })
+        .unwrap();
+        assert_eq!(report.earliest_after, report.earliest_before);
+        assert_eq!(report.segments_removed, 0);
+        // Entry, pending cleanup and roll only. A fourth poll starts a commit.
+        assert_eq!(checks.get(), 3);
     }
 
     #[tokio::test]
