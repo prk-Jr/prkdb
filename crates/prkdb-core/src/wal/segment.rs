@@ -271,11 +271,11 @@ fn scan_frames(
         let local = (cursor - buf_pos) as usize;
 
         // Make sure at least a header's worth of bytes is available, or we've hit EOF.
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         let mut previous = buf.len();
         while buf.len() - local < FRAME_HEADER_LEN && read_more(file, &mut buf, buf_pos, file_len)?
         {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             {
                 assert!(
                     buf.len() > previous,
@@ -304,10 +304,10 @@ fn scan_frames(
         }
         let frame_len = FRAME_HEADER_LEN + len as usize;
 
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         let mut previous = buf.len();
         while buf.len() - local < frame_len && read_more(file, &mut buf, buf_pos, file_len)? {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             {
                 assert!(
                     buf.len() > previous,
@@ -455,7 +455,7 @@ fn read_full(file: &dyn VfsFile, offset: u64, buf: &mut [u8]) -> io::Result<usiz
         read += n;
         // A positive read must advance the destination. Catch a stalled
         // cursor at its source before any recovery test spins forever.
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         assert!(read >= n, "segment read did not advance");
     }
     Ok(read)

@@ -997,3 +997,21 @@ async fn scan_from_refuses_a_valid_frame_of_an_unknown_kind() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn recovery_refills_a_frame_body_crossing_the_scan_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = || WalOptions {
+        max_batch_bytes: 2 << 20,
+        ..opts(SyncMode::Durable, 4 << 20)
+    };
+    let payload = vec![0x5a; (1 << 20) + 1];
+    let (wal, _) = open(Arc::new(StdVfs), dir.path(), config());
+    wal.append(payload.clone(), None).await.unwrap();
+    wal.close().unwrap();
+    let (wal, replayed) = open(Arc::new(StdVfs), dir.path(), config());
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(replayed[0].0, 1);
+    assert!(replayed[0].1 == payload);
+    wal.close().unwrap();
+}

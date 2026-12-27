@@ -1614,13 +1614,21 @@ fn answer_poisoned(shared: &Arc<Shared>, req: Request) {
         _ => "poisoned".to_string(),
     };
     match req {
-        Request::Append { payload, reply, .. } => {
+        Request::Append {
+            payload,
+            hook,
+            reply,
+            ..
+        } => {
             shared.queued_bytes.fetch_sub(
                 payload
                     .len()
                     .min(shared.queued_bytes.load(Ordering::Acquire)),
                 Ordering::AcqRel,
             );
+            // A failed hook owns the adapter's in-flight guard. Release it
+            // before waking the waiter, while the admission permit is held.
+            drop(hook);
             reply.answer(Err(WalError::Poisoned(reason)));
         }
         Request::Sync { reply } => {
@@ -1837,7 +1845,10 @@ fn writer_body(
                 // dropped, so nothing is silently lost.
                 while let Ok(more) = rx.try_recv() {
                     match more {
-                        Request::Append { reply, .. } => reply.answer(Err(WalError::Closed)),
+                        Request::Append { hook, reply, .. } => {
+                            drop(hook);
+                            reply.answer(Err(WalError::Closed));
+                        }
                         Request::Sync { reply } => {
                             #[allow(
                                 clippy::let_underscore_must_use,
@@ -2109,6 +2120,7 @@ fn commit_batch(
             shared
                 .queued_bytes
                 .fetch_sub(item.permit_len, Ordering::AcqRel);
+            drop(item.hook);
             item.reply.answer(Err(WalError::InvalidRecords(format!(
                 "offset-limit {limit} exhausted: append LSN must be below the exclusive bound"
             ))));
@@ -2133,6 +2145,7 @@ fn commit_batch(
             shared
                 .queued_bytes
                 .fetch_sub(item.permit_len, Ordering::AcqRel);
+            drop(item.hook);
             item.reply.answer(Err(WalError::InvalidRecords(
                 "event sequence range exhausted".into(),
             )));
@@ -2244,6 +2257,7 @@ fn commit_batch(
     let mut mid_batch_poison: Option<String> = None;
     for (item, loc) in items.into_iter().zip(locs) {
         if let Some(reason) = &mid_batch_poison {
+            drop(item.hook);
             item.reply.answer(Err(WalError::Poisoned(reason.clone())));
             continue;
         }
@@ -2279,6 +2293,7 @@ fn fail_batch(shared: &Arc<Shared>, items: Vec<DrainedAppend>, reason: String) {
         .queued_bytes
         .fetch_sub(total_queued, Ordering::AcqRel);
     for item in items {
+        drop(item.hook);
         item.reply.answer(Err(WalError::Poisoned(reason.clone())));
     }
 }
@@ -2688,6 +2703,87 @@ mod boundary_tests {
 
     fn options() -> WalOptions {
         WalOptions::from_config(&WalConfig::test_config())
+    }
+
+    #[test]
+    fn failed_append_releases_hook_before_waking_but_permit_after_reply() {
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Wake, Waker};
+        struct Witness {
+            hook: std::sync::Weak<()>,
+            permits: Arc<tokio::sync::Semaphore>,
+            woke: AtomicBool,
+            released: AtomicBool,
+            held: AtomicBool,
+        }
+        impl Wake for Witness {
+            fn wake(self: Arc<Self>) {
+                self.released
+                    .store(self.hook.upgrade().is_none(), Ordering::SeqCst);
+                self.held
+                    .store(self.permits.available_permits() == 0, Ordering::SeqCst);
+                self.woke.store(true, Ordering::SeqCst);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (wal, _) = open(dir.path(), options()).unwrap();
+        for batch in [true, false] {
+            let owner = Arc::new(());
+            let permits = Arc::new(tokio::sync::Semaphore::new(1));
+            let _permit = permits.clone().try_acquire_owned().unwrap();
+            let witness = Arc::new(Witness {
+                hook: Arc::downgrade(&owner),
+                permits,
+                woke: AtomicBool::new(false),
+                released: AtomicBool::new(false),
+                held: AtomicBool::new(false),
+            });
+            let waker = Waker::from(witness.clone());
+            let (tx, mut rx) = oneshot::channel();
+            assert!(std::future::Future::poll(
+                std::pin::Pin::new(&mut rx),
+                &mut Context::from_waker(&waker)
+            )
+            .is_pending());
+            let reply = Reply(Some(tx));
+            let hook: Option<CommitHook> = Some(Box::new(move |_| drop(owner)));
+            wal.shared.queued_bytes.fetch_add(1, Ordering::AcqRel);
+            if batch {
+                fail_batch(
+                    &wal.shared,
+                    vec![DrainedAppend {
+                        event: false,
+                        payload: vec![1],
+                        hook,
+                        reply,
+                        permit_len: 1,
+                        _permit,
+                    }],
+                    "injected failure".into(),
+                );
+            } else {
+                answer_poisoned(
+                    &wal.shared,
+                    Request::Append {
+                        event: false,
+                        payload: vec![1],
+                        hook,
+                        reply,
+                        enqueued_at_ms: 0,
+                        _permit,
+                    },
+                );
+            }
+            assert!(matches!(rx.try_recv(), Ok(Err(WalError::Poisoned(_)))));
+            assert!(witness.woke.load(Ordering::SeqCst));
+            assert!(witness.held.load(Ordering::SeqCst));
+            assert_eq!(witness.permits.available_permits(), 1);
+            assert_eq!(wal.shared.queued_bytes.load(Ordering::Acquire), 0);
+            assert!(
+                witness.released.load(Ordering::SeqCst),
+                "hook held at wake, batch={batch}"
+            );
+        }
     }
 
     #[test]
