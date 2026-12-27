@@ -184,6 +184,22 @@ impl<T> ApiResponse<T> {
     }
 }
 
+fn peer_client_tls(
+    tls: Option<&crate::tls::TlsPaths>,
+    required: bool,
+    host: &str,
+) -> Result<Option<prkdb::raft::rpc_client::PeerTls>> {
+    Ok(match (tls, required) {
+        (Some(t), true) => Some(prkdb::raft::rpc_client::PeerTls {
+            cert_pem: t.read_cert()?,
+            key_pem: t.read_key()?,
+            ca_pem: t.read_client_ca()?.unwrap_or_default(),
+            domain: host.to_owned(),
+        }),
+        _ => None,
+    })
+}
+
 pub async fn handle_serve(args: ServeArgs, output_format: crate::OutputFormat) -> Result<()> {
     let json_output = matches!(output_format, crate::OutputFormat::Json);
     macro_rules! serve_info {
@@ -594,14 +610,9 @@ pub async fn handle_serve(args: ServeArgs, output_format: crate::OutputFormat) -
         let pool = prkdb::raft::RpcClientPool::new(args.id);
         // Dial peers the same way they listen. Without this the pool builds
         // `http://` and the handshake fails against a TLS peer.
-        match (&tls, peer_identity_requires_tls) {
-            (Some(t), true) => pool.with_tls(prkdb::raft::rpc_client::PeerTls {
-                cert_pem: t.read_cert()?,
-                key_pem: t.read_key()?,
-                ca_pem: t.read_client_ca()?.unwrap_or_default(),
-                domain: args.host.clone(),
-            }),
-            _ => pool,
+        match peer_client_tls(tls.as_ref(), peer_identity_requires_tls, &args.host)? {
+            Some(identity) => pool.with_tls(identity),
+            None => pool,
         }
     });
     db.start_multi_raft(rpc_pool, &[0]);
@@ -2077,6 +2088,30 @@ fn build_cors_layer(host: &str, port: u16) -> Result<CorsLayer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outbound_peer_identity_uses_the_listener_credentials_and_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::tls::TlsPaths {
+            cert: dir.path().join("cert"),
+            key: dir.path().join("key"),
+            client_ca: Some(dir.path().join("ca")),
+        };
+        let host = "node.example";
+        assert!(peer_client_tls(None, true, host).unwrap().is_none());
+        assert!(peer_client_tls(Some(&paths), false, host)
+            .unwrap()
+            .is_none());
+        assert!(peer_client_tls(Some(&paths), true, host).is_err());
+        std::fs::write(&paths.cert, b"certificate").unwrap();
+        std::fs::write(&paths.key, b"private key").unwrap();
+        std::fs::write(paths.client_ca.as_ref().unwrap(), b"peer CA").unwrap();
+        let peer = peer_client_tls(Some(&paths), true, host).unwrap().unwrap();
+        assert_eq!(peer.cert_pem, b"certificate");
+        assert_eq!(peer.key_pem, b"private key");
+        assert_eq!(peer.ca_pem, b"peer CA");
+        assert_eq!(peer.domain, host);
+    }
 
     #[test]
     fn binary_storage_key_display_uses_the_collection_and_optional_hint() {
