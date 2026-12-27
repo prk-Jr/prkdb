@@ -134,6 +134,11 @@ fn registry_for(lock: &AllocationLock) -> Arc<TypeRegistry> {
     registry
 }
 
+struct Allocation {
+    id: CollectionId,
+    created: bool,
+}
+
 /// Maps collection names to ids, persisting each allocation in the storage it describes.
 pub struct Catalog {
     storage: Arc<dyn StorageAdapter>,
@@ -207,7 +212,7 @@ impl Catalog {
         if let Some(id) = self.typed.get(&TypeId::of::<C>()) {
             return Ok(*id);
         }
-        self.id_for_type(
+        self.resolve_uncached_type(
             CollectionType::of::<C>().with_encoding(encoding),
             &C::persisted_name(),
         )
@@ -221,7 +226,7 @@ impl Catalog {
         if let Some(id) = self.typed.get(&TypeId::of::<C>()) {
             return Ok(*id);
         }
-        self.id_for_type(CollectionType::of::<C>(), &C::persisted_name())
+        self.resolve_uncached_type(CollectionType::of::<C>(), &C::persisted_name())
             .await
     }
 
@@ -242,9 +247,22 @@ impl Catalog {
         if let Some(id) = self.typed.get(&ty.id) {
             return Ok(*id);
         }
+        self.resolve_uncached_type(ty, name).await
+    }
+
+    // The caller already missed the typed cache. Concurrent cold lookups
+    // still claim the name and recheck the forward entry under the lock.
+    async fn resolve_uncached_type(
+        &self,
+        ty: CollectionType,
+        name: &str,
+    ) -> Result<CollectionId, StorageError> {
         self.claim(ty, name)?;
-        let id = self.allocate(name, ty.name, ty.encoding).await?;
-        self.check_recorded_type(ty, name)?;
+        let Allocation { id, created } = self.allocate_record(name, ty.name, ty.encoding).await?;
+        // Only our own successful publication proves the recorded type.
+        if !created {
+            self.check_recorded_type(ty, name)?;
+        }
         self.typed.insert(ty.id, id);
         Ok(id)
     }
@@ -317,9 +335,21 @@ impl Catalog {
         type_name: &str,
         encoding: ValueEncoding,
     ) -> Result<CollectionId, StorageError> {
+        Ok(self.allocate_record(name, type_name, encoding).await?.id)
+    }
+
+    async fn allocate_record(
+        &self,
+        name: &str,
+        type_name: &str,
+        encoding: ValueEncoding,
+    ) -> Result<Allocation, StorageError> {
         Self::validate_name(name)?;
         if let Some(entry) = self.records.get(name) {
-            return Ok(entry.id);
+            return Ok(Allocation {
+                id: entry.id,
+                created: false,
+            });
         }
         // The key is stable across the allocation lock. Read the entry again
         // under the lock, reusing the encoding even when another writer won.
@@ -327,7 +357,7 @@ impl Catalog {
         if let Some(entry) = self.read_forward_at(name, &forward_key).await? {
             let id = entry.id;
             self.remember_reverse(name, id);
-            return Ok(id);
+            return Ok(Allocation { id, created: false });
         }
 
         let _guard = self.lock.lock().await;
@@ -336,7 +366,7 @@ impl Catalog {
         if let Some(entry) = self.read_forward_at(name, &forward_key).await? {
             let id = entry.id;
             self.remember_reverse(name, id);
-            return Ok(id);
+            return Ok(Allocation { id, created: false });
         }
 
         let next_key = self.key(NEXT_ENTRY)?;
@@ -377,7 +407,7 @@ impl Catalog {
             },
         );
         self.remember_reverse(name, id);
-        Ok(id)
+        Ok(Allocation { id, created: true })
     }
 
     /// The id for `name` if one was ever allocated; never allocates (admin and read
@@ -644,6 +674,23 @@ mod tests {
             assert_eq!(reopened.id_for_type(ty, name).await.unwrap(), id);
             assert_eq!(warnings.swap(0, Ordering::Relaxed), expected, "{name}");
         }
+
+        // A competing allocator may publish after the first lookup. Stop
+        // this caller at the lock, then publish the other writer's entry.
+        let waiting = Catalog::new(storage.clone(), vec![]);
+        let guard = original.lock.lock().await;
+        let allocate = original.allocate("raced", "old::Orders", ty.encoding);
+        tokio::pin!(allocate);
+        assert!(futures::poll!(&mut allocate).is_pending());
+        let resolve = waiting.id_for_type(ty, "raced");
+        tokio::pin!(resolve);
+        assert!(futures::poll!(&mut resolve).is_pending());
+        drop(guard);
+        let id = allocate.await.unwrap();
+        assert_eq!(resolve.await.unwrap(), id);
+        assert_eq!(warnings.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(waiting.id_for_type(ty, "raced").await.unwrap(), id);
+        assert_eq!(warnings.load(Ordering::Relaxed), 0);
     }
 
     #[test]
