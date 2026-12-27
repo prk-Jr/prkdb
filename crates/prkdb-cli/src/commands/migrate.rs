@@ -25,9 +25,7 @@
 //! lists its plan, but a migration that would write is refused.
 
 use clap::Args;
-use prkdb::storage::format::{
-    detect_format, read_format, unsupported_format, Kind, FORMAT_VERSION,
-};
+use prkdb::storage::format::{detect_format, read_format, Kind, FORMAT_VERSION};
 use prkdb::storage::lock::lock_data_dir_unless_read_only;
 use prkdb::storage::migrations::plan;
 use prkdb_core::vfs::StdVfs;
@@ -128,6 +126,7 @@ fn migrate_one(dir: &Path, dry_run: bool) -> anyhow::Result<()> {
         return Ok(());
     };
 
+    // detect_format already rejects newer markers before interpreting their fields.
     // Format 1 had no marker and no streams, so a directory without one is key/value.
     let kind = read_format(dir)?.map_or(Kind::Kv, |marker| marker.kind);
     if found == FORMAT_VERSION {
@@ -138,9 +137,6 @@ fn migrate_one(dir: &Path, dry_run: bool) -> anyhow::Result<()> {
             kind.description()
         );
         return Ok(());
-    }
-    if found > FORMAT_VERSION {
-        return Err(unsupported_format(dir, found).into());
     }
     if lock.is_none() && !dry_run {
         anyhow::bail!(
@@ -154,7 +150,16 @@ fn migrate_one(dir: &Path, dry_run: bool) -> anyhow::Result<()> {
     // names the gap otherwise. Format 1's error is "no migrations available for format 1".
     let chain =
         plan(found).map_err(|e| anyhow::anyhow!("data directory {}: {e}", dir.display()))?;
-    for step in &chain {
+    run_steps(dir, kind, &chain, dry_run)
+}
+
+fn run_steps(
+    dir: &Path,
+    kind: Kind,
+    chain: &[Box<dyn prkdb::storage::migrations::Migration>],
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    for step in chain {
         println!(
             "{} ({}): format {} → {}: {}",
             dir.display(),
@@ -176,4 +181,42 @@ fn migrate_one(dir: &Path, dry_run: bool) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prkdb::storage::migrations::Migration;
+
+    struct RecordingStep;
+    impl Migration for RecordingStep {
+        fn from(&self) -> u32 {
+            1
+        }
+        fn to(&self) -> u32 {
+            2
+        }
+        fn description(&self) -> &str {
+            "test migration"
+        }
+        fn run(&self, dir: &Path, kind: Kind) -> Result<(), prkdb_types::error::StorageError> {
+            assert_eq!(kind, Kind::Stream);
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(dir.join("ran"))
+                .unwrap();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dry_run_lists_the_step_and_only_a_real_migration_executes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain: Vec<Box<dyn Migration>> = vec![Box::new(RecordingStep)];
+        run_steps(dir.path(), Kind::Stream, &chain, true).unwrap();
+        assert!(!dir.path().join("ran").exists());
+        run_steps(dir.path(), Kind::Stream, &chain, false).unwrap();
+        assert!(dir.path().join("ran").is_file());
+    }
 }
