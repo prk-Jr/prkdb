@@ -733,6 +733,9 @@ async fn a_checkpoint_during_a_compaction_run_fails_fast() {
         .expect("allowed again once the run is over");
 }
 
+#[path = "helpers/close_trace.rs"]
+mod close_trace;
+
 /// Dropping the last handle while a background compaction is running stops it within a
 /// frame and releases the directory: a reopen right after the drop succeeds (no
 /// `Locked`), and the unfinished rewrite is gone.
@@ -754,7 +757,8 @@ async fn dropping_the_adapter_stops_a_background_run_and_frees_the_directory() {
         },
         ..StorageConfig::new(dir.path().to_path_buf())
     };
-    let db = WalStorageAdapter::new_with_config(config()).unwrap();
+    let trace = Arc::new(close_trace::CloseTrace::default());
+    let db = WalStorageAdapter::open_with_vfs(config(), trace.clone()).unwrap();
     for round in 0..16u32 {
         db.put_batch(
             (0..200u32)
@@ -782,8 +786,22 @@ async fn dropping_the_adapter_stops_a_background_run_and_frees_the_directory() {
     drop(db);
     let dropped_in = started.elapsed();
     let db = WalStorageAdapter::new_with_config(config()).expect("reopen right after the drop");
-    println!("drop during a background run returned in {dropped_in:?}");
+    let spans = trace.report(started);
+    println!("drop during a background run returned in {dropped_in:?}, I/O (operation, offset, duration, success) {spans:?}");
     assert!(dropped_in < Duration::from_millis(200), "{dropped_in:?}");
+    // The clean-close marker must follow the active segment sync. The
+    // final rename is durable only after syncing its containing directory.
+    let barriers: Vec<_> = spans
+        .iter()
+        .map(|&(operation, _, _, ok)| {
+            assert!(ok, "shutdown I/O failed {spans:?}");
+            operation
+        })
+        .collect();
+    assert!(
+        barriers.ends_with(&["WAL sync", "state sync", "state rename", "directory sync"]),
+        "{spans:?}"
+    );
     assert!(!rewriting(), "the unfinished rewrite was removed");
     assert_eq!(contents(&db).await, expected);
 }
