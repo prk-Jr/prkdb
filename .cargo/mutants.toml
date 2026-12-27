@@ -22,6 +22,22 @@
 # The same discipline as `scripts/check_ignore_reasons.sh` and the `EXEMPT` map in
 # `scripts/check_wrapper_completeness.sh`.
 exclude_re = [
+    # Exact equivalents observed in Linux run 51898187152.
+    # StreamManifest::decode emits UnsupportedVersion only for found != supported.
+    # Equality returns a manifest or a different validation error.
+    '^crates/prkdb/src/stream_log/partitioned\.rs:83:36: replace < with <= in read_manifest$',
+    # All 14 production fields currently have identical expressions to Default.
+    # Remove this entry if the durable preset and Default diverge.
+    '^crates/prkdb-core/src/wal/config\.rs:176:9: replace WalConfig::production_config -> Self with Default::default\(\)$',
+    # Bincode 2.0.1 implements both with_limit and Default via generate().
+    # The return type fixes endianness, integer coding and the same limit N.
+    '^crates/prkdb-types/src/codec\.rs:81:5: replace bounded -> Configuration<config::LittleEndian, config::Varint, Limit<N>> with Default::default\(\)$',
+    # The shifted LSN has 16 zero low bits. A u16 index has no high bits.
+    # OR and XOR give identical bits for every pair.
+    '^crates/prkdb-types/src/event\.rs:44:28: replace \| with \^ in EventSeq::from_wal$',
+    # The checked constructor uses the same disjoint fields after checking the LSN.
+    '^crates/prkdb-types/src/event\.rs:54:37: replace \| with \^ in EventSeq::try_from_wal$',
+
     # Run 51898187152. The format 2 registry returns Vec::new(). The empty
     # vec![] expands to Vec::new() with the same inferred element type.
     # Remove this exact exclusion when registering the first migration.
