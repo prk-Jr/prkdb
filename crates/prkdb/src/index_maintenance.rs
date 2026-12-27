@@ -1247,6 +1247,13 @@ impl CollectionIndex {
 
     /// Replaces the indexes with `records` (a rebuild); no write is in flight.
     fn install(&self, defs: &[IndexDef], records: Vec<(Pk, IndexValues)>) {
+        // Rebuilds reuse the immutable definitions already published for this type.
+        let initialize_fields = || {
+            self.unique
+                .get_or_init(|| defs.iter().filter(|d| d.unique).map(|d| d.field).collect());
+            self.fields
+                .get_or_init(|| defs.iter().map(|d| d.field).collect());
+        };
         if !defs.is_empty() && records.is_empty() && self.fields.get().is_none() {
             let mut meta = self.meta.write();
             if meta.quarantine.is_some() {
@@ -1257,18 +1264,12 @@ impl CollectionIndex {
             // are therefore still their pristine defaults. Recovery after established
             // fields always takes the full clearing path below, even for no rows.
             if !meta.loaded && self.fields.get().is_none() {
-                let _ = self
-                    .unique
-                    .set(defs.iter().filter(|d| d.unique).map(|d| d.field).collect());
-                let _ = self.fields.set(defs.iter().map(|d| d.field).collect());
+                initialize_fields();
                 meta.loaded = true;
                 return;
             }
         }
-        let _ = self
-            .unique
-            .set(defs.iter().filter(|d| d.unique).map(|d| d.field).collect());
-        let _ = self.fields.set(defs.iter().map(|d| d.field).collect());
+        initialize_fields();
         let mut keys: Vec<KeyShard> = (0..SHARDS).map(|_| KeyShard::default()).collect();
         let mut values: Vec<ValueShard> = (0..SHARDS).map(|_| ValueShard::default()).collect();
         for (pk, record) in records {
@@ -2729,10 +2730,10 @@ mod tests {
     fn a_missing_shard_guard_does_not_panic() {
         let mut guards: Guards<'_, KeyShard> = SmallVec::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = guard_for(&mut guards, 0);
+            guard_for(&mut guards, 0).map(|_| ())
         }));
         assert!(
-            result.is_ok(),
+            matches!(result, Ok(Err(StorageError::Internal(_)))),
             "an internal guard invariant must return a typed error"
         );
     }

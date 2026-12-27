@@ -231,7 +231,10 @@ pub(crate) mod fault_injection {
 
     pub fn barrier_entered(dir: &Path) {
         if let Some(sender) = barrier_entries().lock().unwrap().remove(dir) {
-            let _ = sender.send(());
+            // The observer can be cancelled while the fault is still armed.
+            if sender.send(()).is_err() {
+                tracing::debug!("barrier observer already dropped");
+            }
         }
     }
 
@@ -242,7 +245,10 @@ pub(crate) mod fault_injection {
             .expect("fault registry lock");
         if stalled.contains(dir) {
             if let Some(sender) = writer_entries().lock().unwrap().remove(dir) {
-                let _ = sender.send(());
+                // The observer can be cancelled while the fault is still armed.
+                if sender.send(()).is_err() {
+                    tracing::debug!("writer observer already dropped");
+                }
             }
         }
         let _released = stall_cleared()
