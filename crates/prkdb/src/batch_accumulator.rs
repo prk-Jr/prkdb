@@ -636,6 +636,40 @@ mod tests {
             .expect("a flush sent after both were answered has nothing to report");
     }
 
+    #[tokio::test]
+    async fn retained_failure_belongs_only_to_flushes_registered_before_it_was_reported() {
+        let acc = BatchAccumulator::new(BatchConfig::default(), |_: Vec<TestItem>| async {
+            Err(StorageError::BackendError("first batch".into()))
+        });
+        acc.add_put(TestItem {
+            id: "a".into(),
+            value: 1,
+        })
+        .await
+        .unwrap();
+
+        // Pause one caller between registration and enqueueing its flush.
+        // Another caller can report the error, but cannot prune it yet.
+        let low = acc.flushes.register();
+        assert!(
+            matches!(acc.flush().await, Err(StorageError::BackendError(msg)) if msg == "first batch")
+        );
+        assert_eq!(acc.retained_failures(), 1);
+
+        // The failure ends exactly at this later caller's low mark.
+        acc.flush()
+            .await
+            .expect("already reported failure leaked into a later flush");
+        assert_eq!(acc.retained_failures(), 1);
+
+        let (answer, receipt) = oneshot::channel();
+        acc.tx.send(Msg::Flush { low, answer }).unwrap();
+        assert!(
+            matches!(receipt.await.unwrap(), Err(StorageError::BackendError(msg)) if msg == "first batch")
+        );
+        assert_eq!(acc.retained_failures(), 0);
+    }
+
     /// Failures are kept only while a flush that must report them may still be answered.
     #[tokio::test]
     async fn reported_failures_are_pruned() {
