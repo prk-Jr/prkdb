@@ -1978,13 +1978,26 @@ impl RaftNode {
         let heartbeat_interval =
             std::time::Duration::from_millis(self.config.heartbeat_interval_ms);
 
+        // Each follower may have one outstanding round. Reap tasks without
+        // letting either a slow reply or a stream of completions delay the
+        // heartbeat deadline for other followers.
+        let mut rounds = tokio::task::JoinSet::new();
+        let mut busy = HashMap::<NodeId, tokio::task::AbortHandle>::new();
+        let mut active_term = None;
         loop {
-            tokio::select! {
-                _ = self.replication_trigger.notified() => {
-                    // Triggered by new entry - replicate immediately
-                }
-                _ = tokio::time::sleep(heartbeat_interval) => {
-                    // Heartbeat timeout
+            let tick = tokio::time::sleep(heartbeat_interval);
+            tokio::pin!(tick);
+            loop {
+                tokio::select! {
+                    _ = self.replication_trigger.notified() => break,
+                    _ = &mut tick => break,
+                    result = rounds.join_next(), if !rounds.is_empty() => {
+                        if let Some(Err(error)) = result {
+                            if !error.is_cancelled() {
+                                tracing::warn!("Replication task failed: {error}");
+                            }
+                        }
+                    }
                 }
             }
 
@@ -2013,7 +2026,13 @@ impl RaftNode {
 
             drop(leader);
             // Send AppendEntries (heartbeats or with data) to all peers concurrently
-            let mut replication_tasks = Vec::new();
+            if active_term != Some(current_term) {
+                // The election cleared the follower state. Do not let a
+                // request from an old term pin a peer in the new term.
+                rounds.abort_all();
+                active_term = Some(current_term);
+            }
+            busy.retain(|_, task| !task.is_finished());
 
             // Log which peers we're replicating to
             let peer_ids: Vec<u64> = self
@@ -2026,7 +2045,7 @@ impl RaftNode {
             tracing::info!("[HEARTBEAT] Sending to peers: {:?}", peer_ids);
 
             for (node_id, addr) in &self.config.nodes {
-                if *node_id == self.config.local_node_id {
+                if *node_id == self.config.local_node_id || busy.contains_key(node_id) {
                     continue;
                 }
 
@@ -2037,7 +2056,7 @@ impl RaftNode {
                 let addr = addr.to_string();
                 let self_clone = self.clone();
 
-                let task = tokio::spawn(async move {
+                let task = rounds.spawn(async move {
                     tracing::debug!("[HEARTBEAT] Task started for peer {}", follower_id);
                     // Get follower state and check if we can send more (pipelining)
                     let (next_idx, can_send, in_flight_count) = {
@@ -2325,12 +2344,7 @@ impl RaftNode {
                         }
                     }
                 });
-                replication_tasks.push(task);
-            }
-
-            // Wait for all replication tasks
-            for task in replication_tasks {
-                let _ = task.await;
+                busy.insert(follower_id, task);
             }
         }
     }
@@ -3364,6 +3378,62 @@ mod tests {
             ) -> Result<Response<rpc::InstallSnapshotResponse>, Status> {
                 Ok(Response::new(rpc::InstallSnapshotResponse { term: self.0 }))
             }
+        }
+
+        #[tokio::test]
+        async fn stalled_peer_cannot_block_the_next_majority_commit() {
+            // One peer accepts the connection but never answers an RPC.
+            // Keep the socket open until the healthy majority commits twice.
+            let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let healthy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = ClusterConfig::default();
+            config.nodes.push((2, stalled.local_addr().unwrap()));
+            config.nodes.push((3, healthy.local_addr().unwrap()));
+            let server = tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(RaftServiceServer::new(Peer(2)))
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(healthy)),
+            );
+            let (storage, _dir) = create_test_storage();
+            let node = Arc::new(RaftNode::new(config, storage, Arc::new(MockStateMachine)));
+            *node.current_term.write().await = 2;
+            *node.state.write().await = RaftState::Leader;
+            for peer in [2, 3] {
+                node.followers
+                    .write()
+                    .await
+                    .insert(peer, FollowerState::new(0));
+            }
+            let driver = tokio::spawn(
+                node.clone()
+                    .run_heartbeat_loop(Arc::new(RpcClientPool::new(1))),
+            );
+            let mut blocked = None;
+            for index in 1..=2 {
+                let committed = node.commit_notify.notified();
+                node.log.write().await.push(LogEntry {
+                    index,
+                    term: 2,
+                    data: vec![1],
+                });
+                node.replication_trigger.notify_one();
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    if index == 1 {
+                        blocked = Some(stalled.accept().await.unwrap());
+                    }
+                    committed.await;
+                })
+                .await
+                .unwrap_or_else(|_| panic!("healthy majority failed to commit index {index}"));
+                assert_eq!(node.commit_index().await, index);
+                let peers = node.followers.read().await;
+                assert_eq!(peers[&2].match_index, 0);
+                assert_eq!(peers[&2].in_flight.len(), 1);
+                assert_eq!(peers[&3].match_index, index);
+            }
+            driver.abort();
+            server.abort();
+            drop(blocked);
         }
 
         #[tokio::test]
