@@ -1,5 +1,7 @@
 """Compare two pinned iai_hot_paths builds in one Linux job."""
+import hashlib
 import json
+import subprocess
 from pathlib import Path
 import re
 import sys
@@ -18,6 +20,21 @@ bench_encode_record_key_u64 bench_encode_record_key_string bench_encode_record_k
 def check_refs(base, head):
     if base == head or not all(re.fullmatch("[0-9a-f]{40}", ref) for ref in (base, head)):
         raise ValueError("two distinct full commit SHAs required")
+
+
+def check_historical(base, head):
+    """Only the reviewed historical-to-Phase-2 pair uses this diagnostic."""
+    import perf_measurement_run as protocol
+
+    check_refs(base, head)
+    for sha, path, digest in (
+        (base, protocol.BENCH, protocol.MEASURED_HASH),
+        (head, protocol.BENCH, protocol.PHASE_TWO_HASH),
+        (head, protocol.MEASURED, protocol.MEASURED_HASH),
+    ):
+        source = subprocess.check_output(["git", "show", f"{sha}:{path}"])
+        if hashlib.sha256(source).hexdigest() != digest:
+            raise ValueError(f"unrecognized historical comparison input {sha}:{path}")
 
 
 def profile_count(path):
@@ -76,6 +93,8 @@ def compare(root):
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "check-refs":
         check_refs(*sys.argv[2:])
+    elif len(sys.argv) == 4 and sys.argv[1] == "check-historical":
+        check_historical(*sys.argv[2:])
     elif len(sys.argv) == 2:
         sys.exit(compare(Path(sys.argv[1])))
     else:

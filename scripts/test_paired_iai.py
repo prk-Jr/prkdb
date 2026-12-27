@@ -86,6 +86,52 @@ class ProbeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pair.check_refs("a" * 40, bad)
 
+    def test_historical_pair_checks_both_sources_and_template(self):
+        import perf_measurement_run as measurement
+        from unittest.mock import patch
+        root = Path(__file__).resolve().parents[1]
+        fixed = (root / measurement.MEASURED).read_bytes()
+        phase = (root / measurement.BENCH).read_bytes()
+        base, head = "a" * 40, "b" * 40
+        files = {f"{base}:{measurement.BENCH}": fixed,
+                 f"{head}:{measurement.BENCH}": phase,
+                 f"{head}:{measurement.MEASURED}": fixed}
+
+        def read(cmd):
+            self.assertEqual(cmd[:2], ["git", "show"])
+            return files[cmd[2]]
+
+        with patch("subprocess.check_output", side_effect=read):
+            pair.check_historical(base, head)
+            for name in files:
+                with self.subTest(name=name):
+                    saved = files[name]
+                    files[name] += b"changed"
+                    with self.assertRaises(ValueError):
+                        pair.check_historical(base, head)
+                    files[name] = saved
+            with self.assertRaises(ValueError):
+                pair.check_historical(base, base)
+
+    def test_historical_job_uses_the_pr_measurement_and_budgets(self):
+        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+        dispatch = (workflows / "remediation-gate.yml").read_text()
+        job = dispatch.split("  probe-historical-iai:\n")[-1]
+        self.assertIn("inputs.probe == 'historical-iai'", job)
+        self.assertIn('test "$GITHUB_SHA" = "$REQUESTED"', job)
+        self.assertIn('test "$HEAD_SHA" = "$REQUESTED"', job)
+        self.assertLess(job.index("check-historical"), job.index("sudo apt-get"))
+        self.assertIn("timeout-minutes: 45", job)
+        self.assertIn("runs-on: ubuntu-24.04", job)
+        self.assertIn("retention-days: 30", job)
+        self.assertIn("if-no-files-found: error", job)
+        reference = (workflows / "perf-gate.yml").read_text()
+        start = "      - name: Prove coverage and compare identical measurement definitions"
+        end = "      - name: Enforce the regression gate"
+        self.assertEqual(job[job.index(start):job.index(end)],
+                         reference[reference.index(start):reference.index(end)])
+        self.assertIn('test "$CODE" = "0"', job)
+
     def iai_job(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/remediation-gate.yml").read_text()
         return workflow.split("  probe-iai:\n")[1].split("  probe-stream-read-profile:")[0]

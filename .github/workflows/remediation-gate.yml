@@ -26,9 +26,9 @@ on:
         required: false
         default: none
         type: choice
-        options: [none, wal-bench, iai, stream-read-profile, stream-read-symbols]
+        options: [none, wal-bench, iai, historical-iai, stream-read-profile, stream-read-symbols]
       base_ref:
-        description: "Optional baseline for wal-bench or iai. Paired iai requires two full commit SHAs."
+        description: "Baseline for wal-bench or iai. Use historical-iai for main to Phase 2. Both paired probes require full SHAs."
         required: false
         default: ""
 
@@ -575,5 +575,118 @@ jobs:
           name: stream-read-symbols-${{ needs.resolve.outputs.sha }}
           path: ${{ runner.temp }}/stream-symbol-evidence/
           include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
+
+  probe-historical-iai:
+    name: Probe — historical same-harness instruction counts
+    if: ${{ inputs.probe == 'historical-iai' }}
+    needs: resolve
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      GUNGRAUN_COLOR: never
+      GUNGRAUN_VERSION: "0.19.4"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        # Every piped step (`| tee`, etc.) below needs pipefail or a failing left-hand
+        # command is silently swallowed by tee's own zero exit. `bash -eo pipefail` is
+        # bash's default under `defaults.run.shell: bash` on GitHub-hosted runners.
+        shell: bash
+    steps:
+      - name: Record job budget origin
+        run: python3 -c 'import os,time,pathlib; pathlib.Path(os.environ["RUNNER_TEMP"],"measurement-job-start").write_text(str(time.monotonic()))'
+      # CI preamble (spec conventions): identical to ci.yml's `test` job setup.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the historical measurement pair before installing dependencies
+        id: shas
+        env:
+          BASE_SHA: ${{ inputs.base_ref }}
+          REQUESTED: ${{ inputs.ref }}
+          HEAD_SHA: ${{ needs.resolve.outputs.sha }}
+          PHASE: ${{ inputs.phase }}
+        run: |
+          test "$PHASE" = "2"
+          test "$GITHUB_SHA" = "$REQUESTED"
+          test "$HEAD_SHA" = "$REQUESTED"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          python3 -B scripts/paired_iai.py check-historical "$BASE_SHA" "$HEAD_SHA"
+          echo "base=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "head=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+      - name: Install measurement dependencies
+        run: |
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y protobuf-compiler valgrind libclang-dev
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Install gungraun-runner
+        run: cargo install gungraun-runner --version "$GUNGRAUN_VERSION" --locked
+
+      - name: Test strict measurement and overlay guards
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python3 scripts/test_paired_iai.py
+          python3 -m unittest discover -s scripts -p 'test_perf_measurement_*.py' -v
+
+      - name: Prove coverage and compare identical measurement definitions
+        id: head_bench
+        timeout-minutes: 35
+        env:
+          BASE_SHA: ${{ steps.shas.outputs.base }}
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python3 - <<'PYBUDGET'
+          import os,time
+          from pathlib import Path
+          elapsed = time.monotonic() - float((Path(os.environ['RUNNER_TEMP']) / 'measurement-job-start').read_text())
+          assert elapsed <= 240, f'setup exhausted benchmark/upload reserve: {elapsed:.1f}s'
+          PYBUDGET
+          python3 scripts/perf_measurement_run.py \
+            --repo "$GITHUB_WORKSPACE" --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --output "$RUNNER_TEMP/perf-measurement"
+
+      - name: Print qualified deltas and coverage status
+        if: always()
+        run: |
+          evidence="$RUNNER_TEMP/perf-measurement"
+          echo '## TST-09 same-harness comparison (5% gate unchanged)' >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$evidence/result.json" ]; then
+            cat "$evidence/result.json" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'No eligible result: setup or qualification failed.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f "$evidence/deltas.json" ]; then
+            python3 scripts/perf_gate_deltas.py --summary "$evidence/deltas.json" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Enforce the regression gate without exceptions for diagnostics
+        env:
+          CODE: ${{ steps.head_bench.outputs.exit_code }}
+        run: test "$CODE" = "0"
+
+      - name: Retain raw measurements and any failed prefix
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v4
+        with:
+          name: historical-iai-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/perf-measurement/commands
+            ${{ runner.temp }}/perf-measurement/base
+            ${{ runner.temp }}/perf-measurement/head
+            ${{ runner.temp }}/perf-measurement/*.json
           if-no-files-found: error
           retention-days: 30
