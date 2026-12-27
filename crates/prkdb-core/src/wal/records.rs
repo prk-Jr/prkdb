@@ -387,6 +387,13 @@ impl RecordBatch {
             return Ok(out);
         }
 
+        // The codec also returns unchanged bytes below threshold. A byte
+        // comparison alone would miss a redundant allocation and copy.
+        #[cfg(test)]
+        {
+            assert_ne!(compression.compression_type, CompressionType::None);
+            assert!(raw_len >= compression.min_compress_bytes);
+        }
         let mut raw = Vec::with_capacity(raw_len);
         self.write_body(&mut raw);
         debug_assert_eq!(raw.len(), raw_len);

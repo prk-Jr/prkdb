@@ -147,6 +147,9 @@ pub fn decode<T: bincode::Decode<()>>(bytes: &[u8]) -> Result<(T, usize), Decode
 
 #[inline(never)]
 fn decode_large_record<T: bincode::Decode<()>>(bytes: &[u8]) -> Result<(T, usize), DecodeError> {
+    // The tiered fallback would return the same value for a short input.
+    #[cfg(test)]
+    assert!(bytes.len() > 1_048_576 / CLAIM_PER_INPUT_BYTE);
     if over_record_ceiling(bytes) {
         return Err(DecodeError::LimitExceeded);
     }
