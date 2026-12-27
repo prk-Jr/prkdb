@@ -722,8 +722,20 @@ impl InProcessCluster {
                 .expect("nodes mutex")
                 .get(&id)
                 .map(|node| node.server.is_finished());
-            report.push(format!("node {id} server_finished={finished:?} term={} role={:?} commit={} applied={} value={:?}",
-                raft.current_term().await, raft.get_state().await, raft.commit_index().await, raft.last_applied().await, self.read_local(id, key).await));
+            // The retained log length is not an absolute index after compaction.
+            // Sample the term on both sides to expose an election during collection.
+            let term = raft.current_term().await;
+            let role = raft.get_state().await;
+            let leader = raft.get_leader().await;
+            let log_entries = raft.log_size().await;
+            let commit = raft.commit_index().await;
+            let applied = raft.last_applied().await;
+            let value = self.read_local(id, key).await;
+            let term_after = raft.current_term().await;
+            report.push(format!(
+                "node {id} server_finished={finished:?} term={term} role={role:?} leader={leader:?} \
+                 log_entries={log_entries} commit={commit} applied={applied} value={value:?} term_after={term_after}"
+            ));
         }
         report
     }

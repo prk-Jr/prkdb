@@ -472,5 +472,8 @@ async fn a_cluster_elects_and_replicates_over_mtls() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("a committed write did not replicate to every node over mTLS");
+    panic!(
+        "a committed write did not replicate to every node over mTLS: {:?}",
+        cluster.replication_report(b"users:mtls").await
+    );
 }
