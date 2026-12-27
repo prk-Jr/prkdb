@@ -1306,9 +1306,10 @@ sources = ["pr-107-review-d97c0fc"]
 evidence = ["crates/prkdb/src/storage/wal_adapter.rs:1553", "crates/prkdb/src/storage/compaction.rs:671"]
 regression_tests = [
     "test:crates/prkdb/src/storage/wal_adapter.rs::queued_compaction_cannot_pin_the_directory_or_block_last_drop",
+    "test:crates/prkdb/src/storage/compaction.rs::stop_during_throttle_does_not_write_a_discarded_frame",
     "test:crates/prkdb/src/storage/wal_adapter.rs::cancellation_after_the_last_write_skips_only_the_discarded_rewrite_sync",
 ]
-changes = ["d2a023d0d8ffa802fd98d54390951610e473d719"]
+changes = ["d2a023d0d8ffa802fd98d54390951610e473d719", "185fb755a1ca7630a23ee1e970a94e7c224e53fb"]
 
 [[finding]]
 id = "STO-27"
