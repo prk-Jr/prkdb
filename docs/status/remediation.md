@@ -10,7 +10,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 |---|---|---|---|
 | 0 | Honesty and tracking | gate_passed | 6/6 |
 | 1 | Harness and baseline | gate_passed | 2/2 |
-| 2 | Format v2 and single-node root fixes | in_progress | 0/48 |
+| 2 | Format v2 and single-node root fixes | in_progress | 0/49 |
 | 3 | Semantics | not_started | 0/9 |
 | 4 | Raft | not_started | 0/15 |
 | 5 | Documentation and release | not_started | 0/9 |
@@ -86,6 +86,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | STO-21 | medium | 2 | fixed | Unbounded stream partition counts amplify manifests into OS writer threads and file handles |
 | STO-23 | medium | 2 | fixed | Unknown stream and Records versions are classified as corruption, and future FORMAT markers are parsed using the current checksum schema |
 | STO-24 | medium | 2 | fixed | The kind-aware migration marker writer advertises the build's final version instead of each completed step's target |
+| STO-27 | medium | 2 | fixed | Snapshot reader accepts a partial key length as a clean end of stream |
 | TST-02 | medium | 4 | open | Linearizability workloads use 1 writer, 1 reader, ~25 ops; failed reads dropped |
 | TST-05 | medium | 2 | fixed | No power-loss (unsynced-data) testing; needs the WAL routed through Vfs |
 | TST-06 | medium | 4 | open | No deterministic simulation of the cluster |
