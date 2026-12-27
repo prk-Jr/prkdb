@@ -633,6 +633,26 @@ mod tests {
     }
 
     #[test]
+    fn equal_size_compression_keeps_the_raw_encoding() {
+        let config = always(CompressionType::Lz4);
+        // Find a tie using the linked codec instead of pinning a particular
+        // compressor version's output length.
+        for len in 1..=128 {
+            let batch = RecordBatch {
+                append_time_ms: 0,
+                records: vec![rec(None, &vec![0; len], &[])],
+            };
+            let plain = batch.encode(&none()).unwrap();
+            let body = &plain[RECORDS_HEADER_LEN..];
+            if compress(body, &config).unwrap().len() == body.len() {
+                assert_eq!(batch.encode(&config).unwrap(), plain);
+                return;
+            }
+        }
+        panic!("fixture did not exercise a compression tie");
+    }
+
+    #[test]
     fn count_bounds_on_encode() {
         let empty = RecordBatch {
             append_time_ms: 0,
