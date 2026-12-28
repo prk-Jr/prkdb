@@ -1,0 +1,34 @@
+[workspace]
+
+[package]
+name = "prkdb-lookup-cost"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "catalog_probe"
+path = "src/catalog_probe.rs"
+
+[[bin]]
+name = "thread_probe"
+path = "src/thread_probe.rs"
+
+[dependencies]
+prkdb = { path = "../../crates/prkdb" }
+prkdb-types = { path = "../../crates/prkdb-types" }
+prkdb-core = { path = "../../crates/prkdb-core" }
+async-trait = "=0.1.92"
+dashmap = "=5.5.3"
+memcomparable = "=0.2.0"
+mimalloc = "=0.1.52"
+papaya = "=0.1.9"
+serde = "=1.0.230"
+serde_json = "=1.0.157"
+tempfile = "=3.27.0"
+tokio = { version = "=1.53.3", features = ["full"] }
+tracing = "=0.1.44"
+
+
+[patch.crates-io]
+sqlx-sqlite = {path="../../vendor/sqlx-sqlite"}
