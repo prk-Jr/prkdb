@@ -570,3 +570,70 @@ async fn zero_timeout_poll_on_an_empty_stream_needs_no_timer() {
     .unwrap();
     assert!(records.is_empty());
 }
+
+#[tokio::test]
+async fn poll_spends_its_record_budget_once_across_three_partitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("events");
+    let stream = Arc::new(
+        PartitionedStream::open(&root, 3, StreamConfig::new(&root))
+            .await
+            .unwrap(),
+    );
+    stream
+        .partition(0)
+        .unwrap()
+        .append(vec![rec(1)])
+        .await
+        .unwrap();
+    let middle = stream
+        .partition(1)
+        .unwrap()
+        .append(vec![rec(2), rec(3)])
+        .await
+        .unwrap();
+    stream
+        .partition(2)
+        .unwrap()
+        .append(vec![rec(4)])
+        .await
+        .unwrap();
+    let mut c = StreamConsumer::new(
+        stream.clone(),
+        "events",
+        vec![0, 1, 2],
+        stream.default_offset_store().await.unwrap(),
+        StreamConsumerConfig {
+            max_poll_records: 2,
+            max_poll_bytes: 10_000,
+            ..config()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Only one slot remains on entry to partition 1. Partition 2 has
+    // data ready but must not even have a cursor until the next poll.
+    let first = c.poll(Duration::ZERO).await.unwrap();
+    assert_eq!(
+        first
+            .iter()
+            .map(|(p, r)| (*p, r.value[0]))
+            .collect::<Vec<_>>(),
+        [(0, 1), (1, 2)]
+    );
+    assert_eq!(c.position(1), Some(middle.last()));
+    assert_eq!(c.position(2), None);
+    c.commit().await.unwrap();
+    assert_eq!(c.committed(1).await.unwrap(), Some(middle.last()));
+    assert_eq!(c.committed(2).await.unwrap(), None);
+    let second = c.poll(Duration::ZERO).await.unwrap();
+    assert_eq!(
+        second
+            .iter()
+            .map(|(p, r)| (*p, r.value[0]))
+            .collect::<Vec<_>>(),
+        [(2, 4), (1, 3)]
+    );
+    assert!(c.poll(Duration::ZERO).await.unwrap().is_empty());
+}
