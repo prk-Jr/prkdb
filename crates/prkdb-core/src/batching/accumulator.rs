@@ -91,9 +91,34 @@ mod tests {
             data: b"value1".to_vec(),
         });
 
+        let start = acc.last_flush;
+        let interval = Duration::from_millis(10);
+        // The scheduler may cross the deadline before or during add.
+        // Its result must be possible within the actual call interval.
+        let before = Instant::now();
         let should_flush = acc.add(record);
-        assert!(!should_flush); // Not full yet
+        let after = Instant::now();
         assert_eq!(acc.len(), 1);
+        assert_eq!(acc.last_flush, start);
+        if should_flush {
+            assert!(after.duration_since(start) >= interval);
+        } else {
+            assert!(before.duration_since(start) < interval);
+        }
+
+        // Exercise both sides even if this thread was descheduled.
+        assert!(!acc.should_flush_at(start));
+        let deadline = start + interval;
+        assert!(!acc.should_flush_at(deadline - Duration::from_nanos(1)));
+        assert!(acc.should_flush_at(deadline));
+    }
+
+    #[test]
+    fn first_add_is_due_when_the_interval_has_elapsed() {
+        let mut acc = BatchAccumulator::new(100, 10);
+        acc.last_flush -= Duration::from_millis(10);
+        assert!(acc.add(1));
+        assert_eq!(acc.flush(), [1]);
     }
 
     #[test]
