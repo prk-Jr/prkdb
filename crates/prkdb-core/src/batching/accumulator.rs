@@ -99,6 +99,7 @@ mod tests {
         let should_flush = acc.add(record);
         let after = Instant::now();
         assert_eq!(acc.len(), 1);
+        assert!(!acc.is_empty());
         assert_eq!(acc.last_flush, start);
         if should_flush {
             assert!(after.duration_since(start) >= interval);
