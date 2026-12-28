@@ -1,4 +1,5 @@
 //! No clock or performance assertions. Each reader is a new OS thread.
+mod phase;
 use papaya::{Guard, HashMap};
 use prkdb::storage::WalStorageAdapter;
 use prkdb_core::wal::{SyncMode, WalConfig};
@@ -80,17 +81,32 @@ fn run() {
         let value = vec![i; 1024];
         rt.block_on(db.put(&key, &value)).unwrap();
         let before = db.metrics();
+        // Prepare labels on the writer so a reader starts with no probe setup.
+        let labels = ["first", "repeat", "pin_first", "pin_repeat"]
+            .map(|name| std::ffi::CString::new(format!("prkdb-{name}-{i}")).unwrap());
         thread::scope(|s| {
             s.spawn(|| {
                 // Do not touch the diagnostic map on the WAL reader.
-                assert_eq!(first_hit(&db, &rt, &key), value);
-                assert_eq!(repeat_hit(&db, &rt, &key), value);
+                phase::begin();
+                let first = first_hit(&db, &rt, &key);
+                phase::end(&labels[0]);
+                assert_eq!(first, value);
+                drop(first);
+                phase::begin();
+                let second = repeat_hit(&db, &rt, &key);
+                phase::end(&labels[1]);
+                assert_eq!(second, value);
             })
             .join()
             .unwrap();
             s.spawn(|| {
+                phase::begin();
                 let id = first_pin(&map);
-                assert_eq!(id, repeat_pin(&map));
+                phase::end(&labels[2]);
+                phase::begin();
+                let repeated = repeat_pin(&map);
+                phase::end(&labels[3]);
+                assert_eq!(id, repeated);
             })
             .join()
             .unwrap();

@@ -26,7 +26,7 @@ on:
         required: false
         default: none
         type: choice
-        options: [none, wal-bench, iai, historical-iai, stream-read-profile, stream-read-symbols]
+        options: [none, wal-bench, iai, historical-iai, stream-read-profile, stream-read-symbols, lookup-profile]
       base_ref:
         description: "Baseline for wal-bench or iai. Use historical-iai for main to Phase 2. Both paired probes require full SHAs."
         required: false
@@ -236,6 +236,74 @@ jobs:
             ok=0
           fi
           [ "$ok" = "1" ]
+
+  probe-lookup-profile:
+    name: Probe — first and repeated lookups (diagnostic only)
+    needs: resolve
+    if: ${{ inputs.probe == 'lookup-profile' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      REF: ${{ inputs.ref }}
+      RESOLVED: ${{ needs.resolve.outputs.sha }}
+      PHASE: ${{ inputs.phase }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Pin the diagnostic to the dispatched Phase 2 commit
+        run: |
+          set -euo pipefail
+          test "$PHASE" = 2
+          test "$REF" = "$GITHUB_SHA"
+          test "$RESOLVED" = "$REF"
+          mkdir "$RUNNER_TEMP/lookups"
+          echo "$REF" > "$RUNNER_TEMP/lookups/revision"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - name: Verify source and install Callgrind
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REF"
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y valgrind libclang-dev protobuf-compiler
+          test -r /usr/include/valgrind/callgrind.h
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - name: Check the probe and build optimized binaries with symbols
+        working-directory: experiments/lookup-cost
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          out="$RUNNER_TEMP/lookups"
+          {
+            uname -srmo
+            rustc -Vv
+            valgrind --version
+            sha256sum -- Cargo.toml Cargo.lock src/*.rs ./*.py
+          } | tee "$out/host"
+          python3 test_profile_lookup.py
+          cargo build --locked --release --features callgrind --bins 2>&1 | tee "$out/build"
+      - name: Collect six independent processes and require every profile window
+        timeout-minutes: 19
+        working-directory: experiments/lookup-cost
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/lookups"
+          python3 -u profile_lookup.py "$out" "$GITHUB_WORKSPACE/target/release" 2>&1 | tee "$out/summary"
+      - name: Preserve profiles and failed prefixes
+        if: always()
+        timeout-minutes: 4
+        uses: actions/upload-artifact@v4
+        with:
+          name: lookup-profile-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lookups/
+          if-no-files-found: error
+          retention-days: 30
 
   probe-wal-bench:
     name: Probe — WAL write path bench (Linux)

@@ -14,7 +14,11 @@ path = "src/catalog_probe.rs"
 name = "thread_probe"
 path = "src/thread_probe.rs"
 
+[features]
+callgrind = ["dep:valgrind-requests"]
+
 [dependencies]
+valgrind-requests = { version = "=1.2.0", optional = true }
 prkdb = { path = "../../crates/prkdb" }
 prkdb-types = { path = "../../crates/prkdb-types" }
 prkdb-core = { path = "../../crates/prkdb-core" }

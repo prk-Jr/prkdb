@@ -50,3 +50,29 @@ For the empty-catalog peak, run `catalog_probe 0 64` in a fresh process.
 This holds 64 independent empty catalogs simultaneously. The two vectors
 that retain the stores and catalogs reserve their space before counting.
 The probe releases all catalogs before releasing their stores.
+
+## Linux instruction diagnostics
+
+The manual Phase 2 `lookup-profile` probe requires its full dispatch SHA.
+It builds the two binaries with symbols, optimizations and the explicit
+`callgrind` feature after installing Valgrind headers. Native runs without
+that feature still check functional behavior. They cannot produce profiles.
+
+One process runs eight pairs of fresh WAL and independent map readers.
+Each worker dumps its first and repeated lookup separately. The first
+returned buffer is checked and released before the second read. Five
+separate processes cover each catalog size and the empty cohort. Each
+dump covers the work since the previous counter reset on that thread.
+The catalog counts include bookkeeping in the allocator hooks. The
+report preserves raw profiles and joins each phase to its own allocation
+counts. Teardown of catalog and storage is separate from verification.
+
+Inspect `profiles.json` and raw Callgrind files together. Direct instruction
+counts exclude call edges to avoid double counting. Allocator contexts use
+MiMalloc symbol names and up to six caller levels. Inlining and missing
+symbols restrict source attribution. TLS registration edges may include
+both a wrapper and its implementation. They do not count executed thread
+destructors. Worker exit and the reclamation witness remain outside the
+read windows. There is no subtraction from official costs or assertion of
+recoverable savings. The raw output for a failed prefix remains evidence
+even when a complete report cannot be generated.
