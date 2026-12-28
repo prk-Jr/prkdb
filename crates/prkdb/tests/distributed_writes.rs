@@ -114,22 +114,51 @@ async fn many_keys_all_commit() {
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    wait_for_committed_keys(&cluster, &pairs, deadline)
+        .await
+        .unwrap_or_else(|message| panic!("{message}"));
+}
+
+async fn wait_for_committed_keys(
+    cluster: &InProcessCluster,
+    pairs: &[(Vec<u8>, Vec<u8>)],
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
     loop {
-        let mut all = true;
-        for (key, value) in &pairs {
+        let mut missing = None;
+        for (key, value) in pairs {
             if !cluster.all_nodes_have(key, value).await {
-                all = false;
+                missing = Some((key, value));
                 break;
             }
         }
-        if all {
-            return;
+        let Some((key, expected)) = missing else {
+            return Ok(());
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "not every committed key reached every node within 15s; key={}, expected={expected:?}, replicas after deadline: {:?}",
+                String::from_utf8_lossy(key),
+                cluster.replication_report(key).await
+            ));
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "not every committed key reached every node within 15s"
-        );
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_key_reports_every_replica_at_the_deadline() {
+    let cluster = InProcessCluster::new(3).await.expect("cluster starts");
+    let pairs = [(b"users:missing".to_vec(), b"expected".to_vec())];
+    let error = wait_for_committed_keys(&cluster, &pairs, tokio::time::Instant::now())
+        .await
+        .expect_err("an unwritten key cannot have replicated");
+    assert!(error.contains("users:missing"), "{error}");
+    for id in cluster.node_ids() {
+        assert!(error.contains(&format!("node {id} ")), "{error}");
+    }
+    for field in ["term=", "commit=", "applied=", "value="] {
+        assert_eq!(error.matches(field).count(), 3, "{error}");
     }
 }
 
