@@ -1128,7 +1128,12 @@ async fn a_stop_during_the_renames_keeps_the_renamed_prefix() {
     use std::time::Instant;
     let dir = tempfile::tempdir().unwrap();
     let cfg = || compaction_cfg(dir.path(), 4 * 1024);
-    let db = WalStorageAdapter::new(cfg()).unwrap();
+    let trace = Arc::new(close_trace::CloseTrace::default());
+    let config = prkdb::storage::config::StorageConfig {
+        wal: cfg(),
+        ..Default::default()
+    };
+    let db = WalStorageAdapter::open_with_vfs(config, trace.clone()).unwrap();
     for round in 0..20u32 {
         for k in 0..20u32 {
             db.put(format!("k{k}").as_bytes(), &[round as u8; 150])
@@ -1139,15 +1144,24 @@ async fn a_stop_during_the_renames_keeps_the_renamed_prefix() {
     db.flush().await.unwrap();
     let expected = contents(&db).await;
     let stop = Arc::new(AtomicBool::new(false));
-    let stopped_at: Arc<Mutex<Option<Instant>>> = Arc::default();
+    let stopped_at = Arc::new(Mutex::new(None));
     let (flag, at) = (stop.clone(), stopped_at.clone());
+    // The blocking closure owns the hook. Its capture drops after compact_inner
+    // returns, before Tokio hands the result back to this task.
+    let released = Arc::new(std::sync::OnceLock::new());
+    let guard = close_trace::HookRelease(released.clone());
+    let mut written = 0;
     let report = db
         .compact_with_hook_until(
             move |step| {
+                let _keep = &guard;
+                if matches!(step, CompactionStep::CompactFileWritten { .. }) {
+                    written += 1;
+                }
                 if matches!(step, CompactionStep::SegmentReplaced { .. })
                     && !flag.swap(true, Ordering::AcqRel)
                 {
-                    *at.lock().unwrap() = Some(Instant::now());
+                    *at.lock().unwrap() = Some((Instant::now(), written));
                 }
                 Ok(())
             },
@@ -1155,11 +1169,14 @@ async fn a_stop_during_the_renames_keeps_the_renamed_prefix() {
         )
         .await
         .unwrap();
-    let took = stopped_at
-        .lock()
-        .unwrap()
-        .expect("a segment was replaced")
-        .elapsed();
+    let (started, written) = stopped_at.lock().unwrap().expect("a segment was replaced");
+    let took = started.elapsed();
+    trace.check_stop(
+        started,
+        took,
+        *released.get().expect("blocking hook released"),
+        written,
+    );
     assert!(report.stopped_early, "{report:?}");
     assert_eq!(
         report.segments_rewritten, 1,

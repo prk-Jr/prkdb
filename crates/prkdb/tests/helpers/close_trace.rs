@@ -20,6 +20,14 @@ struct Span {
     ok: bool,
 }
 
+pub struct HookRelease(pub Arc<std::sync::OnceLock<Instant>>);
+
+impl Drop for HookRelease {
+    fn drop(&mut self) {
+        self.0.set(Instant::now()).expect("single compaction hook");
+    }
+}
+
 impl CloseTrace {
     fn record<T>(
         &self,
@@ -59,6 +67,31 @@ impl CloseTrace {
                 )
             })
             .collect()
+    }
+
+    // Report only after stopping the original timer. The tail includes task
+    // scheduling and caller overhead, so it cannot isolate scheduler latency.
+    pub fn check_stop(&self, start: Instant, total: Duration, released: Instant, written: usize) {
+        let removals: Vec<_> = self
+            .report(start)
+            .into_iter()
+            .filter(|s| s.0 == "scratch removal")
+            .collect();
+        let hook = released.duration_since(start);
+        let tail = total.checked_sub(hook);
+        println!("compaction stop total={total:?} hook released at={hook:?} remaining={tail:?} written={written} removals (operation, offset, duration, success)={removals:?}");
+        assert!(
+            released >= start && hook <= total,
+            "hook release outside stop interval"
+        );
+        assert!(!removals.is_empty(), "no scratch files removed after stop");
+        assert_eq!(removals.len() + 1, written, "one rewrite was renamed");
+        let mut end = Duration::ZERO;
+        for (_, offset, duration, ok) in removals {
+            assert!(ok && offset >= end, "failed or overlapping scratch removal");
+            end = offset + duration;
+        }
+        assert!(end <= hook, "cleanup outlived the blocking hook");
     }
 
     #[cfg(feature = "chaos")]
