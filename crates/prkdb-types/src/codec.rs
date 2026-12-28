@@ -316,6 +316,24 @@ mod tests {
     }
 
     #[test]
+    fn fixed_header_claim_accepts_exactly_64_kib() {
+        // Bincode charges eight bytes for a vector length even with varint encoding.
+        // Keep the documented boundary independent of the configured limit.
+        let mut payload = vec![7u8; (1 << 16) - 8];
+        let exact = bincode::encode_to_vec(&payload, config::standard()).unwrap();
+        assert_eq!(
+            decode_with_limit::<Vec<u8>, MAX_HEADER_BYTES>(&exact).unwrap(),
+            (payload.clone(), exact.len())
+        );
+        payload.push(7);
+        let over = bincode::encode_to_vec(&payload, config::standard()).unwrap();
+        assert!(matches!(
+            decode_with_limit::<Vec<u8>, MAX_HEADER_BYTES>(&over),
+            Err(DecodeError::LimitExceeded)
+        ));
+    }
+
+    #[test]
     fn a_header_limit_refuses_what_a_record_limit_allows() {
         let input = declares_string_of(MAX_HEADER_BYTES as u64 + 1);
         assert!(matches!(
