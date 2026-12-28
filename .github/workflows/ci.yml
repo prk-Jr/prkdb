@@ -417,6 +417,10 @@ jobs:
             else
               echo "Could not classify the outcome; see the job log."
             fi
+            if grep -q '^Shutdown-only catch needs review:' /tmp/mutants.log; then
+              echo
+              echo "**Review required.** Only the compaction shutdown deadline failed for one or more mutations. See the job log and uploaded transcripts."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
           exit $status

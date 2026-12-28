@@ -3,6 +3,7 @@ import json
 import os
 import pathlib
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -61,6 +62,17 @@ class MatrixTests(unittest.TestCase):
             steps = jobs[job_id]["steps"]
             self.assertTrue(any(s.get("with",{}).get("tool")=="cargo-mutants@27.1.0" for s in steps))
             self.assertTrue(any("scripts/mutation_matrix.py" in s.get("run","") for s in steps))
+        steps = job["steps"]
+        index = next(i for i, step in enumerate(steps)
+                     if "scripts/mutation_matrix.py run" in step.get("run", ""))
+        script = steps[index]["run"]
+        self.assertIn("Shutdown-only catch needs review:", script)
+        self.assertIn("set -o pipefail", script)
+        self.assertIn("exit $status", script)
+        self.assertTrue(any(step.get("uses", "").startswith("actions/upload-artifact@")
+                            and step.get("if") == "always()"
+                            and step["with"]["path"] == "mutants.out/"
+                            for step in steps[index+1:]))
         args = matrix.command()
         self.assertIn("--no-shuffle",args)
         self.assertEqual(args[args.index("--timeout")+1],"300")
@@ -70,3 +82,79 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("prkdb/chaos",args)
         for flag in ["--package","--test-package"]:
             self.assertEqual([args[i+1] for i,v in enumerate(args) if v==flag],["prkdb","prkdb-cli","prkdb-types","prkdb-core"])
+
+
+class CatchReviewTests(unittest.TestCase):
+    shutdown = ("prkdb::compaction_test "
+                "dropping_the_adapter_stops_a_background_run_and_frees_the_directory")
+    failed = f"\x1b[31;1m FAIL\x1b[0m [   4.1s] ( 5/12) {shutdown}\n"
+    elapsed = "    drop during a background run returned in 236.326786ms, I/O (...) []\n"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        (self.root / "log").mkdir()
+
+    def review(self, *logs):
+        outcomes = [{"summary": "Success", "scenario": "Baseline"},
+                    {"summary": "Unviable"}]
+        for index, log in enumerate(logs):
+            path = f"log/{index}.log"
+            (self.root / path).write_text(log)
+            outcomes.append({"summary": "CaughtMutant", "log_path": path,
+                             "scenario": {"Mutant": {"name": f"case {index}"}}})
+        (self.root / "outcomes.json").write_text(json.dumps({
+            "caught": len(logs), "outcomes": outcomes,
+        }))
+        return matrix.shutdown_only_catches(self.root)
+
+    def test_repeated_failure_summary_is_one_test(self):
+        log = self.failed + self.elapsed + self.failed
+        self.assertEqual(self.review(log, log.replace("236.326786ms", "1.3s"),
+                                     log.replace("236.326786ms", "200ms")),
+                         ["case 0", "case 1", "case 2"])
+
+    def test_other_failure_or_successful_drop_is_not_a_timing_only_catch(self):
+        other = self.failed.replace(self.shutdown, "prkdb raft::node::tests::example")
+        self.assertEqual(self.review(other, self.failed + self.elapsed + other,
+                                     self.failed + self.elapsed.replace("236.326786ms", "199.99ms"),
+                                     self.elapsed + other, self.failed), [])
+
+    def test_missing_catch_log_is_an_error(self):
+        self.review(self.failed + self.elapsed)
+        (self.root / "log/0.log").unlink()
+        with self.assertRaises(FileNotFoundError):
+            matrix.shutdown_only_catches(self.root)
+
+    def test_empty_and_incomplete_evidence(self):
+        self.assertEqual(self.review(), [])
+        with self.assertRaisesRegex(ValueError, "No nextest failure"):
+            self.review(self.elapsed)
+        report = self.root / "outcomes.json"
+        data = json.loads(report.read_text())
+        data["outcomes"][-1]["log_path"] = "../outside.log"
+        report.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "Unexpected mutation log path"):
+            matrix.shutdown_only_catches(self.root)
+        data["caught"] += 1
+        report.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            matrix.shutdown_only_catches(self.root)
+
+    def test_successful_shard_needs_review_for_timing_only_catch(self):
+        rows = ["example"]
+        env = {"SHARD": "0", "TOTAL": "1", "BASE_SHA": "a"*40,
+               "DIGEST": matrix.plan(rows)["digest"][0]}
+        with patch.dict(os.environ, env), patch.object(sys, "argv", ["matrix", "run"]), \
+                patch.object(matrix, "diff", return_value=b"diff"), \
+                patch.object(matrix.subprocess, "check_output", return_value="example\n"), \
+                patch.object(matrix.subprocess, "call", return_value=0) as execute, \
+                patch.object(matrix, "shutdown_only_catches", return_value=rows) as audit:
+            self.assertNotEqual(matrix.main(), 0)
+            execute.assert_called_once()
+            audit.return_value = []
+            self.assertEqual(matrix.main(), 0)
+            execute.return_value = 4
+            self.assertEqual(matrix.main(), 4)
+            self.assertEqual(audit.call_count, 2)

@@ -46,6 +46,43 @@ def verify(rows, digest, shard, total):
         raise ValueError("Mutation inventory or matrix changed since planning")
 
 
+# cargo-mutants 27.1.0 records the per-mutant nextest transcript. A slow
+# filesystem can fail the shutdown test for a completely unrelated edit.
+SHUTDOWN = ("prkdb::compaction_test "
+            "dropping_the_adapter_stops_a_background_run_and_frees_the_directory")
+ANSI = re.compile(r"\x1b\[[0-9;]*[mK]")
+FAILURE = re.compile(r"^\s*FAIL\s+\[[^]]+\]\s+(?:\([^)]*\)\s+)?(.+)$")
+DROP_TIME = re.compile(r"^\s*drop during a background run returned in (\d+(?:\.\d+)?)(ms|s),")
+
+
+def shutdown_only_catches(root):
+    """Report ambiguous catches without changing cargo-mutants' evidence."""
+    report = json.loads((root / "outcomes.json").read_text())
+    caught = [o for o in report["outcomes"] if o["summary"] == "CaughtMutant"]
+    if len(caught) != report["caught"]:
+        raise ValueError("Incomplete caught mutation inventory")
+    flagged = []
+    for outcome in caught:
+        path = (root / outcome["log_path"]).resolve()
+        if path.parent != (root.resolve() / "log"):
+            raise ValueError("Unexpected mutation log path")
+        failures = set()
+        late = False
+        with path.open(encoding="utf-8", errors="replace") as log:
+            for line in log:
+                line = ANSI.sub("", line).strip()
+                if failure := FAILURE.match(line):
+                    # Nextest repeats failed tests in the final summary.
+                    failures.add(failure[1])
+                if elapsed := DROP_TIME.match(line):
+                    late |= float(elapsed[1]) >= (200 if elapsed[2] == "ms" else 0.2)
+        if not failures:
+            raise ValueError(f"No nextest failure found in {path.name}")
+        if late and failures == {SHUTDOWN}:
+            flagged.append(outcome["scenario"]["Mutant"]["name"])
+    return flagged
+
+
 def main():
     with tempfile.TemporaryDirectory() as scratch:
         path = Path(scratch) / "pr.diff"
@@ -61,7 +98,13 @@ def main():
             raise ValueError("Expected plan or run")
         shard, total = int(os.environ["SHARD"]), int(os.environ["TOTAL"])
         verify(rows, os.environ["DIGEST"], shard, total)
-        return subprocess.call(args + ["--shard", f"{shard}/{total}"])
+        status = subprocess.call(args + ["--shard", f"{shard}/{total}"])
+        if status or not rows:
+            return status
+        flagged = shutdown_only_catches(Path("mutants.out"))
+        for name in flagged:
+            print(f"Shutdown-only catch needs review: {name}", file=sys.stderr)
+        return 1 if flagged else 0
 
 
 if __name__ == "__main__":
