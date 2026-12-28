@@ -26,7 +26,7 @@ on:
         required: false
         default: none
         type: choice
-        options: [none, wal-bench, iai, stream-read-profile, stream-read-symbols]
+        options: [none, wal-bench, iai, stream-read-profile, stream-read-symbols, baseline-diagnostic]
       base_ref:
         description: "Optional baseline for wal-bench or iai. Paired iai requires two full commit SHAs."
         required: false
@@ -236,6 +236,65 @@ jobs:
             ok=0
           fi
           [ "$ok" = "1" ]
+
+  probe-baseline-diagnostic:
+    name: Probe — unmutated Phase 2 suites (Linux)
+    needs: resolve
+    if: ${{ inputs.probe == 'baseline-diagnostic' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      REF: ${{ inputs.ref }}
+      PHASE: ${{ inputs.phase }}
+      RESOLVED: ${{ needs.resolve.outputs.sha }}
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - name: Require the dispatched Phase 2 revision
+        run: |
+          set -euo pipefail
+          test "$PHASE" = 2
+          test "$REF" = "$GITHUB_SHA"
+          test "$RESOLVED" = "$REF"
+          mkdir "$RUNNER_TEMP/baseline"
+          printf '%s\n' "$REF" > "$RUNNER_TEMP/baseline/revision"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - name: Verify checkout and install Protoc
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REF"
+          sudo apt-get update -o APT::Update::Error-Mode=any
+          sudo apt-get install -y protobuf-compiler
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: taiki-e/install-action@nextest
+      - name: Run the affected suites once without mutations
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          out="$RUNNER_TEMP/baseline"
+          {
+            uname -srmo
+            nproc
+            rustc -Vv
+            cargo nextest --version
+            protoc --version
+            sha256sum Cargo.lock .config/nextest.toml scripts/baseline_diagnostic.py
+          } | tee "$out/host.txt"
+          python3 scripts/baseline_diagnostic.py "$out/tests.json" 2>&1 | tee "$out/tests.log"
+      - name: Preserve diagnostic evidence including test failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: baseline-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/baseline/
+          if-no-files-found: error
+          retention-days: 30
 
   probe-wal-bench:
     name: Probe — WAL write path bench (Linux)
