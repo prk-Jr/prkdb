@@ -61,7 +61,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install Valgrind
-        run: sudo apt-get install -y valgrind libclang-dev
+        run: |
+          # Bindgen loads the versioned Clang runtime. Avoid the static
+          # development archives and optional debugger on both runners.
+          sudo apt-get install -y --no-install-recommends valgrind libclang1-18
+          valgrind --tool=callgrind --callgrind-out-file=/dev/null /usr/bin/true
+          python3 - <<'PY'
+          import ctypes
+          from ctypes.util import find_library
+          library = find_library("clang-18")
+          if not library:
+              raise SystemExit("libclang 18 runtime unavailable")
+          ctypes.CDLL(library).clang_createIndex
+          PY
 
       - name: Install gungraun-runner
         run: cargo install gungraun-runner --version "$GUNGRAUN_VERSION" --locked
@@ -173,7 +185,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install Valgrind
-        run: sudo apt-get install -y valgrind libclang-dev
+        run: |
+          # Bindgen loads the versioned Clang runtime. Avoid the static
+          # development archives and optional debugger on both runners.
+          sudo apt-get install -y --no-install-recommends valgrind libclang1-18
+          valgrind --tool=callgrind --callgrind-out-file=/dev/null /usr/bin/true
+          python3 - <<'PY'
+          import ctypes
+          from ctypes.util import find_library
+          library = find_library("clang-18")
+          if not library:
+              raise SystemExit("libclang 18 runtime unavailable")
+          ctypes.CDLL(library).clang_createIndex
+          PY
 
       - name: Install gungraun-runner
         run: cargo install gungraun-runner --version "$GUNGRAUN_VERSION" --locked
