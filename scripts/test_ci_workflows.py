@@ -43,6 +43,33 @@ class WorkflowContracts(unittest.TestCase):
                     if action.startswith("dtolnay/rust-toolchain@"):
                         self.assertIn(action.split("@", 1)[1], (pin, "nightly"), path.name)
 
+    def test_performance_setup_requires_callgrind_and_runtime_clang(self):
+        jobs = workflow("perf-gate.yml")["jobs"]
+        for name in ("same-harness", "phase-two"):
+            job = jobs[name]
+            self.assertEqual(job["runs-on"], "ubuntu-24.04")
+            steps = job["steps"]
+            install, = [step for step in steps if step.get("name") == "Install Valgrind"]
+            setup = install["run"]
+            before = "\n".join(s.get("run", "") for s in steps[:steps.index(install)])
+            self.assertIn("sudo apt-get update", before)
+            self.assertIn("sudo apt-get install -y --no-install-recommends valgrind libclang1-18", setup)
+            self.assertNotIn("libclang-dev", setup)
+            # Simulate missing tools as well as a working image. A later
+            # successful probe must never hide a failed install.
+            for failure in ("sudo", "valgrind", "python3", ""):
+                stubs = """
+                sudo() { [[ $FAILURE != sudo ]]; }
+                valgrind() { [[ $* == '--tool=callgrind --callgrind-out-file=/dev/null /usr/bin/true' && $FAILURE != valgrind ]]; }
+                python3() { [[ $FAILURE != python3 ]]; }
+                """
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", stubs + setup],
+                                        env=dict(os.environ, FAILURE=failure))
+                self.assertEqual(result.returncode == 0, not failure, (name, failure))
+        commands = "\n".join(s.get("run", "") for s in jobs["same-harness"]["steps"])
+        self.assertIn("assert elapsed <= 240,", commands)
+        self.assertEqual(jobs["same-harness"]["timeout-minutes"], "45")
+
     def test_required_performance_context_needs_both_measurements(self):
         jobs = workflow("perf-gate.yml")["jobs"]
         gate = jobs["instruction-count-gate"]
