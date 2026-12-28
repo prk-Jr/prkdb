@@ -638,6 +638,18 @@ mod tests {
     }
 
     #[test]
+    fn unbalanced_kind_quotes_are_corruption() {
+        for kind in ["\"kv", "kv\"", "\"stream", "stream\""] {
+            let marker = format!("format = 2\nkind = {kind}\n");
+            let result = read_marker_bytes(marker.as_bytes());
+            assert!(
+                matches!(result, Err(StorageError::Corruption(ref message)) if message.contains("unreadable format marker")),
+                "{marker:?} produced {result:?}"
+            );
+        }
+    }
+
+    #[test]
     fn marker_size_limit_includes_the_last_allowed_byte() {
         let marker = FormatMarker::current_for(Kind::Kv);
         let mut bytes = marker.encode().into_bytes();
