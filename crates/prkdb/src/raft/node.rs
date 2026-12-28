@@ -3489,7 +3489,19 @@ mod tests {
         };
         use tonic::{Request, Response, Status};
 
-        struct Peer(u64);
+        struct Peer {
+            term: u64,
+            stall_older: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
+        }
+
+        impl Peer {
+            fn new(term: u64) -> Self {
+                Self {
+                    term,
+                    stall_older: None,
+                }
+            }
+        }
 
         #[tonic::async_trait]
         impl RaftService for Peer {
@@ -3498,16 +3510,24 @@ mod tests {
                 _: Request<rpc::RequestVoteRequest>,
             ) -> Result<Response<rpc::RequestVoteResponse>, Status> {
                 Ok(Response::new(rpc::RequestVoteResponse {
-                    term: self.0,
+                    term: self.term,
                     vote_granted: false,
                 }))
             }
             async fn append_entries(
                 &self,
-                _: Request<rpc::AppendEntriesRequest>,
+                request: Request<rpc::AppendEntriesRequest>,
             ) -> Result<Response<rpc::AppendEntriesResponse>, Status> {
+                if let Some(seen) = &self.stall_older {
+                    let term = request.get_ref().term;
+                    seen.send(term)
+                        .map_err(|_| Status::cancelled("test finished"))?;
+                    if term < self.term {
+                        return std::future::pending().await;
+                    }
+                }
                 Ok(Response::new(rpc::AppendEntriesResponse {
-                    term: self.0,
+                    term: self.term,
                     success: true,
                     ..Default::default()
                 }))
@@ -3528,8 +3548,62 @@ mod tests {
                 &self,
                 _: Request<rpc::InstallSnapshotRequest>,
             ) -> Result<Response<rpc::InstallSnapshotResponse>, Status> {
-                Ok(Response::new(rpc::InstallSnapshotResponse { term: self.0 }))
+                Ok(Response::new(rpc::InstallSnapshotResponse {
+                    term: self.term,
+                }))
             }
+        }
+
+        #[tokio::test]
+        async fn new_term_releases_a_peer_stalled_in_the_previous_term() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = ClusterConfig::default();
+            config.nodes.push((2, listener.local_addr().unwrap()));
+            let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            let peer = Peer {
+                term: 3,
+                stall_older: Some(seen),
+            };
+            let server = tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(RaftServiceServer::new(peer))
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+            );
+            let (storage, _dir) = create_test_storage();
+            let node = Arc::new(RaftNode::new(config, storage, Arc::new(MockStateMachine)));
+            *node.current_term.write().await = 2;
+            *node.state.write().await = RaftState::Leader;
+            let driver = tokio::spawn(
+                node.clone()
+                    .run_heartbeat_loop(Arc::new(RpcClientPool::new(1))),
+            );
+            let deadline = std::time::Duration::from_secs(3);
+            node.replication_trigger.notify_one();
+            // Wait for the RPC itself, not just the TCP connection. The peer
+            // never replies to term two, so it cannot free its own slot.
+            assert_eq!(
+                tokio::time::timeout(deadline, requests.recv())
+                    .await
+                    .unwrap(),
+                Some(2)
+            );
+            assert_eq!(node.followers.read().await[&2].in_flight.len(), 1);
+
+            // Model re-election between ticks. The election resets follower
+            // progress, but the running loop still owns the old task.
+            {
+                let mut term = node.current_term.write().await;
+                *term = 3;
+                node.followers.write().await.clear();
+            }
+            node.replication_trigger.notify_one();
+            let next = tokio::time::timeout(deadline, requests.recv()).await;
+            driver.abort();
+            server.abort();
+            assert_eq!(
+                next.expect("old round pinned the peer after re-election"),
+                Some(3)
+            );
         }
 
         #[tokio::test]
@@ -3543,7 +3617,7 @@ mod tests {
             config.nodes.push((3, healthy.local_addr().unwrap()));
             let server = tokio::spawn(
                 tonic::transport::Server::builder()
-                    .add_service(RaftServiceServer::new(Peer(2)))
+                    .add_service(RaftServiceServer::new(Peer::new(2)))
                     .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(healthy)),
             );
             let (storage, _dir) = create_test_storage();
@@ -3598,7 +3672,7 @@ mod tests {
                 config.nodes.push((2, listener.local_addr().unwrap()));
                 let server = tokio::spawn(
                     tonic::transport::Server::builder()
-                        .add_service(RaftServiceServer::new(Peer(peer_term)))
+                        .add_service(RaftServiceServer::new(Peer::new(peer_term)))
                         .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
                             listener,
                         )),
@@ -3658,7 +3732,7 @@ mod tests {
                 config.nodes.push((2, listener.local_addr().unwrap()));
                 let server = tokio::spawn(
                     tonic::transport::Server::builder()
-                        .add_service(RaftServiceServer::new(Peer(peer_term)))
+                        .add_service(RaftServiceServer::new(Peer::new(peer_term)))
                         .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
                             listener,
                         )),
