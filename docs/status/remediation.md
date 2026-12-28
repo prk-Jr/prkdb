@@ -12,7 +12,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | 1 | Harness and baseline | gate_passed | 2/2 |
 | 2 | Format v2 and single-node root fixes | in_progress | 0/49 |
 | 3 | Semantics | not_started | 0/9 |
-| 4 | Raft | not_started | 0/15 |
+| 4 | Raft | not_started | 0/16 |
 | 5 | Documentation and release | not_started | 0/9 |
 
 ## Findings
@@ -43,6 +43,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | RFT-07 | high | 4 | open | Failed InstallSnapshot counts toward commit; restore never clears old keys; stale snapshots accepted |
 | RFT-10 | high | 4 | open | CLUSTER_NODES rejects hostnames; 3-node compose cluster cannot start |
 | RFT-11 | high | 2 | fixed | Peer- or disk-supplied lengths trusted: unbounded bincode decodes, InstallSnapshot length overflow, unbounded snapshot entries |
+| RFT-12 | high | 4 | fixed | Follower reads invoke the leader-only local ReadIndex and reject healthy followers |
 | SCH-02 | high | 2 | fixed | Schema reload accepts missing descriptors; non-atomic writes; concurrent registrations can reuse a version |
 | STO-06 | high | 2 | fixed | Four WAL implementations in use; all data writes hash to one shard so fixes do not propagate |
 | STO-07 | high | 2 | fixed | BatchAccumulator::flush() sleeps and returns Ok while dropping executor errors |

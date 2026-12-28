@@ -162,6 +162,7 @@ Sources: **A** = 2026-09-23 correctness audit (A#n), **R** = 2026-09-07 senior r
 | RFT-09 | MED | `a_committed_write_replicates_to_every_node` failed unmutated baseline in CI run 34021601202. | `tests/in_process_cluster.rs:87` (R11) | Reported | 4 |
 | RFT-10 | HIGH | `CLUSTER_NODES` is parsed with `parse::<SocketAddr>()`, so hostnames (`node1:50051`) are rejected and the 3-node `docker-compose.yml` cannot start any node; the listen address doubles as the bind address. | `bin/prkdb-server.rs:366` (Batch E quality review, 2026-09-23) | Verified | 4 |
 | RFT-11 | HIGH (sec) | bincode decodes used `config::standard()`, which has no size limit, so a length prefix in the input sized an unchecked allocation. A ten-byte Raft entry panicked or aborted `Command::deserialize` on every node applying it, and again on replay; the same pattern was in stored-record, snapshot and index decodes. The Raft state machine's `restore` overflowed `offset + len` on a peer-supplied InstallSnapshot length, `last_included_index + 1` overflowed at `u64::MAX`, and backup snapshot entries (gzip included) had no size cap. | `raft/command.rs:51-55`, `raft/state_machine.rs:65`, `raft/node.rs:252`, `storage/snapshot.rs:96-137`, `wal/log_record.rs:312`, `raft/state_machine.rs:233-285`, `raft/node.rs:1078` (Task 2.23 fuzz entry points and security review, 2026-10-01) | Reproduced | 2 |
+| RFT-12 | HIGH | Follower reads called the local leader-only ReadIndex. The clock test accepted one successful read and two refusals. | `db.rs:402`, `raft/node.rs:684`, `tests/raft_chaos_tests.rs:444` | Reproduced | 4 |
 
 ### 3.6 Schema, release, security (SCH, REL)
 
@@ -556,6 +557,7 @@ No unrelated refactoring.
 
 | Rev | Date | Change |
 |---|---|---|
+| 44 | 2026-12-28 | PR #107 review added RFT-12. A follower requires a successful same-term ReadIndex with a positive index and one `x-prkdb-read-quorum: v1` response header after quorum confirmation. It waits for local application within the same five-second budget. Older leaders omit this header, so follower reads fail until the leader upgrades. This leaves RFT-06 open. |
 | 43 | 2026-12-26 | PR #107 review added STO-27 for partial snapshot key lengths. |
 | 42 | 2026-12-26 | PR #107 review added STO-26 for queued compaction and cancelled rewrites. |
 | 41 | 2026-12-26 | PR #107 review added KEY-14 for inconsistent query and snapshot results and KEY-15 for the auto-sync worker lifetime. |

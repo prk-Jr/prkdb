@@ -1325,3 +1325,19 @@ regression_tests = [
     "test:crates/prkdb/src/storage/snapshot.rs::gzip_snapshot_rejects_partial_key_lengths",
 ]
 changes = ["93a99f90ac6123051c84cf9dc3cbf7b9fa319a16"]
+
+[[finding]]
+id = "RFT-12"
+title = "Follower reads invoke the leader-only local ReadIndex and reject healthy followers"
+area = "raft"
+severity = "high"
+phase = 4
+status = "fixed"
+sources = ["pr-107-review-22dad14"]
+evidence = ["crates/prkdb/src/db.rs:402", "crates/prkdb/src/raft/node.rs:684", "crates/prkdb/src/raft/rpc_client.rs:12", "crates/prkdb/tests/raft_chaos_tests.rs:444"]
+regression_tests = [
+    "test:crates/prkdb/tests/raft_chaos_tests.rs::clock_fixture_requires_every_replica",
+    "test:crates/prkdb/src/raft/node.rs::follower_barrier_requires_quorum_and_local_application",
+    "test:crates/prkdb/src/raft/rpc_client.rs::follower_barrier_rejects_unconfirmed_responses",
+]
+changes = ["20a4408d536bb1a510e25a0ac0c2f5a06682f5f6", "d84b57681c72aea1476bdbb2502d069b5c2b9208"]
