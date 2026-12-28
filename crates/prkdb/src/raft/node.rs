@@ -4101,6 +4101,43 @@ mod tests {
         assert_eq!(node.commit_index().await, 1);
     }
 
+    #[tokio::test]
+    async fn retransmitting_a_prefix_preserves_the_committed_next_term() {
+        let (storage, _dir) = create_test_storage();
+        let node = RaftNode::new(
+            ClusterConfig::default(),
+            storage,
+            Arc::new(MockStateMachine),
+        );
+        let first = crate::raft::rpc::LogEntry {
+            term: 1,
+            index: 1,
+            data: b"first".to_vec(),
+        };
+        let second = crate::raft::rpc::LogEntry {
+            term: 2,
+            index: 2,
+            data: b"second".to_vec(),
+        };
+        assert!(
+            node.handle_append_entries(2, 3, 0, 0, 2, vec![first.clone(), second])
+                .await
+                .1
+        );
+        assert_eq!(node.commit_index().await, 2);
+
+        // A delayed shorter RPC from this leader matches index one. The
+        // different term at index two is outside the retransmitted prefix.
+        assert!(
+            node.handle_append_entries(2, 3, 0, 0, 0, vec![first])
+                .await
+                .1
+        );
+        assert_eq!(node.get_last_log_info().await, (2, 2));
+        assert_eq!(node.commit_index().await, 2);
+        assert!(node.handle_append_entries(2, 3, 2, 2, 2, vec![]).await.1);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn partial_replication_can_only_commit_its_matched_prefix() {
         let (storage, _dir) = create_test_storage();
