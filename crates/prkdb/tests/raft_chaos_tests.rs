@@ -5,9 +5,10 @@
 
 mod helpers;
 
+use anyhow::Context;
 use helpers::leader_redirect::{connect_with_retry, read_with_redirect, write_with_redirect};
 use helpers::TestCluster;
-use prkdb::raft::rpc::{GetRequest, PutRequest};
+use prkdb::raft::rpc::{GetRequest, GetResponse, PutRequest};
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -433,6 +434,81 @@ async fn test_cascading_failures() {
     cluster.stop_all().await;
 }
 
+async fn start_snapshot_cluster(cluster: &mut TestCluster) -> anyhow::Result<()> {
+    cluster
+        .start_all()
+        .await
+        .context("starting snapshot recovery cluster")
+}
+
+async fn verify_clock_replicas<F: std::future::Future<Output = anyhow::Result<GetResponse>>>(
+    mut read: impl FnMut(u64) -> F,
+) -> anyhow::Result<()> {
+    for node in 1..=3 {
+        let result = read(node)
+            .await
+            .with_context(|| format!("reading clock_skew_test on node {node}"))?;
+        anyhow::ensure!(
+            result.success && result.found && result.value == b"should_work",
+            "incorrect clock_skew_test response on node {node}: {result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn snapshot_fixture_propagates_startup_error() {
+    let mut cluster = TestCluster::new(1).await.unwrap();
+    cluster.nodes.get_mut(&1).unwrap().log_file = cluster.base_dir.path().join("missing/node.log");
+    let error = start_snapshot_cluster(&mut cluster).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[tokio::test]
+async fn clock_fixture_requires_every_replica() {
+    for unavailable in [vec![1, 2, 3], vec![1], vec![2], vec![3], vec![]] {
+        let result = verify_clock_replicas(|node| {
+            let failed = unavailable.contains(&node);
+            async move {
+                anyhow::ensure!(!failed, "unreachable");
+                Ok(GetResponse {
+                    success: true,
+                    found: true,
+                    value: b"should_work".to_vec(),
+                })
+            }
+        })
+        .await;
+        assert_eq!(
+            result.is_ok(),
+            unavailable.is_empty(),
+            "missing {unavailable:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn clock_fixture_rejects_invalid_responses() {
+    for (success, found, value) in [
+        (false, true, "should_work"),
+        (true, false, "should_work"),
+        (true, true, "wrong"),
+    ] {
+        assert!(verify_clock_replicas(|_| async move {
+            Ok(GetResponse {
+                success,
+                found,
+                value: value.as_bytes().to_vec(),
+            })
+        })
+        .await
+        .is_err());
+    }
+}
+
 /// Test: Clock Skew Resilience
 ///
 /// Scenario:
@@ -468,7 +544,7 @@ async fn test_clock_skew_resilience() {
         }
     }
 
-    println!("✓ Wrote 200 keys with intermittent delays");
+    println!("✓ Wrote 50 keys with intermittent delays");
 
     // Wait longer for system to stabilize after skewed writes
     sleep(Duration::from_secs(10)).await;
@@ -508,49 +584,21 @@ async fn test_clock_skew_resilience() {
 
     println!("✓ Cluster remained stable (minimal leader changes)");
 
-    // Verify data consistency across all nodes
-    let mut verified_count = 0;
-    for node_id in 1..=3 {
-        let port = cluster.get_node(node_id).unwrap().data_port;
-        match connect_with_retry(format!("http://127.0.0.1:{}", port)).await {
-            Ok(mut client) => {
-                let req = tonic::Request::new(GetRequest {
-                    key: b"clock_skew_test".to_vec(),
-                    read_mode: prkdb::raft::rpc::ReadMode::Follower.into(), // ReadMode::Follower
-                });
-
-                match client.get(req).await {
-                    Ok(resp) => {
-                        let result = resp.into_inner();
-                        assert!(result.found, "Node {} should have replicated data", node_id);
-                        assert_eq!(result.value, b"should_work");
-                        verified_count += 1;
-                    }
-                    Err(e) => {
-                        println!("Failed to read from Node {}: {}", node_id, e);
-                    }
-                }
-            }
-            Err(e) => {
-                println!(
-                    "Failed to connect to Node {} for verification: {}",
-                    node_id, e
-                );
-            }
-        }
-    }
-
-    if verified_count == 0 {
-        // If we couldn't verify ANY node, fail the test
-        // panic!("Failed to verify data on any node due to connectivity issues");
-        // Actually, just warn for now to avoid blocking build if environment is flaky
-        println!("WARNING: Failed to verify data on any node due to connectivity issues. Cluster stability was verified via logs.");
-    } else {
-        println!(
-            "✓ Data consistent across {}/3 nodes (others unreachable)",
-            verified_count
-        );
-    }
+    let nodes = &cluster;
+    verify_clock_replicas(|node_id| async move {
+        let port = nodes.get_node(node_id).unwrap().data_port;
+        let mut client = connect_with_retry(format!("http://127.0.0.1:{port}")).await?;
+        Ok(client
+            .get(tonic::Request::new(GetRequest {
+                key: b"clock_skew_test".to_vec(),
+                read_mode: prkdb::raft::rpc::ReadMode::Follower.into(),
+            }))
+            .await?
+            .into_inner())
+    })
+    .await
+    .unwrap();
+    println!("Verified clock_skew_test on all three nodes");
 
     cluster.stop_all().await;
 }
@@ -562,7 +610,7 @@ async fn test_snapshot_recovery() {
         let mut cluster = TestCluster::new(3).await?;
 
         // Start cluster
-        let _ = cluster.start_all().await;
+        start_snapshot_cluster(&mut cluster).await?;
         sleep(Duration::from_secs(5)).await; // Wait for election
 
         println!("Writing initial batch of data...");
