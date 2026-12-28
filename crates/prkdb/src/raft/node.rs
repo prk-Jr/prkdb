@@ -723,13 +723,17 @@ impl RaftNode {
         .map_err(|_| RaftError::Timeout)?
     }
 
+    fn within_apply_deadline(elapsed: std::time::Duration) -> bool {
+        elapsed < Self::APPLY_TIMEOUT
+    }
+
     /// Wait for last_applied to reach the given index
     ///
     /// Used by followers to wait before serving a read after ReadIndex.
     pub async fn wait_for_apply(&self, index: u64) -> Result<(), RaftError> {
         let start = std::time::Instant::now();
 
-        while start.elapsed() < Self::APPLY_TIMEOUT {
+        while Self::within_apply_deadline(start.elapsed()) {
             let last_applied = *self.last_applied.read().await;
             self.ensure_applying()?;
             if last_applied >= index {
@@ -2917,6 +2921,15 @@ mod tests {
         *node.last_applied.write().await = 10100;
         *node.commit_index.write().await = 10100;
         (node, temp)
+    }
+
+    #[test]
+    fn apply_deadline_excludes_the_exact_timeout() {
+        let limit = std::time::Duration::from_secs(5);
+        let tick = std::time::Duration::from_nanos(1);
+        assert!(RaftNode::within_apply_deadline(limit - tick));
+        assert!(!RaftNode::within_apply_deadline(limit));
+        assert!(!RaftNode::within_apply_deadline(limit + tick));
     }
 
     #[test]
