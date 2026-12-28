@@ -7,6 +7,19 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 use tonic::transport::Channel;
 
+pub(super) const QUORUM_HEADER: &str = "x-prkdb-read-quorum";
+
+fn confirmed_index(response: tonic::Response<ReadIndexResponse>, term: u64) -> Option<u64> {
+    // Older leaders can report success without checking a quorum. Accept
+    // exactly one marker from a peer implementing the confirmed read contract.
+    let mut markers = response.metadata().get_all(QUORUM_HEADER).iter();
+    if markers.next()?.as_bytes() != b"v1" || markers.next().is_some() {
+        return None;
+    }
+    let body = response.get_ref();
+    (body.success && body.term == term && body.read_index > 0).then_some(body.read_index)
+}
+
 #[derive(Error, Debug)]
 pub enum RpcError {
     #[error("Transport error: {0}")]
@@ -184,6 +197,32 @@ impl RpcClientPool {
         Ok(client)
     }
 
+    pub(super) async fn send_read_index(
+        &self,
+        leader_id: NodeId,
+        addr: &str,
+        term: u64,
+        partition_id: u64,
+    ) -> Result<Option<u64>, RpcError> {
+        let mut client = self.get_client(leader_id, addr).await?;
+        let mut request = tonic::Request::new(ReadIndexRequest {
+            term,
+            leader_id,
+            uuid: String::new(),
+        });
+        request.metadata_mut().insert(
+            "x-prkdb-partition-id",
+            partition_id.to_string().parse().unwrap(),
+        );
+        match client.read_index(request).await {
+            Ok(reply) => Ok(confirmed_index(reply, term)),
+            Err(error) => {
+                self.remove_client(leader_id).await;
+                Err(error.into())
+            }
+        }
+    }
+
     /// Send RequestVote RPC to a peer
     pub async fn send_request_vote(
         &self,
@@ -294,6 +333,31 @@ impl RpcClientPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follower_barrier_rejects_unconfirmed_responses() {
+        for (marker, term, success, read_index, expected) in [
+            (None, 4, true, 9, None),
+            (Some("v0"), 4, true, 9, None),
+            (Some("v1"), 3, true, 9, None),
+            (Some("v1"), 5, true, 9, None),
+            (Some("v1"), 4, false, 9, None),
+            (Some("v1"), 4, true, 0, None),
+            (Some("v1"), 4, true, 9, Some(9)),
+        ] {
+            let mut reply = tonic::Response::new(ReadIndexResponse {
+                term,
+                success,
+                read_index,
+            });
+            if let Some(value) = marker {
+                reply
+                    .metadata_mut()
+                    .insert(QUORUM_HEADER, value.parse().unwrap());
+            }
+            assert_eq!(confirmed_index(reply, 4), expected);
+        }
+    }
 
     #[test]
     fn rpc_error_stays_small_for_result_callers() {

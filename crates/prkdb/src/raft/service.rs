@@ -155,11 +155,19 @@ impl raft_service_server::RaftService for RaftServiceImpl {
                     term,
                     read_index
                 );
-                Ok(Response::new(ReadIndexResponse {
+                let mut response = Response::new(ReadIndexResponse {
                     term,
                     success: read_index > 0,
                     read_index,
-                }))
+                });
+                // Zero is also the existing stale-term refusal sentinel.
+                if read_index > 0 {
+                    response.metadata_mut().insert(
+                        super::rpc_client::QUORUM_HEADER,
+                        tonic::metadata::MetadataValue::from_static("v1"),
+                    );
+                }
+                Ok(response)
             }
             Err(_) => {
                 // Not leader

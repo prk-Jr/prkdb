@@ -676,14 +676,60 @@ impl RaftNode {
         Err(RaftError::NotLeader(None))
     }
 
+    const APPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Confirm the index at the leader, then serve only after applying it here.
+    /// Include the peer RPC in the existing apply budget. Never redirect the
+    /// actual data read or substitute a stale local read on failure.
+    pub(crate) async fn follower_read_barrier(&self) -> Result<(), RaftError> {
+        tokio::time::timeout(Self::APPLY_TIMEOUT, async {
+            self.ensure_applying()?;
+            let term = *self.current_term.read().await;
+            let leader = self.get_leader().await.ok_or(RaftError::NotLeader(None))?;
+            let index = if leader == self.config.local_node_id {
+                self.confirmed_read_index(term).await?
+            } else {
+                let (_, addr) = self
+                    .config
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == leader)
+                    .ok_or(RaftError::NotLeader(None))?;
+                let pool = self
+                    .rpc_pool
+                    .read()
+                    .await
+                    .clone()
+                    .ok_or(RaftError::NotLeader(None))?;
+                let index = pool
+                    .send_read_index(leader, &addr.to_string(), term, self.config.partition_id)
+                    .await
+                    .map_err(|e| {
+                        RaftError::Storage(prkdb_types::error::StorageError::Replication(format!(
+                            "ReadIndex from {leader} failed: {e}"
+                        )))
+                    })?
+                    .ok_or(RaftError::NotLeader(None))?;
+                if *self.current_term.read().await != term
+                    || self.get_leader().await != Some(leader)
+                {
+                    return Err(RaftError::NotLeader(None));
+                }
+                index
+            };
+            self.wait_for_apply(index).await
+        })
+        .await
+        .map_err(|_| RaftError::Timeout)?
+    }
+
     /// Wait for last_applied to reach the given index
     ///
     /// Used by followers to wait before serving a read after ReadIndex.
     pub async fn wait_for_apply(&self, index: u64) -> Result<(), RaftError> {
-        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
         let start = std::time::Instant::now();
 
-        while start.elapsed() < TIMEOUT {
+        while start.elapsed() < Self::APPLY_TIMEOUT {
             let last_applied = *self.last_applied.read().await;
             self.ensure_applying()?;
             if last_applied >= index {
@@ -2388,6 +2434,76 @@ mod tests {
         ) -> Result<(), super::super::state_machine::StateMachineError> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn follower_barrier_requires_quorum_and_local_application() {
+        use crate::raft::{
+            partition_manager::PartitionManager, rpc::raft_service_server::RaftServiceServer,
+            rpc_client::RpcClientPool, service::RaftServiceImpl,
+        };
+        let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nodes = vec![(1, a.local_addr().unwrap()), (2, b.local_addr().unwrap())];
+        let dir = TempDir::new().unwrap();
+        let mut peers = Vec::new();
+        let mut servers = tokio::task::JoinSet::new();
+        for (id, listener) in [(1, a), (2, b)] {
+            let config = ClusterConfig {
+                local_node_id: id,
+                listen_addr: listener.local_addr().unwrap(),
+                nodes: nodes.clone(),
+                ..Default::default()
+            };
+            let manager = Arc::new(
+                PartitionManager::new(2, config, dir.path().join(id.to_string()), |_, _| {
+                    Arc::new(MockStateMachine)
+                })
+                .unwrap(),
+            );
+            let peer = manager.get_partition(1).unwrap();
+            assert!(
+                peer.handle_append_entries(
+                    3,
+                    1,
+                    0,
+                    0,
+                    1,
+                    vec![crate::raft::rpc::LogEntry {
+                        term: 3,
+                        index: 1,
+                        data: vec![42],
+                    }]
+                )
+                .await
+                .1
+            );
+            peers.push(peer);
+            servers.spawn(
+                tonic::transport::Server::builder()
+                    .add_service(RaftServiceServer::new(RaftServiceImpl::new(manager)))
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+            );
+        }
+        let leader = &peers[0];
+        let follower = &peers[1];
+        *leader.state.write().await = RaftState::Leader;
+        *follower.rpc_pool.write().await = Some(Arc::new(RpcClientPool::new(2)));
+        *follower.last_applied.write().await = 1;
+        // Leader has no outbound pool, so it cannot yet confirm its quorum.
+        assert!(follower.follower_read_barrier().await.is_err());
+        *leader.rpc_pool.write().await = Some(Arc::new(RpcClientPool::new(1)));
+        follower.follower_read_barrier().await.unwrap();
+        *follower.last_applied.write().await = 0;
+        assert!(matches!(
+            follower.follower_read_barrier().await,
+            Err(RaftError::Timeout)
+        ));
+        *follower.last_applied.write().await = 1;
+        follower
+            .apply_failed
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(follower.follower_read_barrier().await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

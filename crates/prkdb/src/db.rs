@@ -403,25 +403,14 @@ impl PrkDb {
         if let Some(pm) = &self.partition_manager {
             let partition_id = pm.get_partition_for_key(key);
 
-            if let Some(raft) = pm.get_partition(partition_id) {
-                // Get ReadIndex from leader
-                match raft.read_index().await {
-                    Ok(read_index) => {
-                        // Wait for local state machine to catch up
-                        if let Err(e) = raft.wait_for_apply(read_index).await {
-                            return Err(Error::Storage(
-                                prkdb_types::error::StorageError::Internal(format!(
-                                    "Follower read wait failed: {}",
-                                    e
-                                )),
-                            ));
-                        }
-                    }
-                    Err(e) => {
-                        return Err(raft_error_to_error(e));
-                    }
-                }
-            }
+            let raft = pm.get_partition(partition_id).ok_or_else(|| {
+                Error::Storage(StorageError::Internal(format!(
+                    "Raft partition {partition_id} not found"
+                )))
+            })?;
+            raft.follower_read_barrier()
+                .await
+                .map_err(raft_error_to_error)?;
 
             if let Some(storage) = pm.get_partition_storage(partition_id) {
                 storage.get(key).await.map_err(Error::Storage)
