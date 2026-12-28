@@ -1,0 +1,384 @@
+diff --git a/crates/prkdb-core/src/vfs/mod.rs b/crates/prkdb-core/src/vfs/mod.rs
+index 1e00690..244562c 100644
+--- a/crates/prkdb-core/src/vfs/mod.rs
++++ b/crates/prkdb-core/src/vfs/mod.rs
+@@ -36,6 +36,9 @@ pub trait VfsFile: Send + Sync {
+ }
+
+ pub trait Vfs: Send + Sync {
++    /// Diagnostic build only. No production path should depend on this hook.
++    fn shutdown_event(&self, _label: &'static str) {}
++
+     /// Directory identity for disjoint backup paths. The default models an
+     /// alias-free virtual namespace. Filesystems with aliases must resolve
+     /// existing ancestors, including a relative working directory.
+diff --git a/crates/prkdb-core/src/wal/log.rs b/crates/prkdb-core/src/wal/log.rs
+index 87373ea..0f95382 100644
+--- a/crates/prkdb-core/src/wal/log.rs
++++ b/crates/prkdb-core/src/wal/log.rs
+@@ -723,8 +723,9 @@ impl Wal {
+                     active,
+                     writer_opts,
+                     writer_dir,
+-                    writer_vfs,
++                    writer_vfs.clone(),
+                 );
++                writer_vfs.shutdown_event("writer exiting");
+             })
+             .map_err(WalError::Io)?;
+
+@@ -1504,15 +1505,19 @@ impl Wal {
+         let mut result = Ok(());
+         if let Some(sender) = self.sender.take() {
+             let (tx, rx) = oneshot::channel();
++            self.shared.vfs.shutdown_event("enqueue close");
+             if sender.send(Request::Close { reply: tx }).is_ok() {
+                 result = block_on_unbudgeted(rx).unwrap_or(Err(WalError::Closed));
++                self.shared.vfs.shutdown_event("reply received");
+             }
+             drop(sender);
+         }
+         if let Some(handle) = self.writer.take() {
++            self.shared.vfs.shutdown_event("join started");
+             if handle.join().is_err() {
+                 tracing::warn!("WAL writer thread panicked during shutdown");
+             }
++            self.shared.vfs.shutdown_event("writer joined");
+         }
+         result
+     }
+@@ -1706,6 +1711,7 @@ fn writer_body(
+
+         match req {
+             Request::Close { reply } => {
++                vfs.shutdown_event("dequeue close");
+                 // Drain and commit whatever is already queued before the final sync, so a
+                 // caller that enqueues writes and then calls `close()` doesn't lose them.
+                 let mut drained = Vec::new();
+@@ -1811,6 +1817,7 @@ fn writer_body(
+                     drain_after_poison(shared, rx);
+                     return;
+                 }
++                vfs.shutdown_event("drain complete");
+                 // Only a synced Fast session may clear its dirty marker.
+                 // Sync even an idle handle so a stale pre-crash writer cannot
+                 // publish a close against a subsequent incarnation.
+@@ -1840,7 +1847,12 @@ fn writer_body(
+                     clippy::let_underscore_must_use,
+                     reason = "The caller may have cancelled its reply receiver"
+                 )]
+-                let _ = reply.send(final_result);
++                let _ = {
++                    vfs.shutdown_event("reply sending");
++                    let sent = reply.send(final_result);
++                    vfs.shutdown_event("reply sent");
++                    sent
++                };
+                 // Answer anything that raced in after Close but before the sender was
+                 // dropped, so nothing is silently lost.
+                 while let Ok(more) = rx.try_recv() {
+diff --git a/crates/prkdb/src/storage/wal_adapter.rs b/crates/prkdb/src/storage/wal_adapter.rs
+index 2ba8f6a..66cf65c 100644
+--- a/crates/prkdb/src/storage/wal_adapter.rs
++++ b/crates/prkdb/src/storage/wal_adapter.rs
+@@ -484,16 +484,19 @@ struct GateState {
+
+ /// Dropped with the last handle a caller holds: stops the background task and waits for
+ /// a pass in progress to drop its reference (a run stops within a frame of noticing).
+-struct HandleGuard(Arc<BackgroundGate>);
++struct HandleGuard(Arc<BackgroundGate>, Arc<dyn Vfs>);
+
+ impl Drop for HandleGuard {
+     fn drop(&mut self) {
++        self.1.shutdown_event("last handle");
+         let mut state = self.0.state.lock();
+         state.closing = true;
+         self.0.closing.store(true, Ordering::Release);
+         while state.running {
+             self.0.idle.wait(&mut state);
+         }
++        drop(state);
++        self.1.shutdown_event("pass released");
+     }
+ }
+
+@@ -848,7 +851,7 @@ impl WalStorageAdapter {
+         };
+         let gate = Arc::new(BackgroundGate::default());
+         let adapter = Self {
+-            _guard: Some(Arc::new(HandleGuard(gate.clone()))),
++            _guard: Some(Arc::new(HandleGuard(gate.clone(), inner.vfs.clone()))),
+             inner: Arc::new(inner),
+         };
+         adapter.spawn_background_compaction(gate);
+diff --git a/crates/prkdb/tests/compaction_test.rs b/crates/prkdb/tests/compaction_test.rs
+index 4699440..aeaf09d 100644
+--- a/crates/prkdb/tests/compaction_test.rs
++++ b/crates/prkdb/tests/compaction_test.rs
+@@ -826,9 +826,12 @@ async fn dropping_the_adapter_stops_a_background_run_and_frees_the_directory() {
+     }
+     let started = Instant::now();
+     drop(db);
+-    let dropped_in = started.elapsed();
++    let returned = Instant::now();
++    let dropped_in = returned.duration_since(started);
+     let db = WalStorageAdapter::new_with_config(config()).expect("reopen right after the drop");
+     let spans = trace.report(started);
++    let timeline = trace.timeline(started, returned);
++    println!("Shutdown timeline {timeline:?}");
+     println!("drop during a background run returned in {dropped_in:?}, I/O (operation, offset, duration, success) {spans:?}");
+     assert!(dropped_in < Duration::from_millis(200), "{dropped_in:?}");
+     // The clean-close marker must follow the active segment sync. The
+@@ -844,6 +847,7 @@ async fn dropping_the_adapter_stops_a_background_run_and_frees_the_directory() {
+         barriers.ends_with(&["WAL sync", "state sync", "state rename", "directory sync"]),
+         "{spans:?}"
+     );
++    close_trace::validate(&timeline).expect("incomplete shutdown trace");
+     assert!(!rewriting(), "the unfinished rewrite was removed");
+     assert_eq!(contents(&db).await, expected);
+ }
+diff --git a/crates/prkdb/tests/helpers/close_trace.rs b/crates/prkdb/tests/helpers/close_trace.rs
+index 1195887..e890a19 100644
+--- a/crates/prkdb/tests/helpers/close_trace.rs
++++ b/crates/prkdb/tests/helpers/close_trace.rs
+@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
+ pub struct CloseTrace(Arc<Mutex<Vec<Span>>>);
+
+ struct Span {
++    thread: std::thread::ThreadId,
++    milestone: bool,
+     operation: &'static str,
+     start: Instant,
+     end: Instant,
+@@ -27,6 +29,8 @@ impl CloseTrace {
+         let result = f();
+         let end = Instant::now();
+         self.0.lock().unwrap().push(Span {
++            thread: std::thread::current().id(),
++            milestone: false,
+             operation,
+             start,
+             end,
+@@ -42,7 +46,7 @@ impl CloseTrace {
+             .iter()
+             // A periodic sync already in progress at drop cannot attest
+             // to the final barrier issued by the close request.
+-            .filter(|span| span.start >= since)
++            .filter(|span| !span.milestone && span.start >= since)
+             .map(|s| {
+                 (
+                     s.operation,
+@@ -54,6 +58,30 @@ impl CloseTrace {
+             .collect()
+     }
+
++    pub fn timeline(&self, since: Instant, returned: Instant) -> Vec<Step> {
++        let mut steps: Vec<_> = self
++            .0
++            .lock()
++            .unwrap()
++            .iter()
++            .filter(|s| s.start >= since && s.end <= returned)
++            .map(|s| Step {
++                label: s.operation,
++                thread: s.thread,
++                offset: s.start.duration_since(since),
++                elapsed: s.end.duration_since(s.start),
++            })
++            .collect();
++        steps.push(Step {
++            label: "drop returned",
++            thread: std::thread::current().id(),
++            offset: returned.duration_since(since),
++            elapsed: Duration::ZERO,
++        });
++        steps.sort_by_key(|s| s.offset);
++        steps
++    }
++
+     fn wrap(&self, path: &Path, file: Arc<dyn VfsFile>) -> Arc<dyn VfsFile> {
+         let operation = if path.ends_with(LOG_STATE_TMP_FILE) {
+             "state sync"
+@@ -94,7 +122,29 @@ impl VfsFile for TimedFile {
+     }
+ }
+
++struct TracedLock(Option<Box<dyn LockGuard>>, CloseTrace);
++impl LockGuard for TracedLock {}
++impl Drop for TracedLock {
++    fn drop(&mut self) {
++        self.1.shutdown_event("unlock started");
++        drop(self.0.take());
++        self.1.shutdown_event("unlock completed");
++    }
++}
++
+ impl Vfs for CloseTrace {
++    fn shutdown_event(&self, label: &'static str) {
++        let now = Instant::now();
++        self.0.lock().unwrap().push(Span {
++            operation: label,
++            thread: std::thread::current().id(),
++            start: now,
++            end: now,
++            ok: true,
++            milestone: true,
++        });
++    }
++
+     fn directory_identity(&self, p: &Path) -> io::Result<PathBuf> {
+         StdVfs.directory_identity(p)
+     }
+@@ -131,6 +181,151 @@ impl Vfs for CloseTrace {
+         self.record("directory sync", || StdVfs.sync_dir(p))
+     }
+     fn lock_exclusive(&self, p: &Path) -> io::Result<Box<dyn LockGuard>> {
+-        StdVfs.lock_exclusive(p)
++        Ok(Box::new(TracedLock(
++            Some(StdVfs.lock_exclusive(p)?),
++            self.clone(),
++        )))
++    }
++}
++
++#[derive(Debug, Clone)]
++pub struct Step {
++    label: &'static str,
++    thread: std::thread::ThreadId,
++    offset: Duration,
++    elapsed: Duration,
++}
++
++// A receiver can resume before the sender returns from send. Do not assume
++// a total order between the two threads after the send begins.
++const CALLER: &[&str] = &[
++    "last handle",
++    "pass released",
++    "enqueue close",
++    "reply received",
++    "join started",
++    "writer joined",
++    "unlock started",
++    "unlock completed",
++    "drop returned",
++];
++const WRITER: &[&str] = &[
++    "dequeue close",
++    "drain complete",
++    "reply sending",
++    "reply sent",
++    "writer exiting",
++];
++
++pub fn validate(steps: &[Step]) -> Result<(), &'static str> {
++    let unique = |label: &'static str| {
++        let mut matches = steps.iter().filter(|s| s.label == label);
++        let step = matches.next().ok_or(label)?;
++        if matches.next().is_some() {
++            return Err(label);
++        }
++        Ok(step)
++    };
++    let caller = unique("last handle")?.thread;
++    let writer = unique("dequeue close")?.thread;
++    if caller == writer {
++        return Err("writer identity");
++    }
++    for (labels, id) in [(CALLER, caller), (WRITER, writer)] {
++        let mut previous = Duration::ZERO;
++        for label in labels {
++            let step = unique(label)?;
++            if step.thread != id || step.offset < previous {
++                return Err(label);
++            }
++            previous = step.offset;
++        }
++    }
++    for (before, after) in [
++        ("enqueue close", "dequeue close"),
++        ("reply sending", "reply received"),
++        ("writer exiting", "writer joined"),
++    ] {
++        if unique(before)?.offset > unique(after)?.offset {
++            return Err(after);
++        }
++    }
++    // Count only the writer's final sync sequence, excluding periodic I/O.
++    let mut end = unique("drain complete")?.offset;
++    let send = unique("reply sending")?.offset;
++    for label in ["WAL sync", "state sync", "state rename", "directory sync"] {
++        let step = steps
++            .iter()
++            .find(|s| s.label == label && s.thread == writer && s.offset >= end)
++            .ok_or(label)?;
++        end = step.offset + step.elapsed;
++        if end > send {
++            return Err(label);
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn shutdown_trace_checks_causal_edges_without_requiring_a_send_return_first() {
++    let caller = std::thread::current().id();
++    let writer = std::thread::spawn(|| std::thread::current().id())
++        .join()
++        .unwrap();
++    let labels = [
++        "last handle",
++        "pass released",
++        "enqueue close",
++        "dequeue close",
++        "drain complete",
++        "WAL sync",
++        "state sync",
++        "state rename",
++        "directory sync",
++        "reply sending",
++        "reply received",
++        "join started",
++        "reply sent",
++        "writer exiting",
++        "writer joined",
++        "unlock started",
++        "unlock completed",
++        "drop returned",
++    ];
++    let steps: Vec<_> = labels
++        .into_iter()
++        .enumerate()
++        .map(|(i, label)| Step {
++            label,
++            thread: if CALLER.contains(&label) {
++                caller
++            } else {
++                writer
++            },
++            offset: Duration::from_millis(i as u64),
++            elapsed: Duration::ZERO,
++        })
++        .collect();
++    validate(&steps).unwrap();
++    for i in 0..steps.len() {
++        let mut incomplete = steps.clone();
++        incomplete.remove(i);
++        assert!(validate(&incomplete).is_err(), "missing {}", steps[i].label);
++        let mut wrong = steps.clone();
++        wrong[i].thread = if wrong[i].thread == caller {
++            writer
++        } else {
++            caller
++        };
++        assert!(validate(&wrong).is_err(), "wrong thread {}", steps[i].label);
+     }
++    let mut incorrect = steps.clone();
++    incorrect[8].elapsed = Duration::from_millis(2);
++    assert!(validate(&incorrect).is_err());
++    let mut early = steps.clone();
++    early[14].offset = Duration::from_millis(12);
++    assert!(validate(&early).is_err());
++    let mut duplicate = steps.clone();
++    duplicate.push(steps[3].clone());
++    assert!(validate(&duplicate).is_err());
+ }

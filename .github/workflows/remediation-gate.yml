@@ -26,7 +26,7 @@ on:
         required: false
         default: none
         type: choice
-        options: [none, wal-bench, iai, stream-read-profile, stream-read-symbols]
+        options: [none, wal-bench, iai, stream-read-profile, stream-read-symbols, shutdown-trace]
       base_ref:
         description: "Optional baseline for wal-bench or iai. Paired iai requires two full commit SHAs."
         required: false
@@ -573,5 +573,78 @@ jobs:
           name: stream-read-symbols-${{ needs.resolve.outputs.sha }}
           path: ${{ runner.temp }}/stream-symbol-evidence/
           include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
+
+  probe-shutdown-trace:
+    name: Trace unmutated Fast shutdown (diagnostic only)
+    needs: resolve
+    if: ${{ inputs.probe == 'shutdown-trace' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      SOURCE: '19bb7b87e164309bc082384e566d6e6aa41443cb'
+      PATCH_SHA256: '4e02d964530407c0c474f00967920625d4eca65d33d29892aa90ca2ed8c12e18'
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check source and apply trace
+        env:
+          REF: ${{ inputs.ref }}
+          PHASE: ${{ inputs.phase }}
+          BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          out="$RUNNER_TEMP/shutdown-evidence"
+          mkdir -p "$out"
+          patch=scripts/testdata/close_trace/shutdown.patch
+          printf '%s\n' "$SOURCE" "$GITHUB_SHA" "$PATCH_SHA256" > "$out/revisions"
+          [[ "$PHASE" == 2 && -z "$BASE_REF" && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$REF" == "$GITHUB_SHA" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          git merge-base --is-ancestor "$SOURCE" HEAD
+          git diff --exit-code "$SOURCE" HEAD -- . ':(exclude).github/workflows/remediation-gate.yml' \
+            ':(exclude)scripts/test_shutdown_workflow.py' ":(exclude)$patch"
+          printf '%s  %s\n' "$PATCH_SHA256" "$patch" | sha256sum --check
+          git apply --check --index "$patch"
+          git apply --index "$patch"
+          git diff --cached > "$out/applied.patch"
+      - name: Install Protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: shutdown-trace
+          save-if: false
+      - name: Record test tools
+        run: |
+          { rustc -Vv; cargo nextest --version; uname -smr; } > "$RUNNER_TEMP/shutdown-evidence/tools"
+      - name: Run unmutated suite once
+        run: |
+          set -eo pipefail
+          log="$RUNNER_TEMP/shutdown-evidence/suite.log"
+          cargo nextest run --verbose --package=prkdb@0.6.0 --features=prkdb/chaos --package=prkdb \
+            --retries 0 --success-output immediate --failure-output immediate 2>&1 | tee "$log"
+          test "$(grep -cF 'Shutdown timeline [Step {' "$log")" = 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shutdown-trace-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shutdown-evidence
           if-no-files-found: error
           retention-days: 30
