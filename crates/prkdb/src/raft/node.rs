@@ -3491,6 +3491,7 @@ mod tests {
 
         struct Peer {
             term: u64,
+            read_gate: Option<Arc<tokio::sync::Barrier>>,
             stall_older: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
         }
 
@@ -3499,6 +3500,7 @@ mod tests {
                 Self {
                     term,
                     stall_older: None,
+                    read_gate: None,
                 }
             }
         }
@@ -3542,7 +3544,21 @@ mod tests {
                 &self,
                 _: Request<rpc::ReadIndexRequest>,
             ) -> Result<Response<rpc::ReadIndexResponse>, Status> {
-                Err(Status::unimplemented("read_index"))
+                let Some(gate) = &self.read_gate else {
+                    return Err(Status::unimplemented("read_index"));
+                };
+                gate.wait().await;
+                gate.wait().await;
+                let mut reply = Response::new(rpc::ReadIndexResponse {
+                    term: self.term,
+                    success: true,
+                    read_index: 1,
+                });
+                reply.metadata_mut().insert(
+                    crate::raft::rpc_client::QUORUM_HEADER,
+                    "v1".parse().unwrap(),
+                );
+                Ok(reply)
             }
             async fn install_snapshot(
                 &self,
@@ -3555,14 +3571,61 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn follower_read_rechecks_term_and_leader_independently() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = ClusterConfig::default();
+            config.nodes.push((2, listener.local_addr().unwrap()));
+            let gate = Arc::new(tokio::sync::Barrier::new(2));
+            let peer = Peer {
+                read_gate: Some(gate.clone()),
+                ..Peer::new(3)
+            };
+            let server = tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(RaftServiceServer::new(peer))
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+            );
+            let (storage, _dir) = create_test_storage();
+            let node = RaftNode::new(config, storage, Arc::new(MockStateMachine));
+            *node.rpc_pool.write().await = Some(Arc::new(RpcClientPool::new(1)));
+            *node.last_applied.write().await = 1;
+
+            for (term, leader, valid) in [(3, Some(2), true), (4, Some(2), false), (3, None, false)]
+            {
+                *node.current_term.write().await = 3;
+                *node.leader_id.write().await = Some(2);
+                let read = node.follower_read_barrier();
+                tokio::pin!(read);
+                // Hold the confirmed reply until the follower's view has changed.
+                tokio::select! {
+                    _ = gate.wait() => {}
+                    result = &mut read => panic!("read ended before ReadIndex arrived: {result:?}"),
+                }
+                *node.current_term.write().await = term;
+                *node.leader_id.write().await = leader;
+                gate.wait().await;
+                let result = read.await;
+                if valid {
+                    result.unwrap();
+                } else {
+                    assert!(
+                        matches!(result, Err(RaftError::NotLeader(None))),
+                        "term {term}, leader {leader:?}: {result:?}"
+                    );
+                }
+            }
+            server.abort();
+        }
+
+        #[tokio::test]
         async fn new_term_releases_a_peer_stalled_in_the_previous_term() {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut config = ClusterConfig::default();
             config.nodes.push((2, listener.local_addr().unwrap()));
             let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
             let peer = Peer {
-                term: 3,
                 stall_older: Some(seen),
+                ..Peer::new(3)
             };
             let server = tokio::spawn(
                 tonic::transport::Server::builder()

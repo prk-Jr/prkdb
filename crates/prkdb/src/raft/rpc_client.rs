@@ -391,18 +391,40 @@ mod tests {
     #[cfg(feature = "chaos")]
     #[tokio::test]
     async fn chaos_partition_rule_refuses_matching_peer() {
+        const CHILD: &str = "PRKDB_TEST_CHAOS_PARTITION_CHILD";
+        const CHECKED: &str = "matching peer refused by chaos partition";
+        if std::env::var_os(CHILD).is_some() {
+            let result = RpcClientPool::new(1).check_chaos(2).await;
+            assert!(
+                matches!(result, Err(RpcError::Rpc(status)) if status.code() == tonic::Code::Unavailable)
+            );
+            println!("{CHECKED}");
+            return;
+        }
+
+        // A process-wide rule would also partition concurrent RPC tests.
         let dir = tempfile::tempdir().expect("chaos rules directory");
         let rules_path = dir.path().join("chaos.json");
         std::fs::write(&rules_path, r#"[{"Partition":{"node1":1,"node2":2}}]"#)
             .expect("write chaos rules");
 
-        // This unit-test binary is the only process that sets this variable.
-        unsafe { std::env::set_var("CHAOS_CONFIG_PATH", &rules_path) };
-        let result = RpcClientPool::new(1).check_chaos(2).await;
-        unsafe { std::env::remove_var("CHAOS_CONFIG_PATH") };
-
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "raft::rpc_client::tests::chaos_partition_rule_refuses_matching_peer",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("CHAOS_CONFIG_PATH", &rules_path)
+            .output()
+            .expect("run isolated chaos test");
+        // A stale exact filter also exits successfully with zero tests.
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            matches!(result, Err(RpcError::Rpc(status)) if status.code() == tonic::Code::Unavailable)
+            output.status.success() && stdout.contains(CHECKED),
+            "isolated chaos test exited with {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }
