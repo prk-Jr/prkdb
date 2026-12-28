@@ -185,6 +185,13 @@ mod tests {
     }
 
     #[test]
+    fn same_version_steps_are_skipped_before_a_forward_step() {
+        let chain = plan_from(steps(&[(1, 1), (1, 2)]), 1).unwrap();
+        let hops: Vec<_> = chain.iter().map(|m| (m.from(), m.to())).collect();
+        assert_eq!(hops, vec![(1, 2)]);
+    }
+
+    #[test]
     fn a_backward_step_is_never_taken() {
         let err = plan_from(steps(&[(1, 1), (1, 0)]), 1)
             .err()
