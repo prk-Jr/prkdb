@@ -3244,16 +3244,19 @@ mod tests {
 
         // Backpressure, not a wall: a write waiting for admission gets in once the writer
         // resumes.
-        let waiting = {
-            let adapter = adapter.clone();
-            tokio::spawn(async move { adapter.put(b"waiting", b"v").await })
-        };
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Drive this exact request while the filler owns all permits. Release
+        // the writer as soon as the request is pending, without a scheduling gap.
+        let waiting = adapter.put(b"waiting", b"v");
+        tokio::pin!(waiting);
+        assert!(
+            futures::poll!(&mut waiting).is_pending(),
+            "the write completed while the filler still held admission"
+        );
+        assert_eq!(adapter.write_path_health().queue_depth, 1);
         drop(stall);
         tokio::time::timeout(Duration::from_secs(20), waiting)
             .await
             .expect("the waiting write must resolve once the writer resumes")
-            .expect("the task must not panic")
             .expect("the waiting write must be admitted and land");
         assert_eq!(adapter.get(b"waiting").await.unwrap(), Some(b"v".to_vec()));
 
