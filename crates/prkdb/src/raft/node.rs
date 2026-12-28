@@ -2490,6 +2490,29 @@ mod tests {
         *leader.state.write().await = RaftState::Leader;
         *follower.rpc_pool.write().await = Some(Arc::new(RpcClientPool::new(2)));
         *follower.last_applied.write().await = 1;
+        // A stale request receives the current term with index zero. It
+        // must never carry the marker reserved for a confirmed quorum.
+        let mut client = crate::raft::rpc::raft_service_client::RaftServiceClient::connect(
+            format!("http://{}", nodes[0].1),
+        )
+        .await
+        .unwrap();
+        let mut stale = tonic::Request::new(crate::raft::rpc::ReadIndexRequest {
+            term: 2,
+            leader_id: 1,
+            uuid: String::new(),
+        });
+        stale
+            .metadata_mut()
+            .insert("x-prkdb-partition-id", "1".parse().unwrap());
+        let refusal = client.read_index(stale).await.unwrap();
+        assert_eq!(refusal.get_ref().term, 3);
+        assert!(!refusal.get_ref().success);
+        assert_eq!(refusal.get_ref().read_index, 0);
+        assert!(refusal
+            .metadata()
+            .get(crate::raft::rpc_client::QUORUM_HEADER)
+            .is_none());
         // Leader has no outbound pool, so it cannot yet confirm its quorum.
         assert!(follower.follower_read_barrier().await.is_err());
         *leader.rpc_pool.write().await = Some(Arc::new(RpcClientPool::new(1)));

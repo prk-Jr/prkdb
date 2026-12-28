@@ -1698,6 +1698,21 @@ impl PrkDb {
 }
 
 #[cfg(test)]
+#[tokio::test]
+async fn standalone_follower_read_returns_the_stored_value() {
+    let db = PrkDb::builder()
+        .with_storage(crate::InMemoryAdapter::new())
+        .build()
+        .unwrap();
+    assert_eq!(db.get_follower_read(b"k").await.unwrap(), None);
+    db.put(b"k", b"committed").await.unwrap();
+    assert_eq!(
+        db.get_follower_read(b"k").await.unwrap().as_deref(),
+        Some(b"committed".as_slice())
+    );
+}
+
+#[cfg(test)]
 mod replication_time_tests {
     use super::*;
 
