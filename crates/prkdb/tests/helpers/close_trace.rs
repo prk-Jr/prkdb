@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 pub struct CloseTrace(Arc<Mutex<Vec<Span>>>);
 
 struct Span {
+    #[cfg(feature = "chaos")]
+    thread: std::thread::ThreadId,
+    timeline_only: bool,
     operation: &'static str,
     start: Instant,
     end: Instant,
@@ -18,15 +21,19 @@ struct Span {
 }
 
 impl CloseTrace {
-    fn record(
+    fn record<T>(
         &self,
         operation: &'static str,
-        f: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<()> {
+        f: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
         let start = Instant::now();
         let result = f();
         let end = Instant::now();
         self.0.lock().unwrap().push(Span {
+            #[cfg(feature = "chaos")]
+            thread: std::thread::current().id(),
+            // Keep the original barrier report independent of diagnostic detail.
+            timeline_only: matches!(operation, "state create" | "state write"),
             operation,
             start,
             end,
@@ -42,7 +49,7 @@ impl CloseTrace {
             .iter()
             // A periodic sync already in progress at drop cannot attest
             // to the final barrier issued by the close request.
-            .filter(|span| span.start >= since)
+            .filter(|span| !span.timeline_only && span.start >= since)
             .map(|s| {
                 (
                     s.operation,
@@ -52,6 +59,31 @@ impl CloseTrace {
                 )
             })
             .collect()
+    }
+
+    #[cfg(feature = "chaos")]
+    pub fn timeline(&self, since: Instant, returned: Instant) -> Vec<Step> {
+        let mut steps: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.start >= since && s.end <= returned)
+            .map(|s| Step {
+                label: s.operation,
+                thread: s.thread,
+                offset: s.start.duration_since(since),
+                elapsed: s.end.duration_since(s.start),
+            })
+            .collect();
+        steps.push(Step {
+            label: "drop returned",
+            thread: std::thread::current().id(),
+            offset: returned.duration_since(since),
+            elapsed: Duration::ZERO,
+        });
+        steps.sort_by_key(|s| s.offset);
+        steps
     }
 
     fn wrap(&self, path: &Path, file: Arc<dyn VfsFile>) -> Arc<dyn VfsFile> {
@@ -78,6 +110,12 @@ struct TimedFile {
 
 impl VfsFile for TimedFile {
     fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        #[cfg(feature = "chaos")]
+        if self.operation == "state sync" {
+            return self
+                .trace
+                .record("state write", || self.file.write_at(offset, buf));
+        }
         self.file.write_at(offset, buf)
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -94,7 +132,33 @@ impl VfsFile for TimedFile {
     }
 }
 
+#[cfg(feature = "chaos")]
+struct TracedLock(Option<Box<dyn LockGuard>>, CloseTrace);
+#[cfg(feature = "chaos")]
+impl LockGuard for TracedLock {}
+#[cfg(feature = "chaos")]
+impl Drop for TracedLock {
+    fn drop(&mut self) {
+        self.1.shutdown_event("unlock started");
+        drop(self.0.take());
+        self.1.shutdown_event("unlock completed");
+    }
+}
+
 impl Vfs for CloseTrace {
+    #[cfg(feature = "chaos")]
+    fn shutdown_event(&self, label: &'static str) {
+        let now = Instant::now();
+        self.0.lock().unwrap().push(Span {
+            operation: label,
+            thread: std::thread::current().id(),
+            start: now,
+            end: now,
+            ok: true,
+            timeline_only: true,
+        });
+    }
+
     fn directory_identity(&self, p: &Path) -> io::Result<PathBuf> {
         StdVfs.directory_identity(p)
     }
@@ -102,6 +166,10 @@ impl Vfs for CloseTrace {
         Ok(self.wrap(p, StdVfs.open(p, m)?))
     }
     fn create(&self, p: &Path) -> io::Result<Arc<dyn VfsFile>> {
+        #[cfg(feature = "chaos")]
+        if p.ends_with(LOG_STATE_TMP_FILE) {
+            return Ok(self.wrap(p, self.record("state create", || StdVfs.create(p))?));
+        }
         Ok(self.wrap(p, StdVfs.create(p)?))
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -131,6 +199,181 @@ impl Vfs for CloseTrace {
         self.record("directory sync", || StdVfs.sync_dir(p))
     }
     fn lock_exclusive(&self, p: &Path) -> io::Result<Box<dyn LockGuard>> {
+        #[cfg(feature = "chaos")]
+        return Ok(Box::new(TracedLock(
+            Some(StdVfs.lock_exclusive(p)?),
+            self.clone(),
+        )));
+        #[cfg(not(feature = "chaos"))]
         StdVfs.lock_exclusive(p)
+    }
+}
+
+#[cfg(feature = "chaos")]
+pub use timeline::{validate, Step};
+#[cfg(feature = "chaos")]
+mod timeline {
+    use super::*;
+    #[derive(Debug, Clone)]
+    pub struct Step {
+        pub(super) label: &'static str,
+        pub(super) thread: std::thread::ThreadId,
+        pub(super) offset: Duration,
+        pub(super) elapsed: Duration,
+    }
+
+    // A receiver can resume before the sender returns from send. Do not assume
+    // a total order between the two threads after the send begins.
+    const CALLER: &[&str] = &[
+        "last handle",
+        "pass released",
+        "enqueue close",
+        "reply received",
+        "join started",
+        "writer joined",
+        "unlock started",
+        "unlock completed",
+        "drop returned",
+    ];
+    const WRITER: &[&str] = &[
+        "dequeue close",
+        "drain complete",
+        "reply sending",
+        "reply sent",
+        "writer exiting",
+    ];
+
+    pub fn validate(steps: &[Step]) -> Result<(), &'static str> {
+        let unique = |label: &'static str| {
+            let mut matches = steps.iter().filter(|s| s.label == label);
+            let step = matches.next().ok_or(label)?;
+            if matches.next().is_some() {
+                return Err(label);
+            }
+            Ok(step)
+        };
+        let caller = unique("last handle")?.thread;
+        let writer = unique("dequeue close")?.thread;
+        if caller == writer {
+            return Err("writer identity");
+        }
+        for (labels, id) in [(CALLER, caller), (WRITER, writer)] {
+            let mut previous = Duration::ZERO;
+            for label in labels {
+                let step = unique(label)?;
+                if step.thread != id || step.offset < previous {
+                    return Err(label);
+                }
+                previous = step.offset;
+            }
+        }
+        for (before, after) in [
+            ("enqueue close", "dequeue close"),
+            ("reply sending", "reply received"),
+            ("writer exiting", "writer joined"),
+        ] {
+            if unique(before)?.offset > unique(after)?.offset {
+                return Err(after);
+            }
+        }
+        // Count only the writer's final sync sequence, excluding periodic I/O.
+        let mut end = unique("drain complete")?.offset;
+        let send = unique("reply sending")?.offset;
+        for label in [
+            "WAL sync",
+            "state create",
+            "state write",
+            "state sync",
+            "state rename",
+            "directory sync",
+        ] {
+            let step = steps
+                .iter()
+                .find(|s| s.label == label && s.thread == writer && s.offset >= end)
+                .ok_or(label)?;
+            end = step.offset + step.elapsed;
+            if end > send {
+                return Err(label);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_trace_checks_causal_edges_without_requiring_a_send_return_first() {
+        let caller = std::thread::current().id();
+        let writer = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap();
+        let labels = [
+            "last handle",
+            "pass released",
+            "enqueue close",
+            "dequeue close",
+            "drain complete",
+            "WAL sync",
+            "state create",
+            "state write",
+            "state sync",
+            "state rename",
+            "directory sync",
+            "reply sending",
+            "reply received",
+            "join started",
+            "reply sent",
+            "writer exiting",
+            "writer joined",
+            "unlock started",
+            "unlock completed",
+            "drop returned",
+        ];
+        let steps: Vec<_> = labels
+            .into_iter()
+            .enumerate()
+            .map(|(i, label)| Step {
+                label,
+                thread: if CALLER.contains(&label) {
+                    caller
+                } else {
+                    writer
+                },
+                offset: Duration::from_millis(i as u64),
+                elapsed: Duration::ZERO,
+            })
+            .collect();
+        validate(&steps).unwrap();
+        for i in 0..steps.len() {
+            let mut incomplete = steps.clone();
+            incomplete.remove(i);
+            assert!(validate(&incomplete).is_err(), "missing {}", steps[i].label);
+            let mut wrong = steps.clone();
+            wrong[i].thread = if wrong[i].thread == caller {
+                writer
+            } else {
+                caller
+            };
+            assert!(validate(&wrong).is_err(), "wrong thread {}", steps[i].label);
+        }
+        let mut incorrect = steps.clone();
+        incorrect
+            .iter_mut()
+            .find(|s| s.label == "directory sync")
+            .unwrap()
+            .elapsed = Duration::from_millis(2);
+        assert!(validate(&incorrect).is_err());
+        let mut early = steps.clone();
+        early
+            .iter_mut()
+            .find(|s| s.label == "writer joined")
+            .unwrap()
+            .offset = steps
+            .iter()
+            .find(|s| s.label == "reply sent")
+            .unwrap()
+            .offset;
+        assert!(validate(&early).is_err());
+        let mut duplicate = steps.clone();
+        duplicate.push(steps[3].clone());
+        assert!(validate(&duplicate).is_err());
     }
 }

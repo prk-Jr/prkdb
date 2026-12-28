@@ -826,9 +826,14 @@ async fn dropping_the_adapter_stops_a_background_run_and_frees_the_directory() {
     }
     let started = Instant::now();
     drop(db);
-    let dropped_in = started.elapsed();
-    let db = WalStorageAdapter::new_with_config(config()).expect("reopen right after the drop");
+    let returned = Instant::now();
+    let dropped_in = returned.duration_since(started);
+    let reopened = WalStorageAdapter::new_with_config(config());
     let spans = trace.report(started);
+    #[cfg(feature = "chaos")]
+    let timeline = trace.timeline(started, returned);
+    #[cfg(feature = "chaos")]
+    println!("Shutdown timeline {timeline:?}");
     println!("drop during a background run returned in {dropped_in:?}, I/O (operation, offset, duration, success) {spans:?}");
     assert!(dropped_in < Duration::from_millis(200), "{dropped_in:?}");
     // The clean-close marker must follow the active segment sync. The
@@ -844,6 +849,9 @@ async fn dropping_the_adapter_stops_a_background_run_and_frees_the_directory() {
         barriers.ends_with(&["WAL sync", "state sync", "state rename", "directory sync"]),
         "{spans:?}"
     );
+    #[cfg(feature = "chaos")]
+    close_trace::validate(&timeline).expect("incomplete shutdown trace");
+    let db = reopened.expect("reopen right after the drop");
     assert!(!rewriting(), "the unfinished rewrite was removed");
     assert_eq!(contents(&db).await, expected);
 }

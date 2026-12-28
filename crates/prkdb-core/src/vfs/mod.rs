@@ -36,6 +36,10 @@ pub trait VfsFile: Send + Sync {
 }
 
 pub trait Vfs: Send + Sync {
+    #[cfg(feature = "shutdown-trace")]
+    /// Diagnostic build only. No production path should depend on this hook.
+    fn shutdown_event(&self, _label: &'static str) {}
+
     /// Directory identity for disjoint backup paths. The default models an
     /// alias-free virtual namespace. Filesystems with aliases must resolve
     /// existing ancestors, including a relative working directory.

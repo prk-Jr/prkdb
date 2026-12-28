@@ -484,15 +484,22 @@ struct GateState {
 
 /// Dropped with the last handle a caller holds: stops the background task and waits for
 /// a pass in progress to drop its reference (a run stops within a frame of noticing).
-struct HandleGuard(Arc<BackgroundGate>);
+struct HandleGuard(Arc<BackgroundGate>, #[cfg(feature = "chaos")] Arc<dyn Vfs>);
 
 impl Drop for HandleGuard {
     fn drop(&mut self) {
+        #[cfg(feature = "chaos")]
+        self.1.shutdown_event("last handle");
         let mut state = self.0.state.lock();
         state.closing = true;
         self.0.closing.store(true, Ordering::Release);
         while state.running {
             self.0.idle.wait(&mut state);
+        }
+        #[cfg(feature = "chaos")]
+        {
+            drop(state);
+            self.1.shutdown_event("pass released");
         }
     }
 }
@@ -848,7 +855,11 @@ impl WalStorageAdapter {
         };
         let gate = Arc::new(BackgroundGate::default());
         let adapter = Self {
-            _guard: Some(Arc::new(HandleGuard(gate.clone()))),
+            _guard: Some(Arc::new(HandleGuard(
+                gate.clone(),
+                #[cfg(feature = "chaos")]
+                inner.vfs.clone(),
+            ))),
             inner: Arc::new(inner),
         };
         adapter.spawn_background_compaction(gate);

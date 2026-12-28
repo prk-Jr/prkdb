@@ -717,6 +717,8 @@ impl Wal {
         let writer = std::thread::Builder::new()
             .name("prkdb-wal-writer".to_string())
             .spawn(move || {
+                #[cfg(feature = "shutdown-trace")]
+                let trace = writer_vfs.clone();
                 writer_thread(
                     writer_shared,
                     rx,
@@ -725,6 +727,8 @@ impl Wal {
                     writer_dir,
                     writer_vfs,
                 );
+                #[cfg(feature = "shutdown-trace")]
+                trace.shutdown_event("writer exiting");
             })
             .map_err(WalError::Io)?;
 
@@ -1504,15 +1508,23 @@ impl Wal {
         let mut result = Ok(());
         if let Some(sender) = self.sender.take() {
             let (tx, rx) = oneshot::channel();
+            #[cfg(feature = "shutdown-trace")]
+            self.shared.vfs.shutdown_event("enqueue close");
             if sender.send(Request::Close { reply: tx }).is_ok() {
                 result = block_on_unbudgeted(rx).unwrap_or(Err(WalError::Closed));
+                #[cfg(feature = "shutdown-trace")]
+                self.shared.vfs.shutdown_event("reply received");
             }
             drop(sender);
         }
         if let Some(handle) = self.writer.take() {
+            #[cfg(feature = "shutdown-trace")]
+            self.shared.vfs.shutdown_event("join started");
             if handle.join().is_err() {
                 tracing::warn!("WAL writer thread panicked during shutdown");
             }
+            #[cfg(feature = "shutdown-trace")]
+            self.shared.vfs.shutdown_event("writer joined");
         }
         result
     }
@@ -1706,6 +1718,8 @@ fn writer_body(
 
         match req {
             Request::Close { reply } => {
+                #[cfg(feature = "shutdown-trace")]
+                vfs.shutdown_event("dequeue close");
                 // Drain and commit whatever is already queued before the final sync, so a
                 // caller that enqueues writes and then calls `close()` doesn't lose them.
                 let mut drained = Vec::new();
@@ -1811,6 +1825,8 @@ fn writer_body(
                     drain_after_poison(shared, rx);
                     return;
                 }
+                #[cfg(feature = "shutdown-trace")]
+                vfs.shutdown_event("drain complete");
                 // Only a synced Fast session may clear its dirty marker.
                 // Sync even an idle handle so a stale pre-crash writer cannot
                 // publish a close against a subsequent incarnation.
@@ -1836,11 +1852,15 @@ fn writer_body(
                         .store(last_written_lsn, Ordering::Release);
                 }
                 *shared.health.write().expect("health lock poisoned") = InternalHealth::Closed;
+                #[cfg(feature = "shutdown-trace")]
+                vfs.shutdown_event("reply sending");
                 #[allow(
                     clippy::let_underscore_must_use,
                     reason = "The caller may have cancelled its reply receiver"
                 )]
                 let _ = reply.send(final_result);
+                #[cfg(feature = "shutdown-trace")]
+                vfs.shutdown_event("reply sent");
                 // Answer anything that raced in after Close but before the sender was
                 // dropped, so nothing is silently lost.
                 while let Ok(more) = rx.try_recv() {

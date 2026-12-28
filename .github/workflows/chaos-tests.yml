@@ -155,6 +155,9 @@ jobs:
       - name: Run In-Process Cluster Harness Tests
         run: cargo test --features chaos --test in_process_cluster -- --nocapture
 
+      - name: Run Compaction and Shutdown Tests
+        run: cargo test --features chaos --test compaction_test -- --nocapture
+
       - name: Cleanup
         if: always()
         run: |
