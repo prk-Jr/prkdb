@@ -31,7 +31,7 @@ A close may also have to wait for work whose size varies:
 
 - **A release record being written.** At most 16 MiB, unless one segment needs more.
 - **The unlinks of a release.**
-- **Unused rewrites.** At most eight files, down from 64. In one loaded run on macOS, 18 unlinks took 259 ms and failed the 200 ms limit on a stopped compaction (STO-36). Eight can still be slow on a busy file system.
+- **Unused rewrites.** At most eight files, down from 64. In one loaded run on macOS, 18 unlinks took 259 ms and failed the 200 ms limit on a stopped compaction (STO-37). Eight can still be slow on a busy file system.
 - **A fresh checkpoint that a finishing run has started.** It copies the index, so it grows with the number of keys. This is the largest remaining delay that is not a required sync.
 
 ### Preparing the state file early is rejected

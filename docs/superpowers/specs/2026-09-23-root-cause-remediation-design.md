@@ -117,7 +117,7 @@ Sources: **A** = 2026-09-23 correctness audit (A#n), **R** = 2026-09-07 senior r
 | STO-33 | MED | A process killed between the `LOG_STATE` rename and its directory sync left a log start that was not durable. The next open unlinked the released segments first, so a power cut could keep the unlinks and lose the log start, and the log was then refused. Sync the directory before the first unlink. | core `wal/log.rs:202` at c1af808 | Recorded the order of syncs and unlinks on reopen. | 2 |
 | STO-34 | MED | Compaction wrote, synced and renamed an empty copy of every fully dead leading segment, then deleted it. It now makes a record of the released range durable, in parts of at most 16 MiB, and removes the segments as they are. Recovery accepts a live released segment only if a valid record covers it. No existing file format changes. | `storage/compaction.rs:679` at 88ab77f | Counted the syncs. Failed and cut power at every file system operation in both modes. Effect on the Linux p99 failure unproven. | 2 |
 | STO-35 | LOW | A compaction told to stop could still sync the floor, the checkpoint removal and a release record before it noticed, all while the closing adapter waited. Poll between them. | `storage/compaction.rs:658` at 884576e | Listed the operations after a stop at each step: up to 5 syncs, now none before the log start moves. A stop at any moment finishes only the step in progress: at most 3 more syncs. | 2 |
-| STO-36 | LOW | A stopped compaction unlinked every rewrite it had not renamed, up to 63, while the closing adapter waited. A batch now holds 8 rewrites, not 64. | `storage/compaction.rs:215` at 6c3a4b6 | In a loaded local run, 18 unlinks took 259 ms. Counted the unlinks after a stop: 28 before, now 7. | 2 |
+| STO-37 | LOW | A stopped compaction unlinked every rewrite it had not renamed, up to 63, while the closing adapter waited. A batch now holds 8 rewrites, not 64. | `storage/compaction.rs:215` at 6c3a4b6 | In a loaded local run, 18 unlinks took 259 ms. Counted the unlinks after a stop: 28 before, now 7. | 2 |
 
 ### 3.2 Keys, indexes, partitioning (KEY)
 
@@ -566,7 +566,7 @@ No unrelated refactoring.
 
 | Rev | Date | Change |
 |---|---|---|
-| 49 | 2026-12-29 | STO-32 fixed. Added STO-34 (dead segments released without a rewrite), STO-35 (a stopped compaction starts no new step) and STO-36 (fewer unused rewrites to unlink). |
+| 49 | 2026-12-29 | STO-32 fixed. Added STO-34 (dead segments released without a rewrite), STO-35 (a stopped compaction starts no new step) and STO-37 (fewer unused rewrites to unlink). |
 | 48 | 2026-12-29 | Added STO-33 for recovery unlinking before the log start is durable. |
 | 47 | 2026-12-29 | Added STO-30 (Fast replies waited for the catch-up sync), STO-31 (stall times on the system clock) and STO-32 (log state reads wait for syncs, open). |
 | 46 | 2026-12-29 | Added STO-29 for the directory sync per released segment. |

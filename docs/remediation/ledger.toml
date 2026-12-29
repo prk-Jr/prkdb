@@ -1466,7 +1466,7 @@ changes = [
 ]
 
 [[finding]]
-id = "STO-36"
+id = "STO-37"
 title = "A stopped compaction unlinks up to 63 unused rewrites while the closing adapter waits"
 area = "storage"
 severity = "low"
