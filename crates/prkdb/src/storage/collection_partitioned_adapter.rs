@@ -1,6 +1,6 @@
 use super::wal_adapter::WalStorageAdapter;
 use crate::catalog::Catalog;
-use crate::keys::{collection_prefix, decode_key, encode_key};
+use crate::keys::{collection_prefix, decode_key, encode_key, CollectionId};
 use dashmap::DashMap;
 use prkdb_core::wal::WalConfig;
 use prkdb_metrics::storage::StorageMetrics;
@@ -36,7 +36,10 @@ use tracing::{info, instrument};
 /// persisted name, `^[a-z][a-z0-9_]{0,63}$`) and build the stored key from it in the
 /// empty namespace, the same key an `IndexedStorage` over this adapter writes for that
 /// collection. They exist so callers can name a collection and get per-collection
-/// metrics.
+/// metrics. The routing writes refuse (`Validation`) a collection `IndexedStorage` manages,
+/// whose indexes and unique constraints they would bypass; reads of it are allowed. The
+/// trait methods do not look at keys, so they must not be used to write such a
+/// collection's records.
 ///
 /// # Performance
 ///
@@ -119,13 +122,41 @@ impl CollectionPartitionedAdapter {
         })
     }
 
-    /// The stored key of `key` in `collection`: the key codec over the empty namespace and
-    /// the collection's catalog id, allocated on first use (so this is for writes).
-    async fn collection_key(&self, collection: &str, key: &[u8]) -> Result<Vec<u8>, StorageError> {
-        encode_key(&[], self.catalog.id_for_name(collection).await?, key)
+    /// The id to write `collection` with, allocated on first use.
+    async fn writable(&self, collection: &str) -> Result<CollectionId, StorageError> {
+        self.catalog
+            .id_for_name_with(collection, crate::catalog::ValueEncoding::Unspecified)
+            .await
     }
 
-    /// As `collection_key` for reads: `None` if `collection` was never written.
+    /// Runs a by-name `write` of `ops` operations to collection `coll`, unless
+    /// `IndexedStorage` manages it: the write would bypass its indexes and unique
+    /// constraints (KEY-02).
+    async fn unless_indexed<F>(
+        &self,
+        coll: CollectionId,
+        collection: &str,
+        ops: usize,
+        write: F,
+    ) -> Result<(), StorageError>
+    where
+        F: std::future::Future<Output = Result<(), StorageError>>,
+    {
+        let admitted = self
+            .catalog
+            .admit(
+                coll,
+                collection,
+                "CollectionPartitionedAdapter's by-name API",
+            )
+            .await?;
+        let written = write.await;
+        admitted.finish(written.as_ref().err(), ops);
+        written
+    }
+
+    /// The stored key of `key` in `collection` (the key codec over the empty namespace and
+    /// the collection's catalog id): `None` if `collection` was never written.
     async fn existing_key(
         &self,
         collection: &str,
@@ -216,8 +247,10 @@ impl CollectionPartitionedAdapter {
     ) -> Result<(), StorageError> {
         self.metrics.total_writes.fetch_add(1, Ordering::Relaxed);
         self.note_collection(collection);
-        let full = self.collection_key(collection, key).await?;
-        self.inner.put(&full, value).await?;
+        let coll = self.writable(collection).await?;
+        let full = encode_key(&[], coll, key)?;
+        self.unless_indexed(coll, collection, 1, self.inner.put(&full, value))
+            .await?;
         self.track_size(collection, value.len() as u64);
         Ok(())
     }
@@ -229,10 +262,12 @@ impl CollectionPartitionedAdapter {
         key: &[u8],
     ) -> Result<(), StorageError> {
         self.note_collection(collection);
-        match self.existing_key(collection, key).await? {
-            Some(full) => self.inner.delete(&full).await,
-            None => Ok(()),
-        }
+        let Some(coll) = self.catalog.lookup(collection).await? else {
+            return Ok(());
+        };
+        let full = encode_key(&[], coll, key)?;
+        self.unless_indexed(coll, collection, 1, self.inner.delete(&full))
+            .await
     }
 
     /// Batch put to a specific collection: one inner `put_batch`, so one frame.
@@ -246,12 +281,14 @@ impl CollectionPartitionedAdapter {
             .fetch_add(entries.len() as u64, Ordering::Relaxed);
         self.note_collection(collection);
         let bytes: u64 = entries.iter().map(|(_, v)| v.len() as u64).sum();
-        let coll = self.catalog.id_for_name(collection).await?;
+        let coll = self.writable(collection).await?;
         let entries = entries
             .into_iter()
             .map(|(key, value)| Ok((encode_key(&[], coll, &key)?, value)))
             .collect::<Result<Vec<_>, StorageError>>()?;
-        self.inner.put_batch(entries).await?;
+        let ops = entries.len();
+        self.unless_indexed(coll, collection, ops, self.inner.put_batch(entries))
+            .await?;
         self.track_size(collection, bytes);
         Ok(())
     }
@@ -1502,8 +1539,8 @@ mod forwarding_tests {
     async fn checked_collection_feed_filters_records_but_advances_to_the_shared_tail() {
         let dir = tempfile::tempdir().unwrap();
         let db = adapter(dir.path());
-        let a = db.collection_key("left", b"k").await.unwrap();
-        let b = db.collection_key("right", b"k").await.unwrap();
+        let a = encode_key(&[], db.writable("left").await.unwrap(), b"k").unwrap();
+        let b = encode_key(&[], db.writable("right").await.unwrap(), b"k").unwrap();
         let (_, start) = db
             .get_changes_checked(ChangeCursor::default())
             .await

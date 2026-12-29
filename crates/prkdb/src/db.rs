@@ -264,7 +264,25 @@ impl PrkDb {
         Ok(())
     }
 
-    /// Put a key-value pair into the database
+    async fn admit_raw(
+        &self,
+        key: &[u8],
+    ) -> Result<Option<crate::index_maintenance::Registered<dyn StorageAdapter>>, Error> {
+        crate::catalog::Catalog::admit_raw(
+            &self.storage,
+            std::iter::once(key),
+            "a raw write (PrkDb::put, PrkDb::delete)",
+        )
+        .await
+        .map_err(Error::Storage)
+    }
+
+    /// Put a key-value pair into the database.
+    ///
+    /// On a single node, a key that belongs to a collection managed by `IndexedStorage`, or
+    /// to the collection catalog, is refused (`Validation`) before anything is written: it
+    /// would bypass the collection's indexes and unique constraints. Every other key is
+    /// stored as given. [`Self::storage`] writes below that check, for restoring a backup.
     pub async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), Error> {
         if let Some(pm) = &self.partition_manager {
             // Distributed write with Multi-Raft partitioning
@@ -288,13 +306,19 @@ impl PrkDb {
 
             handle.wait_commit().await.map_err(raft_error_to_error)?;
         } else {
-            // Local write (legacy/single-node)
-            self.storage.put(key, value).await?;
+            // Local write (legacy/single-node). (On multi-raft the partitions' storages hold
+            // the data, and `IndexedStorage` works over none of them.)
+            let admitted = self.admit_raw(key).await?;
+            let written = self.storage.put(key, value).await;
+            if let Some(admitted) = admitted {
+                admitted.finish(written.as_ref().err(), 1);
+            }
+            written?;
         }
         Ok(())
     }
 
-    /// Delete a key from the database
+    /// Delete a key from the database. Refuses the keys [`Self::put`] refuses.
     pub async fn delete(&self, key: &[u8]) -> Result<(), Error> {
         if let Some(pm) = &self.partition_manager {
             // Distributed delete with Multi-Raft partitioning
@@ -316,7 +340,12 @@ impl PrkDb {
             handle.wait_commit().await.map_err(raft_error_to_error)?;
         } else {
             // Local delete
-            self.storage.delete(key).await?;
+            let admitted = self.admit_raw(key).await?;
+            let deleted = self.storage.delete(key).await;
+            if let Some(admitted) = admitted {
+                admitted.finish(deleted.as_ref().err(), 1);
+            }
+            deleted?;
         }
         Ok(())
     }
@@ -738,7 +767,7 @@ impl PrkDb {
     /// manages the collection (the write would bypass its secondary indexes and unique
     /// constraints, KEY-02) or, for a put, if a `CollectionHandle` type owns it (bincode).
     /// Ordered against `IndexedStorage`'s index rebuilds
-    /// ([`crate::index_maintenance::unindexed_write`]).
+    /// ([`crate::index_maintenance::admit_unindexed`]).
     async fn unindexed_collection_write(
         &self,
         name: &str,
@@ -748,46 +777,33 @@ impl PrkDb {
         let Some(coll) = self.catalog.lookup(name).await.map_err(Error::Storage)? else {
             return Ok(());
         };
-        let registry = crate::index_maintenance::registry_for(
-            self.storage.allocation_lock(),
-            self.namespace.as_deref().unwrap_or_default(),
-        );
-        let refuse = async {
-            if self.catalog.is_indexed(name).await? {
-                return Err(StorageError::Validation(format!(
-                    "collection {name} is managed by IndexedStorage, which maintains its \
-                     secondary indexes and #[index(unique)] constraints; the name-based API \
-                     (HTTP, CLI) would bypass them. Write it through IndexedStorage (reads \
-                     through the name-based API are allowed)"
-                )));
+        // The name API writes JSON; a collection a `CollectionHandle` type owns stores
+        // bincode, which that type could not read back. Refuse rather than corrupt it.
+        if is_put {
+            let record = self.catalog.recorded(name).await.map_err(Error::Storage)?;
+            if let Some(record) =
+                record.filter(|r| r.encoding == crate::catalog::ValueEncoding::Bincode)
+            {
+                return Err(Error::Storage(StorageError::Validation(format!(
+                    "collection {name} belongs to type {} through CollectionHandle, which \
+                     stores bincode values; the name-based API (HTTP, CLI) writes JSON. Write \
+                     it through CollectionHandle, or keep collections shared with HTTP/CLI on \
+                     IndexedStorage (JSON)",
+                    record.type_name
+                ))));
             }
-            // The name API writes JSON; a collection a `CollectionHandle` type owns stores
-            // bincode, which that type could not read back. Refuse rather than corrupt it.
-            if is_put {
-                if let Some(record) = self.catalog.recorded(name).await? {
-                    if record.encoding == crate::catalog::ValueEncoding::Bincode {
-                        return Err(StorageError::Validation(format!(
-                            "collection {name} belongs to type {} through CollectionHandle, \
-                             which stores bincode values; the name-based API (HTTP, CLI) \
-                             writes JSON. Write it through CollectionHandle, or keep \
-                             collections shared with HTTP/CLI on IndexedStorage (JSON)",
-                            record.type_name
-                        )));
-                    }
-                }
-            }
-            Ok(())
+        }
+        let admitted = self
+            .catalog
+            .admit(coll, name, "the name-based API (HTTP, CLI)")
+            .await
+            .map_err(Error::Storage)?;
+        let written = match self.storage.submit_batch(vec![op]).await {
+            Ok(ack) => ack.await,
+            Err(e) => Err(e),
         };
-        crate::index_maintenance::unindexed_write(
-            self.storage.clone(),
-            &registry,
-            coll,
-            name,
-            vec![op],
-            refuse,
-        )
-        .await
-        .map_err(Error::Storage)
+        admitted.finish(written.as_ref().err(), 1);
+        written.map_err(Error::Storage)
     }
 
     /// Deletes record `id` of collection `name`; a collection never written has nothing to

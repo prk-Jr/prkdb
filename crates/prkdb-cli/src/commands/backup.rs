@@ -271,7 +271,11 @@ pub async fn handle_restore(args: RestoreArgs) -> anyhow::Result<()> {
     // 5. Replay entries
     let mut count = 0;
     while let Some((key, val)) = reader.next_entry().map_err(|e| anyhow::anyhow!(e))? {
-        db.put(&key, &val)
+        // Below the check `PrkDb::put` makes: an archive holds every key as stored, including
+        // the collection catalog and collections `IndexedStorage` manages. The new database
+        // has no indexes loaded that these writes could bypass.
+        db.storage()
+            .put(&key, &val)
             .await
             .map_err(|e| anyhow::anyhow!("Restore put failed: {}", e))?;
         count += 1;

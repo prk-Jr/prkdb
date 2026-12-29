@@ -1139,7 +1139,7 @@ pub(crate) struct CollectionIndex {
     unique: OnceLock<Box<[&'static str]>>,
     /// Every indexed field, set by the first load.
     fields: OnceLock<Box<[&'static str]>>,
-    /// Name-API writes ([`unindexed_write`]) not yet finished, including failed ones whose
+    /// Writes past the indexes ([`admit_unindexed`]) not yet finished, including failed ones whose
     /// outcome a storage barrier has not settled yet. [`commit`]'s writes are counted per
     /// key shard ([`KeyShard::in_flight`]).
     in_flight: AtomicUsize,
@@ -2029,8 +2029,7 @@ where
 /// empty and need no scan, which would walk every key in the database.
 ///
 /// The allocation itself is the mark, so the name-based record API never wrote to it, and
-/// a typed write needs the indexes loaded. (`CollectionPartitionedAdapter`'s own by-name
-/// writers check no mark and bypass the indexes at any time.) If they are, another handle got here first and
+/// a typed write needs the indexes loaded. If they are, another handle got here first and
 /// they are left alone. `write` keeps its scan and this from overlapping.
 pub(crate) async fn adopt_new(
     index: &CollectionIndex,
@@ -2089,56 +2088,52 @@ async fn healthy_wait_all<F: std::future::Future>(
     }
 }
 
-/// A write to collection `coll` that does not go through `IndexedStorage` (the name-based
-/// record API). Under the collection's `write` mutex it runs `refuse` (which fails if the
-/// catalog marks the collection as managed by `IndexedStorage`) and counts the write as in
-/// flight, so an `IndexedStorage` that loads the collection's indexes afterwards rebuilds
-/// them only once the write settled. The write runs in a task of its own (cancel-safe);
-/// the mutex is released before it is submitted.
-pub(crate) async fn unindexed_write<S, F>(
+/// Admits one write to `collections` (sorted, distinct) that does not go through
+/// `IndexedStorage`: the name-based APIs, `CollectionHandle`, and raw keys that belong to a
+/// collection. Under each collection's `write` mutex it checks that `is_indexed` is false
+/// (else refuses, naming `api`; nothing was written) and counts the write as in flight, so
+/// an `IndexedStorage` that adopts the collection or loads its indexes afterwards does so
+/// only once the write has settled, and sees it.
+///
+/// The caller writes and then calls [`Registered::finish`]. If it is cancelled in between,
+/// dropping the result settles the write.
+pub(crate) async fn admit_unindexed<S, F>(
     storage: Arc<S>,
-    registry: &IndexRegistry,
-    coll: CollectionId,
-    name: &str,
-    ops: Vec<WriteOp>,
-    refuse: F,
-) -> Result<(), StorageError>
+    collections: PerGroup<Arc<CollectionIndex>>,
+    api: &str,
+    is_indexed: impl Fn(Arc<str>) -> F,
+) -> Result<Registered<S>, StorageError>
 where
     S: StorageAdapter + ?Sized,
-    F: std::future::Future<Output = Result<(), StorageError>>,
+    F: std::future::Future<Output = Result<bool, StorageError>>,
 {
-    let index = registry.collection(coll, name);
-    let guard = index.healthy_wait(index.write.clone().lock_owned()).await?;
-    index.healthy_wait(refuse).await??;
-    index.in_flight.fetch_add(1, Ordering::SeqCst);
-    drop(guard);
-    let count = ops.len();
-    let registered = Registered {
-        storage,
-        writes: RegisteredWrites::Named(index),
-    };
-    StartedTail::start(async move {
-        let acked = match registered.storage.submit_batch(ops).await {
-            Ok(ack) => ack.await,
-            Err(e) => Err(e),
-        };
-        match &acked {
-            Err(e) if !definitely_refused(e, count, registered.storage.atomic_batches()) => {
-                registered.settle_detached()
-            }
-            Err(_) => drop(registered.end(false)),
-            Ok(()) => {
-                // A query loaded the indexes before this write: they do not have it. The
-                // next use rebuilds them, once `in_flight` says this write has settled.
-                registered.unload();
-                registered.end(true);
+    /// Nothing is written before every collection has admitted the write.
+    struct Admitting(PerGroup<Arc<CollectionIndex>>);
+    impl Drop for Admitting {
+        fn drop(&mut self) {
+            for index in &self.0 {
+                index.end_in_flight();
             }
         }
-        acked
+    }
+    let mut admitted = Admitting(SmallVec::new());
+    for index in collections {
+        let _write = index.healthy_wait(index.write.lock()).await?;
+        if index.healthy_wait(is_indexed(index.name.clone())).await?? {
+            return Err(StorageError::Validation(format!(
+                "collection {} is managed by IndexedStorage, which maintains its secondary \
+                 indexes and #[index(unique)] constraints; {api} would bypass them. Nothing \
+                 was written: write it through IndexedStorage (reading it is allowed)",
+                index.name
+            )));
+        }
+        index.in_flight.fetch_add(1, Ordering::SeqCst);
+        admitted.0.push(index.clone());
+    }
+    Ok(Registered {
+        storage,
+        writes: RegisteredWrites::Named(std::mem::take(&mut admitted.0)),
     })
-    .await
-    .finish()
-    .await
 }
 
 /// The registered writes of one submission, from registration until their outcome is known.
@@ -2150,7 +2145,8 @@ where
 /// suspended. The storage may outlive the runtime and still land the write, so its claims
 /// must neither be released now nor kept forever (later writers and rebuilds, possibly on
 /// another runtime, wait for them).
-struct Registered<S: StorageAdapter + ?Sized> {
+#[must_use = "dropping it unfinished settles the write on a thread of its own"]
+pub(crate) struct Registered<S: StorageAdapter + ?Sized> {
     storage: Arc<S>,
     writes: RegisteredWrites,
 }
@@ -2158,8 +2154,9 @@ struct Registered<S: StorageAdapter + ?Sized> {
 enum RegisteredWrites {
     /// [`commit`]'s: claims and pending outcomes per key.
     Typed(PerGroup<Prepared>),
-    /// One [`unindexed_write`], counted in [`CollectionIndex::in_flight`].
-    Named(Arc<CollectionIndex>),
+    /// One write past the indexes ([`admit_unindexed`]), counted in each collection's
+    /// [`CollectionIndex::in_flight`].
+    Named(PerGroup<Arc<CollectionIndex>>),
     /// Settled, or left registered by a quarantine.
     Closed,
 }
@@ -2168,17 +2165,17 @@ impl RegisteredWrites {
     fn indexes(&self) -> impl Iterator<Item = &Arc<CollectionIndex>> {
         let (typed, named) = match self {
             Self::Typed(prepared) => (Some(prepared), None),
-            Self::Named(index) => (None, Some(index)),
+            Self::Named(indexes) => (None, Some(indexes)),
             Self::Closed => (None, None),
         };
-        typed.into_iter().flatten().map(|p| &p.index).chain(named)
+        let typed = typed.into_iter().flatten().map(|p| &p.index);
+        typed.chain(named.into_iter().flatten())
     }
 
     /// The collection written, when there is one (almost always).
     fn single(&self) -> Option<&Arc<CollectionIndex>> {
         match self {
             Self::Typed(prepared) if prepared.len() == 1 => Some(&prepared[0].index),
-            Self::Named(index) => Some(index),
             _ => None,
         }
     }
@@ -2202,12 +2199,32 @@ impl<S: StorageAdapter + ?Sized> Registered<S> {
                     p.index.finish(p.defs, &mut p.writes, acked);
                 }
             }
-            RegisteredWrites::Named(index) => index.end_in_flight(),
+            RegisteredWrites::Named(indexes) => {
+                for index in indexes {
+                    index.end_in_flight();
+                }
+            }
             RegisteredWrites::Closed => {}
         }
         match std::mem::replace(&mut self.writes, RegisteredWrites::Closed) {
             RegisteredWrites::Typed(prepared) => prepared,
             _ => SmallVec::new(),
+        }
+    }
+
+    /// Ends a write past the indexes that had `ops` operations and returned `error`, if any.
+    pub(crate) fn finish(self, error: Option<&StorageError>, ops: usize) {
+        match error {
+            None => {
+                // A query may have loaded the indexes before this write: they do not have
+                // it. The next use rebuilds them, once `in_flight` says it has settled.
+                self.unload();
+                self.end(true);
+            }
+            Some(e) if definitely_refused(e, ops, self.storage.atomic_batches()) => {
+                self.end(false);
+            }
+            Some(_) => self.settle_detached(),
         }
     }
 
@@ -2502,7 +2519,7 @@ struct Prepared {
 
 /// Per-collection state of one commit: almost every commit has one collection, so these
 /// stay on the stack.
-type PerGroup<T> = SmallVec<[T; 1]>;
+pub(crate) type PerGroup<T> = SmallVec<[T; 1]>;
 type Shards = SmallVec<[usize; 2]>;
 type Guards<'a, T> = SmallVec<[(usize, MutexGuard<'a, T>); 2]>;
 
@@ -3325,19 +3342,23 @@ mod tests {
     async fn a_name_write_settlement_panic_quarantines_without_releasing_unknown_count() {
         let storage = Arc::new(PanickingNameBarrier::default());
         let registry = IndexRegistry::default();
-        let original = unindexed_write(
+        let index = registry.collection(CollectionId(1), "named");
+        let admitted = admit_unindexed(
             storage.clone(),
-            &registry,
-            CollectionId(1),
-            "named",
-            vec![WriteOp::Put {
-                key: bytes::Bytes::from_static(b"key"),
-                value: bytes::Bytes::from_static(b"value"),
-            }],
-            async { Ok(()) },
+            smallvec::smallvec![index],
+            "a test",
+            |_| std::future::ready(Ok(false)),
         )
         .await
-        .unwrap_err();
+        .unwrap();
+        let write = storage.submit_batch(vec![WriteOp::Put {
+            key: bytes::Bytes::from_static(b"key"),
+            value: bytes::Bytes::from_static(b"value"),
+        }]);
+        let Err(original) = write.await else {
+            panic!("the write must fail");
+        };
+        admitted.finish(Some(&original), 1);
         assert!(
             matches!(original, StorageError::WriteNotConfirmed(ref context)
             if context == "original named uncertainty")

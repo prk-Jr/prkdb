@@ -36,6 +36,10 @@
 //! is compared instead, and a mismatch is only **logged**: a type moved to another module
 //! keeps its name and its data.
 
+use crate::index_maintenance::{
+    admit_unindexed, registry_for as indexes_for, CollectionIndex, IndexRegistry, PerGroup,
+    Registered,
+};
 use crate::keys::{encode_key, CollectionId, SYSTEM_COLLECTION};
 use dashmap::DashMap;
 use prkdb_types::collection::Collection;
@@ -152,6 +156,18 @@ pub(crate) struct Allocation {
     pub(crate) created: bool,
 }
 
+/// A typed collection, and whether `IndexedStorage` could also write it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Resolved {
+    pub(crate) id: CollectionId,
+    /// False if the forward entry records bincode values, which `IndexedStorage` refuses:
+    /// such a collection never has indexes to bypass. An entry never changes.
+    pub(crate) indexable: bool,
+}
+
+/// The first bytes of every catalog entry's key suffix.
+const CATALOG_ENTRIES: &[u8] = b"catalog/";
+
 /// Maps collection names to ids, persisting each allocation in the storage it describes.
 pub struct Catalog {
     storage: Arc<dyn StorageAdapter>,
@@ -159,7 +175,7 @@ pub struct Catalog {
     names: DashMap<CollectionId, String>,
     /// Ids already resolved for a type in this catalog: the typed hot path (one
     /// `TypeId` hash, no name hashing, no registry check after the first use).
-    typed: DashMap<(TypeId, ValueEncoding), CollectionId>,
+    typed: DashMap<(TypeId, ValueEncoding), Resolved>,
     /// Forward entries already read (they never change once written).
     records: DashMap<String, CollectionRecord>,
     /// Positive ownership only. A different catalog can adopt an unmarked collection.
@@ -167,6 +183,8 @@ pub struct Catalog {
     /// `storage.allocation_lock()`, or a per-`Catalog` lock when it has none.
     lock: AllocationLock,
     types: Arc<TypeRegistry>,
+    /// The index state `IndexedStorage` shares for this storage and namespace.
+    indexes: OnceLock<Arc<IndexRegistry>>,
 }
 
 impl Catalog {
@@ -185,6 +203,7 @@ impl Catalog {
             indexed: DashMap::new(),
             lock,
             types,
+            indexes: OnceLock::new(),
         }
     }
 
@@ -205,10 +224,94 @@ impl Catalog {
     }
 
     /// The id for `name`, allocating and persisting one on first use. For name-based
-    /// callers (the routing API, the CLI and HTTP server); typed callers use
-    /// [`Self::id_for`], which also checks the type.
+    /// callers; typed callers use [`Self::id_for`], which also checks the type.
+    ///
+    /// The id is for building keys to write, so this refuses (`Validation`) a collection
+    /// managed by `IndexedStorage`: a write to such a key would bypass its indexes and
+    /// unique constraints. Use [`Self::lookup`] to read one.
     pub async fn id_for_name(&self, name: &str) -> Result<CollectionId, StorageError> {
-        self.allocate(name, "", ValueEncoding::Unspecified).await
+        if self.lookup(name).await?.is_some() && self.is_indexed(name).await? {
+            return Err(StorageError::Validation(format!(
+                "collection {name} is managed by IndexedStorage; keys built from its id would \
+                 bypass its indexes and unique constraints. Write it through IndexedStorage, \
+                 or use Catalog::lookup to read it"
+            )));
+        }
+        self.id_for_name_with(name, ValueEncoding::Unspecified)
+            .await
+    }
+
+    /// Admits a write to collection `coll`, persisted as `name`, that does not go through
+    /// `IndexedStorage`, or refuses it if that manages the collection (KEY-02). See
+    /// [`admit_unindexed`]; `api` names the caller in the refusal.
+    pub(crate) async fn admit(
+        &self,
+        coll: CollectionId,
+        name: &str,
+        api: &str,
+    ) -> Result<Registered<dyn StorageAdapter>, StorageError> {
+        self.admit_all([self.indexes().collection(coll, name)].into(), api)
+            .await
+    }
+
+    async fn admit_all(
+        &self,
+        collections: PerGroup<Arc<CollectionIndex>>,
+        api: &str,
+    ) -> Result<Registered<dyn StorageAdapter>, StorageError> {
+        admit_unindexed(self.storage.clone(), collections, api, |name| async move {
+            self.is_indexed(&name).await
+        })
+        .await
+    }
+
+    /// [`Self::admit`] for a write to raw stored keys in the empty namespace, the one
+    /// `IndexedStorage` uses. `None` if none of them belongs to a collection, which for
+    /// a key that does not start with a zero byte costs one comparison.
+    ///
+    /// Also refuses the catalog's own entries: rewriting one could unmark a managed
+    /// collection or hand its id to another.
+    pub(crate) async fn admit_raw(
+        storage: &Arc<dyn StorageAdapter>,
+        keys: impl Iterator<Item = &[u8]>,
+        api: &str,
+    ) -> Result<Option<Registered<dyn StorageAdapter>>, StorageError> {
+        let mut ids: PerGroup<CollectionId> = PerGroup::new();
+        for key in keys.filter(|key| key.first() == Some(&0)) {
+            let Ok((_, coll, rest)) = crate::keys::decode_key(key) else {
+                continue;
+            };
+            if coll != SYSTEM_COLLECTION {
+                ids.push(coll);
+            } else if rest.starts_with(CATALOG_ENTRIES) {
+                return Err(StorageError::Validation(format!(
+                    "{api} may not write the collection catalog's own entries; nothing was \
+                     written"
+                )));
+            }
+        }
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let catalog = Self::new(storage.clone(), Vec::new());
+        let mut collections = PerGroup::new();
+        for id in ids {
+            // An id nobody allocated: a binary key that only looks like a record's.
+            if let Some(name) = catalog.name_for(id).await? {
+                collections.push(catalog.indexes().collection(id, &name));
+            }
+        }
+        if collections.is_empty() {
+            return Ok(None);
+        }
+        catalog.admit_all(collections, api).await.map(Some)
+    }
+
+    fn indexes(&self) -> &IndexRegistry {
+        self.indexes
+            .get_or_init(|| indexes_for(self.storage.allocation_lock(), &self.ns))
     }
 
     /// As [`Self::id_for_name`], recording `encoding` if it allocates.
@@ -224,16 +327,14 @@ impl Catalog {
     pub(crate) async fn id_for_encoded<C: Collection>(
         &self,
         encoding: ValueEncoding,
-    ) -> Result<CollectionId, StorageError> {
-        if let Some(id) = self.typed.get(&(TypeId::of::<C>(), encoding)) {
-            return Ok(*id);
+    ) -> Result<Resolved, StorageError> {
+        if let Some(found) = self.typed.get(&(TypeId::of::<C>(), encoding)) {
+            return Ok(*found);
         }
-        self.resolve_uncached_type(
-            CollectionType::of::<C>().with_encoding(encoding),
-            &C::persisted_name(),
-        )
-        .await
-        .map(|allocation| allocation.id)
+        let name = C::persisted_name();
+        let ty = CollectionType::of::<C>().with_encoding(encoding);
+        let id = self.resolve_uncached_type(ty, &name).await?.id;
+        Ok(self.resolved(&name, id))
     }
 
     /// As [`Self::lookup_for`], refusing a collection whose recorded value encoding is not
@@ -241,15 +342,25 @@ impl Catalog {
     pub(crate) async fn lookup_for_encoded<C: Collection>(
         &self,
         encoding: ValueEncoding,
-    ) -> Result<Option<CollectionId>, StorageError> {
-        if let Some(id) = self.typed.get(&(TypeId::of::<C>(), encoding)) {
-            return Ok(Some(*id));
+    ) -> Result<Option<Resolved>, StorageError> {
+        if let Some(found) = self.typed.get(&(TypeId::of::<C>(), encoding)) {
+            return Ok(Some(*found));
         }
-        self.lookup_type(
-            CollectionType::of::<C>().with_encoding(encoding),
-            &C::persisted_name(),
-        )
-        .await
+        let name = C::persisted_name();
+        let ty = CollectionType::of::<C>().with_encoding(encoding);
+        let id = self.lookup_type(ty, &name).await?;
+        Ok(id.map(|id| self.resolved(&name, id)))
+    }
+
+    /// `id`, resolved from the cached forward entry of `name`.
+    fn resolved(&self, name: &str, id: CollectionId) -> Resolved {
+        Resolved {
+            id,
+            indexable: self
+                .records
+                .get(name)
+                .is_none_or(|entry| entry.encoding != ValueEncoding::Bincode),
+        }
     }
 
     /// The id of collection `C`, by its persisted name, allocated on first use. Refuses a
@@ -260,7 +371,7 @@ impl Catalog {
             .typed
             .get(&(TypeId::of::<C>(), ValueEncoding::Unspecified))
         {
-            return Ok(*id);
+            return Ok(id.id);
         }
         self.resolve_uncached_type(CollectionType::of::<C>(), &C::persisted_name())
             .await
@@ -273,7 +384,7 @@ impl Catalog {
             .typed
             .get(&(TypeId::of::<C>(), ValueEncoding::Unspecified))
         {
-            return Ok(Some(*id));
+            return Ok(Some(id.id));
         }
         self.lookup_type(CollectionType::of::<C>(), &C::persisted_name())
             .await
@@ -286,7 +397,7 @@ impl Catalog {
     ) -> Result<Allocation, StorageError> {
         if let Some(id) = self.typed.get(&(ty.id, ty.encoding)) {
             return Ok(Allocation {
-                id: *id,
+                id: id.id,
                 created: false,
             });
         }
@@ -307,7 +418,8 @@ impl Catalog {
             self.check_recorded_type(ty, name)?;
             self.check_encoding(name, ty.encoding).await?;
         }
-        self.typed.insert((ty.id, ty.encoding), id);
+        self.typed
+            .insert((ty.id, ty.encoding), self.resolved(name, id));
         Ok(Allocation { id, created })
     }
 
@@ -317,7 +429,7 @@ impl Catalog {
         name: &str,
     ) -> Result<Option<CollectionId>, StorageError> {
         if let Some(id) = self.typed.get(&(ty.id, ty.encoding)) {
-            return Ok(Some(*id));
+            return Ok(Some(id.id));
         }
         self.claim(ty, name)?;
         let Some(id) = self.lookup(name).await? else {
@@ -325,7 +437,8 @@ impl Catalog {
         };
         self.check_recorded_type(ty, name)?;
         self.check_encoding(name, ty.encoding).await?;
-        self.typed.insert((ty.id, ty.encoding), id);
+        self.typed
+            .insert((ty.id, ty.encoding), self.resolved(name, id));
         Ok(Some(id))
     }
 

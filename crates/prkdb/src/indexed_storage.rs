@@ -3562,7 +3562,10 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             self.catalog.id_for_type(ty, &T::persisted_name()).await?
         } else {
             match self.catalog.lookup_for_encoded::<T>(json).await? {
-                Some(id) => Allocation { id, created: false },
+                Some(found) => Allocation {
+                    id: found.id,
+                    created: false,
+                },
                 None => return Ok(None),
             }
         };

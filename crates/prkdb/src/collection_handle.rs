@@ -1,4 +1,5 @@
 use crate::batch_accumulator::BatchAccumulator;
+use crate::catalog::Resolved;
 use crate::compute::{ComputeHandler, Context};
 use crate::db::PrkDb;
 use crate::error::DbError;
@@ -42,17 +43,40 @@ impl<C: Collection> CollectionHandle<C> {
         self.db.namespace.as_deref().unwrap_or_default()
     }
 
-    /// The stored key of `id`: the key codec over this database's namespace and the
-    /// catalog id of `C::persisted_name()` (KEY-01). The partition is not part of the key
-    /// (D12): partitions are logical (spec 2c) and still route the outbox stream and the
-    /// metrics. Allocates the collection's id on first use, so it is for writes.
-    async fn record_key(&self, id: &C::Id) -> Result<Vec<u8>, StorageError> {
-        let coll = self
-            .db
+    /// The collection to write, allocating its id on first use. A record's stored key is the
+    /// key codec over this database's namespace and this id (KEY-01). The partition is not
+    /// part of the key (D12): partitions are logical (spec 2c) and still route the outbox
+    /// stream and the metrics.
+    async fn writable_collection(&self) -> Result<Resolved, StorageError> {
+        self.db
             .catalog()
             .id_for_encoded::<C>(crate::catalog::ValueEncoding::Bincode)
+            .await
+    }
+
+    /// Runs `write` to collection `coll`, unless `IndexedStorage` manages it: the write would
+    /// bypass its indexes and unique constraints (KEY-02). That can only be a collection
+    /// allocated without a value encoding; one this API allocated costs a flag check.
+    async fn unless_indexed<F>(&self, coll: Resolved, ops: usize, write: F) -> Result<(), DbError>
+    where
+        F: std::future::Future<Output = Result<(), DbError>>,
+    {
+        if !coll.indexable || !self.namespace().is_empty() {
+            return write.await;
+        }
+        let admitted = self
+            .db
+            .catalog()
+            .admit(coll.id, &C::persisted_name(), "CollectionHandle")
             .await?;
-        encode_record_key(self.namespace(), coll, id)
+        let written = write.await;
+        match &written {
+            Ok(()) => admitted.finish(None, ops),
+            Err(DbError::Storage(e)) => admitted.finish(Some(e), ops),
+            // Not a storage outcome: treat the write as unsettled.
+            Err(e) => admitted.finish(Some(&StorageError::Internal(e.to_string())), ops),
+        }
+        written
     }
 
     /// The collection's id if it was ever written; reads never allocate one.
@@ -62,7 +86,7 @@ impl<C: Collection> CollectionHandle<C> {
 
     /// [`Self::existing_collection`] for a delete, refused like a put if the collection
     /// stores another encoding: `IndexedStorage` would keep the record's index entries.
-    async fn deletable_collection(&self) -> Result<Option<CollectionId>, StorageError> {
+    async fn deletable_collection(&self) -> Result<Option<Resolved>, StorageError> {
         self.db
             .catalog()
             .lookup_for_encoded::<C>(crate::catalog::ValueEncoding::Bincode)
@@ -288,28 +312,33 @@ where
     /// Immediate put without batching (internal helper).
     async fn put_immediate(&self, item: C) -> Result<(), DbError> {
         let partition = self.get_partition(item.id());
-        let key = self.record_key(item.id()).await?;
+        let coll = self.writable_collection().await?;
+        let key = encode_record_key(self.namespace(), coll.id, item.id())?;
         let item_bytes = encode_to_vec(&item, config::standard())
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
         // Persist item and outbox record. Prefer atomic path if adapter supports it.
         let stream = event_stream::<C>(partition);
         let outbox_bytes = encode_to_vec(OutboxRecord::Put(item.clone()), config::standard())
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
-        if self
-            .db
-            .storage
-            .put_with_event(&key, &item_bytes, &stream, &outbox_bytes)
-            .await
-            .is_err()
-        {
-            self.db.storage.put(&key, &item_bytes).await?;
-            save_outbox_event::<C>(
-                self.db.storage.as_ref(),
-                &stream,
-                &OutboxRecord::Put(item.clone()),
-            )
-            .await?;
-        }
+        self.unless_indexed(coll, 2, async {
+            if self
+                .db
+                .storage
+                .put_with_event(&key, &item_bytes, &stream, &outbox_bytes)
+                .await
+                .is_err()
+            {
+                self.db.storage.put(&key, &item_bytes).await?;
+                save_outbox_event::<C>(
+                    self.db.storage.as_ref(),
+                    &stream,
+                    &OutboxRecord::Put(item.clone()),
+                )
+                .await?;
+            }
+            Ok(())
+        })
+        .await?;
         self.db.metrics().inc_puts();
         self.db.metrics().inc_outbox_saved();
 
@@ -377,16 +406,12 @@ where
         let mut accepted = Vec::with_capacity(items.len());
         let mut sizes = Vec::with_capacity(items.len());
 
-        let coll = self
-            .db
-            .catalog()
-            .id_for_encoded::<C>(crate::catalog::ValueEncoding::Bincode)
-            .await?;
+        let coll = self.writable_collection().await?;
 
         // Phase 1: Serialize all items in batch (reduces overhead)
         for item in items {
             let partition = self.get_partition(item.id());
-            let key = match encode_record_key(self.namespace(), coll, item.id()) {
+            let key = match encode_record_key(self.namespace(), coll.id, item.id()) {
                 Ok(k) => k,
                 Err(e) => {
                     results.push(Err(e.into()));
@@ -422,7 +447,10 @@ where
         if accepted.is_empty() {
             return Ok(results);
         }
-        self.db.storage.put_many(storage_ops).await?;
+        self.unless_indexed(coll, storage_ops.len(), async {
+            Ok(self.db.storage.put_many(storage_ops).await?)
+        })
+        .await?;
 
         let outbox_records = accepted.iter().cloned().map(OutboxRecord::Put).collect();
         let partition = sizes[0].0;
@@ -532,7 +560,7 @@ where
 
         // Phase 1: Verify items exist and prepare delete operations
         for id in &ids {
-            let key = encode_record_key(self.namespace(), coll, id)?;
+            let key = encode_record_key(self.namespace(), coll.id, id)?;
 
             let maybe_item_bytes = self.db.storage.get(&key).await?;
             if maybe_item_bytes.is_none() {
@@ -556,7 +584,10 @@ where
 
         // Phase 2: Execute delete operations with bulk API
         let keys_to_delete: Vec<Vec<u8>> = delete_ops.iter().map(|(k, _)| k.clone()).collect();
-        self.db.storage.delete_many(keys_to_delete).await?;
+        self.unless_indexed(coll, keys_to_delete.len(), async {
+            Ok(self.db.storage.delete_many(keys_to_delete).await?)
+        })
+        .await?;
 
         // Save outbox events with BATCH API (Phase 4 optimization: N → 1 WAL append)
         let outbox_records: Vec<OutboxRecord<C>> = delete_ops
@@ -618,7 +649,7 @@ where
         let Some(coll) = self.deletable_collection().await? else {
             return Ok(());
         };
-        let key = encode_record_key(self.namespace(), coll, id)?;
+        let key = encode_record_key(self.namespace(), coll.id, id)?;
 
         let maybe_item_bytes = self.db.storage.get(&key).await?;
         if maybe_item_bytes.is_none() {
@@ -633,21 +664,25 @@ where
             config::standard(),
         )
         .map_err(|e| StorageError::Serialization(e.to_string()))?;
-        if self
-            .db
-            .storage
-            .delete_with_event(&key, &stream, &outbox_bytes)
-            .await
-            .is_err()
-        {
-            self.db.storage.delete(&key).await?;
-            save_outbox_event::<C>(
-                self.db.storage.as_ref(),
-                &stream,
-                &OutboxRecord::Delete(owned_id.clone()),
-            )
-            .await?;
-        }
+        self.unless_indexed(coll, 2, async {
+            if self
+                .db
+                .storage
+                .delete_with_event(&key, &stream, &outbox_bytes)
+                .await
+                .is_err()
+            {
+                self.db.storage.delete(&key).await?;
+                save_outbox_event::<C>(
+                    self.db.storage.as_ref(),
+                    &stream,
+                    &OutboxRecord::Delete(owned_id.clone()),
+                )
+                .await?;
+            }
+            Ok(())
+        })
+        .await?;
         let id_arc = Arc::new(owned_id);
         self.db.metrics().inc_deletes();
         self.db.metrics().inc_outbox_saved();
