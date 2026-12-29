@@ -26,3 +26,31 @@ it varies between runs of one binary. The original study ran each cell once.
 
 Counts are requested bytes on one thread of a debug build. They say nothing about resident
 memory, instructions or time.
+
+## Results, 29 December 2026
+
+Raw rows, binary hashes and stacks: `.agents/verification/wip-claude-107-index/attribution`.
+Binaries were built by the unchanged `prepare.py` from 8f7d860.
+
+1. **Same binary.** In 128 fresh processes per case, the 1baf1cb control alone varies in
+   every case, by whole 204-byte requests (cold: 51, 52 or 53 requests). The original
+   study's three differences are inside this spread.
+2. **Origin.** All seven 204-byte requests of a `multi` process are the first insert into
+   a shard table of `InMemoryAdapter`'s `DashMap<Vec<u8>, Vec<u8>>`, called from
+   `InMemoryAdapter::put`.
+3. **Matched seed, 1baf1cb.** Candidate minus control is zero for calls, bytes, lifetime
+   bytes, live bytes and peak in all 9 cases and 128 seeds. `check.py` passes unmodified.
+4. **Matched seed, KEY-02 (11e9b2e).** The first run did **not** pass: 14 of 1,152 rows
+   differed, by 76, 524 or 568 bytes, in both directions. The control compared with itself
+   differs the same way, so the seed control was incomplete: `foldhash` (KEY-02's index
+   shards) seeds itself from ASLR addresses and the clock. **Amendment made after seeing
+   that result:** pin `foldhash`'s shared seed in disposable copies of both variants. All
+   9 cases and 128 seeds are then exactly zero.
+
+**Conclusion.** The 204 bytes come from per-process hash seeds, not from the formatter. The
+formatter changes no allocation in any case. A single run per cell cannot compare
+allocations of code that uses randomly seeded sharded maps; compare matched seeds.
+
+The study also shows what the within-revision check could not: KEY-02's cold insert makes
+106 requests for 183,202 bytes, against 53 for 25,306 on 1baf1cb. That is a real cost of
+KEY-02's first use of a collection, unrelated to the formatter.
