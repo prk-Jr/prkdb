@@ -80,10 +80,11 @@
 //! sealed ones, the floor at or above every dropped delete, and no checkpoint that
 //! predates a rewrite: recovery rebuilds exactly the pre-compaction state.
 //!
-//! A run polls its stop condition on every frame, before every rename and before the log
-//! start moves (the background task's: the last handle to the adapter dropped), keeps the
-//! segments it has already renamed, deletes the rewrites and the release record it has not
-//! used, and returns. Once the log start has moved it finishes the release: one unlink per
+//! A run polls its stop condition (the background task's: the last handle to the adapter
+//! dropped) on every frame, between the syncs of steps 2 to 4, before every rename, before
+//! the log start moves and before the fresh checkpoint. It keeps the segments it has
+//! already renamed, deletes the rewrites and the release record it has not used, and
+//! returns, so a closing adapter waits for at most the sync already in progress. Once the log start has moved it finishes the release: one unlink per
 //! segment and one directory sync.
 //!
 //! # What change-stream consumers see
@@ -640,14 +641,16 @@ impl Drops {
 }
 
 /// Steps 2 to 4 of the module docs: everything that must be durable before ops disappear
-/// from the log, whether by a rename or by moving the log start.
+/// from the log, whether by a rename or by moving the log start. `false` if the run was
+/// told to stop: it does not start the next sync, and nothing may be dropped. What it has
+/// done is safe to keep; the floor is only higher than it needs to be.
 fn make_safe_to_drop(
     ctx: &Ctx<'_>,
     hook: &mut StepHook<'_>,
     drops: Drops,
     checkpoints_deleted: &mut bool,
     report: &mut CompactionReport,
-) -> Result<(), StorageError> {
+) -> Result<bool, StorageError> {
     // 2. One log sync, only if something the drops rely on is not durable.
     let needed = drops.durable_needed;
     if ctx.wal.durable_lsn() < needed {
@@ -661,6 +664,9 @@ fn make_safe_to_drop(
         }
     }
     step(hook, CompactionStep::LogSynced)?;
+    if (ctx.stop)() {
+        return Ok(false);
+    }
 
     // 3. The change-stream floor covers every dropped delete.
     let floor = drops.max_delete;
@@ -668,6 +674,9 @@ fn make_safe_to_drop(
         .raise_deletes_compacted_through(floor)
         .map_err(wal_storage_err)?;
     step(hook, CompactionStep::FloorRaised { floor })?;
+    if (ctx.stop)() {
+        return Ok(false);
+    }
 
     // 4. No checkpoint may outlive the ops it points at.
     if !*checkpoints_deleted {
@@ -675,7 +684,7 @@ fn make_safe_to_drop(
         *checkpoints_deleted = true;
         step(hook, CompactionStep::CheckpointsDeleted)?;
     }
-    Ok(())
+    Ok(!(ctx.stop)())
 }
 
 /// Rewrites written but not yet renamed into place. Whatever is left when it drops (a
@@ -772,7 +781,9 @@ pub(crate) fn run(
         return stopped(report, &lengths);
     }
     if unrewritten {
-        make_safe_to_drop(ctx, hook, drops, &mut checkpoints_deleted, &mut report)?;
+        if !make_safe_to_drop(ctx, hook, drops, &mut checkpoints_deleted, &mut report)? {
+            return stopped(report, &lengths);
+        }
         let (first, end) = (sealed[0].first_lsn, sealed[dead - 1].next_lsn);
         let record_bytes = SEGMENT_HEADER_LEN + (end - first) * FRAME_HEADER_LEN as u64;
         match throttle.charge(record_bytes, ctx.stop) {
@@ -818,6 +829,9 @@ pub(crate) fn run(
             if !dry.changed {
                 elided[i] = dry.all_elided;
                 continue;
+            }
+            if (ctx.stop)() {
+                return stopped(report, &lengths);
             }
             let path = compact_path(ctx.wal, seg.first_lsn);
             let file = ctx.vfs.create(&path).map_err(|e| io_err(&path, e))?;
@@ -865,7 +879,9 @@ pub(crate) fn run(
         // 2 to 4. Durable supersession, the change-stream floor, no stale checkpoint.
         let plans = pending.rewrites.iter().map(|(_, plan, _)| plan);
         let drops = plans.fold(Drops::default(), Drops::and);
-        make_safe_to_drop(ctx, hook, drops, &mut checkpoints_deleted, &mut report)?;
+        if !make_safe_to_drop(ctx, hook, drops, &mut checkpoints_deleted, &mut report)? {
+            return stopped(report, &lengths);
+        }
 
         // 5. Renames, oldest first.
         let rewrites = std::mem::take(&mut pending.rewrites);
@@ -919,8 +935,11 @@ pub(crate) fn run(
     }
     report.bytes_after = lengths.iter().sum();
 
-    if report.segments_rewritten + report.segments_removed > 0 && !(ctx.stop)() {
+    if report.segments_rewritten + report.segments_removed > 0 {
         step(hook, CompactionStep::SegmentsDone)?;
+        if (ctx.stop)() {
+            return stopped(report, &lengths);
+        }
         // Only after the last swap and index update: the checkpoint reads the post-swap
         // index, so its locations are the rewritten ones.
         if let Err(e) = write_checkpoint() {

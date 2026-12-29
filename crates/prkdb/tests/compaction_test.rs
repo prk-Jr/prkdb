@@ -814,6 +814,9 @@ async fn dropping_the_adapter_stops_a_background_run_and_frees_the_directory() {
     };
     let trace = Arc::new(close_trace::CloseTrace::default());
     let db = WalStorageAdapter::open_with_vfs(config(), trace.clone()).unwrap();
+    // Live in the oldest segment, so the run has to rewrite it. A dead one is released
+    // without a rewrite, too quickly to be interrupted reliably.
+    db.put(b"live", b"kept").await.unwrap();
     for round in 0..16u32 {
         db.put_batch(
             (0..200u32)
