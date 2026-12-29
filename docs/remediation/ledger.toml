@@ -1404,9 +1404,11 @@ title = "Log state reads wait for a LOG_STATE sync, because its lock is held acr
 area = "storage"
 severity = "low"
 phase = 2
-status = "open"
+status = "fixed"
 sources = ["pr-107-storage-review-2026-12-29"]
 evidence = ["crates/prkdb-core/src/wal/log.rs:1420"]
+regression_tests = ["test:crates/prkdb-core/tests/wal_shutdown.rs::session_reads_do_not_wait_for_a_state_sync"]
+changes = ["8c9bfd024ef7c5e08c7c99c31d252b72c00eaf83"]
 
 [[finding]]
 id = "STO-33"
@@ -1419,3 +1421,37 @@ sources = ["pr-107-storage-review-2026-12-29"]
 evidence = ["crates/prkdb-core/src/wal/log.rs:202"]
 regression_tests = ["test:crates/prkdb-core/tests/wal_compaction.rs::every_subset_of_released_segments_is_recovered"]
 changes = ["bc42f6a13ded21bd12c95a7c55efeabea7048aa7"]
+
+[[finding]]
+id = "STO-34"
+title = "Compaction writes and syncs an empty copy of every fully dead segment before deleting it"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["pr-107-storage-review-2026-12-29"]
+evidence = ["crates/prkdb/src/storage/compaction.rs:679"]
+regression_tests = [
+    "test:crates/prkdb-core/tests/wal_release.rs::a_release_syncs_the_same_few_times_however_many_segments_it_removes",
+    "test:crates/prkdb-core/tests/wal_release.rs::every_subset_of_recorded_segments_is_recovered",
+    "test:crates/prkdb-core/tests/wal_release.rs::a_release_that_fails_at_any_step_is_recovered",
+    "test:crates/prkdb-core/tests/wal_release.rs::recovery_refuses_live_segments_without_a_valid_record",
+    "test:crates/prkdb-verify/tests/compaction_release_faults.rs::a_fast_compaction_interrupted_at_any_operation_is_recovered",
+    "test:crates/prkdb-verify/tests/compaction_release_faults.rs::a_durable_compaction_interrupted_at_any_operation_is_recovered",
+]
+changes = [
+    "d965a0f7d9841f12e68e167b4b4abfc30b526e60",
+    "b49b5af09d8179001492119bba866efe0ff4934e",
+]
+
+[[finding]]
+id = "STO-35"
+title = "A compaction told to stop starts up to five more syncs before it notices"
+area = "storage"
+severity = "low"
+phase = 2
+status = "fixed"
+sources = ["pr-107-storage-review-2026-12-29"]
+evidence = ["crates/prkdb/src/storage/compaction.rs:658"]
+regression_tests = ["test:crates/prkdb/tests/shutdown_work.rs::a_stopped_compaction_starts_no_new_sync"]
+changes = ["b36e46a56ff1dd292ca43078596a82884b762e14"]
