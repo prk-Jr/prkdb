@@ -1017,7 +1017,7 @@ mod tests {
                     release.acquire().await.unwrap().forget();
                 }
                 inner.put(&key, &value).await.unwrap();
-                let _ = done.send(());
+                done.send(()).ok(); // the caller may have gone
             }
         });
         let cat = Arc::new(Catalog::new(Arc::new(Log { inner, queue }), vec![]));
