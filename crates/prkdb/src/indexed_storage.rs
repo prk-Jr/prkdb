@@ -3324,12 +3324,12 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
     /// them are managed: `im::commit` checks before it writes.
     async fn check_first(&self) -> Result<(), StorageError> {
         // By collection name: whether it exists (or an earlier operation creates it).
-        let mut exists: std::collections::HashMap<&str, bool> = Default::default();
+        let mut exists: smallvec::SmallVec<[(&str, bool); 2]> = Default::default();
         let mut managed = true;
         for op in &self.operations {
             let (TxOperation::Insert { collection, ty, .. }
             | TxOperation::Delete { collection, ty, .. }) = op;
-            if exists.contains_key(collection.as_str()) {
+            if exists.iter().any(|(name, _)| name == collection) {
                 continue;
             }
             let coll = self.storage.catalog.lookup_type(*ty, collection).await?;
@@ -3337,7 +3337,7 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
                 let index = self.storage.field_indexes.collection(coll, collection);
                 index.is_marked()
             });
-            exists.insert(collection, coll.is_some());
+            exists.push((collection, coll.is_some()));
         }
         if managed {
             return Ok(());
@@ -3353,7 +3353,9 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
                     index_values,
                     ..
                 } => {
-                    exists.insert(collection, true);
+                    for (name, exists) in &mut exists {
+                        *exists |= name == collection;
+                    }
                     let next = NextRecord {
                         data: bytes::Bytes::copy_from_slice(data),
                         values: index_values.clone(),
@@ -3366,7 +3368,7 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
                     id,
                     ..
                 } => {
-                    if !exists[collection.as_str()] {
+                    if exists.contains(&(collection, false)) {
                         continue; // deletes nothing, as in `commit`
                     }
                     (collection, *spec, id, None)
@@ -3384,7 +3386,7 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
                 }),
             }
         }
-        im::check_first(&*self.storage.storage, groups)
+        im::check_first(&*self.storage.storage, groups).map(drop)
     }
 
     /// Rollback transaction, discarding all buffered operations
@@ -3775,30 +3777,34 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     /// each distinct key's write did. `want_existed`: see [`im::commit`].
     async fn put_records<'r, T: Indexed + Collection + 'r>(
         &self,
-        records: impl IntoIterator<Item = &'r T, IntoIter: Clone>,
+        records: impl IntoIterator<Item = &'r T>,
         want_existed: bool,
     ) -> Result<im::CommittedList, StorageError> {
-        let records = records.into_iter();
-        let first = !self
-            .resolved
-            .pin()
-            .contains_key(&std::any::TypeId::of::<T>());
-        if first {
-            let writes = records
-                .clone()
-                .map(|record| Self::put_write(UNALLOCATED, record))
-                .collect::<Result<im::Writes, _>>()?;
-            let group = Self::group::<T>(UNALLOCATED, writes);
-            im::check_first(&*self.storage, smallvec::smallvec![group])?;
-        }
-        let resolved = self.resolve::<T>(true).await?.ok_or_else(|| {
-            StorageError::Internal(
-                "allocating indexed collection lookup returned no collection".into(),
-            )
-        })?;
-        let writes = records
-            .map(|record| Self::put_write(resolved.0, record))
+        let hit = (self.resolved.pin())
+            .get(&std::any::TypeId::of::<T>())
+            .cloned();
+        let coll = hit.as_ref().map_or(UNALLOCATED, |(coll, _)| *coll);
+        let mut writes = records
+            .into_iter()
+            .map(|record| Self::put_write(coll, record))
             .collect::<Result<im::Writes, _>>()?;
+        let resolved = match hit {
+            Some(resolved) => resolved,
+            None => {
+                let group = Self::group::<T>(UNALLOCATED, writes);
+                let checked = im::check_first(&*self.storage, smallvec::smallvec![group])?;
+                let resolved = self.resolve::<T>(true).await?.ok_or_else(|| {
+                    StorageError::Internal(
+                        "allocating indexed collection lookup returned no collection".into(),
+                    )
+                })?;
+                writes = checked.into_iter().flat_map(|g| g.writes).collect();
+                for write in &mut writes {
+                    write.pk = encode_key(&[], resolved.0, &id_of(&write.pk))?.into();
+                }
+                resolved
+            }
+        };
         self.commit_one::<T>(resolved, writes, want_existed).await
     }
 

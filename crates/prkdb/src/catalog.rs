@@ -298,8 +298,11 @@ impl Catalog {
         let catalog = Self::new(storage.clone(), Vec::new());
         let mut collections = PerGroup::new();
         for id in ids {
-            // An id nobody allocated: a binary key that only looks like a record's.
-            if let Some(name) = catalog.name_for(id).await? {
+            let name = match catalog.name_for(id).await? {
+                Some(name) => Some(name),
+                None => catalog.claim_raw_id(id).await?,
+            };
+            if let Some(name) = name {
                 collections.push(catalog.indexes().collection(id, &name));
             }
         }
@@ -307,6 +310,34 @@ impl Catalog {
             return Ok(None);
         }
         catalog.admit_all(collections, api).await.map(Some)
+    }
+
+    /// Keeps `id`, which nobody has allocated, from ever being allocated while this storage
+    /// is open ([`crate::index_maintenance::RawIds`]). Returns its collection's name if it
+    /// has been allocated meanwhile.
+    async fn claim_raw_id(&self, id: CollectionId) -> Result<Option<String>, StorageError> {
+        let raw = &self.indexes().raw_ids;
+        if raw.ids.contains_key(&id) {
+            return Ok(None);
+        }
+        let _deciding = raw.deciding.lock().await;
+        if id.0 < self.next_id().await? {
+            // A cancelled allocation of it may still have its entry on the way to storage.
+            self.storage.barrier().await?;
+        }
+        let name = self.name_for(id).await?;
+        if name.is_none() {
+            raw.ids.insert(id, ());
+        }
+        Ok(name)
+    }
+
+    /// The id the next allocation tries first.
+    async fn next_id(&self) -> Result<u32, StorageError> {
+        match self.storage.get(&self.key(NEXT_ENTRY)?).await? {
+            Some(bytes) => decode_u32(&bytes, "catalog/next"),
+            None => Ok(1),
+        }
     }
 
     fn indexes(&self) -> &IndexRegistry {
@@ -561,18 +592,22 @@ impl Catalog {
         }
 
         let next_key = self.key(NEXT_ENTRY)?;
-        let next = match self.storage.get(&next_key).await? {
-            Some(bytes) => decode_u32(&bytes, "catalog/next")?,
-            None => 1,
-        };
+        let mut next = self.next_id().await?;
         if next == 0 {
             return Err(StorageError::Corruption(
                 "catalog/next is 0, an id reserved for the catalog".to_string(),
             ));
         }
-        let after = next.checked_add(1).ok_or_else(|| {
-            StorageError::Internal("collection ids exhausted (u32::MAX allocated)".to_string())
-        })?;
+        // Raw writes look like records of the empty namespace only, `IndexedStorage`'s.
+        let raw = self.ns.is_empty().then(|| &self.indexes().raw_ids);
+        let _deciding = match raw {
+            Some(raw) => Some(raw.deciding.lock().await),
+            None => None,
+        };
+        while raw.is_some_and(|raw| raw.ids.contains_key(&CollectionId(next))) {
+            next = next.checked_add(1).ok_or_else(exhausted)?;
+        }
+        let after = next.checked_add(1).ok_or_else(exhausted)?;
         let id = CollectionId(next);
 
         // Counter first: a crash after it wastes `id`, never hands it out twice.
@@ -770,6 +805,10 @@ fn decode_forward(bytes: &[u8]) -> Result<CollectionRecord, StorageError> {
         encoding: ValueEncoding::from_byte(rest[0])?,
         type_name,
     })
+}
+
+fn exhausted() -> StorageError {
+    StorageError::Internal("collection ids exhausted (u32::MAX allocated)".to_string())
 }
 
 fn decode_u32(bytes: &[u8], what: &str) -> Result<u32, StorageError> {

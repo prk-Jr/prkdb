@@ -245,6 +245,104 @@ async fn raw_keys_of_a_managed_collection_are_refused() {
     }
 }
 
+/// KEY-23: a raw key shaped like a record of a collection id nobody has yet. The key stays
+/// as its writer stored it, and collections allocated afterwards get other ids instead of
+/// records without index entries.
+#[tokio::test]
+async fn a_raw_key_of_an_unallocated_collection_never_joins_it() {
+    let storage = InMemoryAdapter::new();
+    let raw = PrkDb::builder()
+        .with_storage(storage.clone())
+        .build()
+        .unwrap();
+    // The next three ids, and one further on.
+    let strays: Vec<_> = [1, 2, 3, 5].map(|id| key(CollectionId(id), 1)).into();
+    for stray in &strays {
+        raw.put(stray, &json(1, "a")).await.unwrap();
+    }
+    let db = IndexedStorage::new(Arc::new(storage.clone()));
+    db.insert(&member(2, "a")).await.unwrap();
+    assert_eq!(members(&db).await, [(2, "a".into())]);
+    // The id after it is free, the one after that is not.
+    raw.put_collection_record("other", "1", b"{}")
+        .await
+        .unwrap();
+    let catalog = Catalog::new(Arc::new(storage.clone()), Vec::new());
+    let listed = catalog.list().await.unwrap();
+    let ids: Vec<u32> = listed.iter().map(|(_, id)| id.0).collect();
+    assert_eq!(ids, [4, 6]);
+    for stray in &strays {
+        assert_eq!(raw.get(stray).await.unwrap(), Some(json(1, "a")));
+        raw.delete(stray).await.unwrap();
+    }
+    let reopened = IndexedStorage::new(Arc::new(storage));
+    assert_eq!(members(&reopened).await, [(2, "a".into())]);
+}
+
+/// KEY-23: the same while the raw write is still on its way to storage.
+#[tokio::test]
+async fn an_allocation_avoids_the_id_of_a_raw_write_in_flight() {
+    for cancelled in [false, true] {
+        let storage = Queued {
+            inner: InMemoryAdapter::new(),
+            hold: Arc::default(),
+            held: Arc::new(Semaphore::new(0)),
+            release: Arc::new(Semaphore::new(0)),
+            running: Arc::default(),
+        };
+        let ttl = Arc::new(TtlStorage::new(Arc::new(storage.clone())));
+        let stray = key(CollectionId(1), 1);
+        storage.hold.store(true, Ordering::SeqCst);
+        let write = {
+            let (ttl, stray) = (ttl.clone(), stray.clone());
+            tokio::spawn(async move { ttl.put(&stray, &json(1, "a")).await })
+        };
+        storage.held.acquire().await.unwrap().forget();
+        if cancelled {
+            write.abort();
+        }
+        let db = Arc::new(IndexedStorage::new(Arc::new(storage.clone())));
+        db.insert(&member(2, "a")).await.unwrap();
+        storage.release.add_permits(1);
+        assert_eq!(write.await.is_err(), cancelled);
+        storage.barrier().await.unwrap();
+        assert_eq!(members(&db).await, [(2, "a".into())]);
+        assert_eq!(ttl.get(&stray).await.unwrap(), Some(json(1, "a")));
+    }
+}
+
+/// KEY-23 on the real WAL: raw writers aim at the id being allocated. Whichever comes first,
+/// no accepted raw record is in the collection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raw_writers_racing_an_allocation_never_reach_the_collection() {
+    for round in 0..20u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(WalStorageAdapter::new(wal(dir.path())).unwrap());
+        let ttl = Arc::new(TtlStorage::new(storage.clone()));
+        let writers: Vec<_> = (0..4u64)
+            .map(|writer| {
+                let ttl = ttl.clone();
+                tokio::spawn(async move {
+                    for n in 0..20u64 {
+                        let id = 100 + writer * 20 + n;
+                        for coll in [1, 2] {
+                            // Refused once the collection has that id.
+                            let _ = ttl.put(&key(CollectionId(coll), id), &json(id, "a")).await;
+                        }
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_micros(200 * round)).await;
+        let db = IndexedStorage::new(storage.clone());
+        db.insert(&member(1, "a")).await.unwrap();
+        for writer in writers {
+            writer.await.unwrap();
+        }
+        assert_eq!(members(&db).await, [(1, "a".into())], "round {round}");
+    }
+}
+
 /// `IndexedStorage` works in the empty namespace: a namespaced database's collection of the
 /// same name is another collection.
 #[tokio::test]

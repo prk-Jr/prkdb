@@ -1928,6 +1928,18 @@ pub(crate) async fn exclusive<S: StorageAdapter + ?Sized>(
 #[derive(Debug, Default)]
 pub(crate) struct IndexRegistry {
     collections: DashMap<CollectionId, Arc<CollectionIndex>, Fast>,
+    pub(crate) raw_ids: RawIds,
+}
+
+/// Ids that no collection has but raw keys written since the storage was opened look like
+/// records of (KEY-23). An allocation never returns one: those keys would become records
+/// without index entries, possibly second owners of a unique value.
+#[derive(Debug, Default)]
+pub(crate) struct RawIds {
+    pub(crate) ids: DashMap<CollectionId, ()>,
+    /// Held to decide what an id is: by an allocation until its entries are stored, by a raw
+    /// writer while it checks that the id is free and adds it.
+    pub(crate) deciding: tokio::sync::Mutex<()>,
 }
 
 impl IndexRegistry {
@@ -3055,15 +3067,17 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
 
 /// [`check_supported`] for the first write to a collection, before anything allocates or
 /// adopts it: a refused write must not take the collection from the other write paths. The
-/// keys need not have the collection's id yet, only its length.
+/// keys need not have the collection's id yet, only its length. Returns the last write to
+/// each key, which is all [`commit`] would write.
 pub(crate) fn check_first<S: StorageAdapter + ?Sized>(
     storage: &S,
     mut groups: Groups,
-) -> Result<(), StorageError> {
+) -> Result<Groups, StorageError> {
     for group in &mut groups {
         group.writes = last_write_per_key(std::mem::take(&mut group.writes));
     }
-    check_supported(storage, &groups)
+    check_supported(storage, &groups)?;
+    Ok(groups)
 }
 
 /// Refuses a write the backend cannot apply safely, before it registers anything.
