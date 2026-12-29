@@ -172,7 +172,7 @@ async fn a_close_does_the_same_required_operations_however_long_the_log_is() {
 /// Dead segments at the front, including a dropped delete, then segments that keep a
 /// record and need a rewrite, a checkpoint, and an unsynced write that the run has to sync
 /// before it drops what that write supersedes.
-async fn fill(db: &WalStorageAdapter) {
+async fn fill(db: &WalStorageAdapter, checkpoint: bool) {
     db.put(b"gone", b"x").await.unwrap();
     db.delete(b"gone").await.unwrap();
     for i in 0..60u32 {
@@ -184,7 +184,9 @@ async fn fill(db: &WalStorageAdapter) {
         }
         db.put(b"k", &[i as u8; 350]).await.unwrap();
     }
-    db.save_checkpoint_async().await.unwrap();
+    if checkpoint {
+        db.save_checkpoint_async().await.unwrap();
+    }
     db.put(b"k", b"last").await.unwrap();
 }
 
@@ -196,10 +198,16 @@ async fn check_contents(db: &WalStorageAdapter) {
 }
 
 /// A stop that arrives while a sync is running lets the step it belongs to finish, and
-/// nothing more. The longest step moves the log start and removes the segments before it:
-/// two directory syncs follow its first sync.
+/// nothing more. At most two directory syncs follow the first sync of the step that moves
+/// the log start and removes the segments before it. The first checkpoint of a log takes
+/// one more after its log sync, because it also creates its directory.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_during_a_sync_only_finishes_the_step_in_progress() {
+    assert_eq!(most_syncs_after_a_stop(true).await, 2);
+    assert_eq!(most_syncs_after_a_stop(false).await, 3);
+}
+
+async fn most_syncs_after_a_stop(checkpoint: bool) -> usize {
     let mut most = 0;
     for after in 0.. {
         let parent = tempfile::tempdir().unwrap();
@@ -207,15 +215,26 @@ async fn a_stop_during_a_sync_only_finishes_the_step_in_progress() {
         let fs = Recorder::default();
         let cfg = config(&dir, SyncMode::Fast);
         let db = WalStorageAdapter::open_with_vfs(cfg, Arc::new(fs.clone())).unwrap();
-        fill(&db).await;
+        fill(&db, checkpoint).await;
         let stop = Arc::new(AtomicBool::new(false));
         *fs.1.lock().unwrap() = Some(StopAtSync {
             after,
             stop: stop.clone(),
         });
-        db.compact_with_hook_until(|_| Ok(()), stop.clone())
-            .await
-            .unwrap();
+        let writer = db.clone();
+        db.compact_with_hook_until(
+            move |step| {
+                if step == CompactionStep::SegmentsDone {
+                    // Unsynced, so the checkpoint that follows has to sync the log.
+                    let put = writer.put(b"k", b"last");
+                    tokio::runtime::Handle::current().block_on(put).unwrap();
+                }
+                Ok(())
+            },
+            stop.clone(),
+        )
+        .await
+        .unwrap();
         let ops = fs.take();
         let stopped = fs.1.lock().unwrap().take().is_none();
         check_contents(&db).await;
@@ -225,13 +244,12 @@ async fn a_stop_during_a_sync_only_finishes_the_step_in_progress() {
         }
         // The first is the one in progress.
         let later = ops.iter().filter(|op| op.starts_with("sync")).count() - 1;
-        assert!(later <= 2, "sync {after}: {ops:?}");
         most = most.max(later);
         drop(db);
         let db = WalStorageAdapter::new_with_config(config(&dir, SyncMode::Fast)).unwrap();
         check_contents(&db).await;
     }
-    assert_eq!(most, 2);
+    most
 }
 
 /// Stops a compaction between steps, at each in turn. Before the log start moves, the only
@@ -246,7 +264,7 @@ async fn a_stopped_compaction_starts_no_new_step() {
         let fs = Recorder::default();
         let cfg = config(&dir, SyncMode::Fast);
         let db = WalStorageAdapter::open_with_vfs(cfg, Arc::new(fs.clone())).unwrap();
-        fill(&db).await;
+        fill(&db, true).await;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stopped_at = Arc::new(Mutex::new(None));

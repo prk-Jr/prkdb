@@ -40,12 +40,13 @@ enum Step {
 }
 
 /// StdVfs that records the steps of a release once armed, and can fail the nth. While the
-/// flag is set the disk is full: records and `LOG_STATE.tmp` cannot be written.
+/// flag is set, records and `LOG_STATE.tmp` cannot be written, as on a full disk, and
+/// records cannot be read.
 #[derive(Clone, Default)]
-struct StepVfs(
-    Arc<Mutex<Option<(Vec<Step>, Option<usize>)>>>,
-    Arc<AtomicBool>,
-);
+struct StepVfs(Arc<Mutex<Option<Armed>>>, Arc<AtomicBool>);
+
+/// The steps so far, and the one to fail.
+type Armed = (Vec<Step>, Option<usize>);
 
 impl StepVfs {
     fn arm(&self, fail_at: Option<usize>) {
@@ -95,6 +96,9 @@ impl VfsFile for StepFile {
 
 impl Vfs for StepVfs {
     fn open(&self, p: &Path, m: OpenMode) -> io::Result<Arc<dyn VfsFile>> {
+        if is_record(p) && self.1.load(Ordering::SeqCst) {
+            return Err(io::Error::other("injected read failure"));
+        }
         StdVfs.open(p, m)
     }
     fn create(&self, p: &Path) -> io::Result<Arc<dyn VfsFile>> {
@@ -365,16 +369,31 @@ fn a_record_that_cannot_be_written_is_not_left_behind() {
     assert_eq!(wal.record_release(&sealed[..DEAD]).unwrap(), upto);
 }
 
+/// The disk fills between the record and the log start. The record goes without another
+/// write, because LOG_STATE still names the current log start.
+#[test]
+fn a_record_is_removed_from_a_full_disk_when_the_log_start_never_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = StepVfs::default();
+    let (wal, sealed) = filled(dir.path(), &vfs);
+    let upto = wal.record_release(&sealed[..DEAD]).unwrap();
+    vfs.arm(Some(0)); // LOG_STATE.tmp's sync
+    assert!(wal.set_log_start(upto).is_err());
+    vfs.arm(None);
+    vfs.1.store(true, Ordering::SeqCst);
+    assert_eq!(wal.finish_release().unwrap(), 0);
+    assert_eq!(vfs.steps(), [Step::Forget]);
+    assert_released(dir.path(), 1, "full disk");
+}
+
 /// Failing to read the record is not damage: the open fails with the I/O error.
 #[test]
 fn an_unreadable_record_is_an_io_error() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, upto) = released(dir.path());
-    let path = record(dir.path(), upto);
-    std::fs::remove_file(&path).unwrap();
-    // Opens, but every read fails.
-    std::fs::create_dir(&path).unwrap();
-    let result = reopen(&StepVfs::default(), dir.path());
+    released(dir.path());
+    let vfs = StepVfs::default();
+    vfs.1.store(true, Ordering::SeqCst);
+    let result = reopen(&vfs, dir.path());
     assert!(matches!(result, Err(WalError::Io(_))), "{:?}", result.err());
 }
 

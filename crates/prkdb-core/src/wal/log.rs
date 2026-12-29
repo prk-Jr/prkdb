@@ -1561,15 +1561,18 @@ impl Wal {
         }
         let current = release::record_path(dir, log_start);
         if records.iter().any(|r| *r != current) {
-            // An update of LOG_STATE failed after its rename, so the file may already name
-            // the log start this record proves. Put the current one back first.
             let mut state = self
                 .shared
                 .log_state
                 .lock()
                 .expect("log state lock poisoned");
             let log = state.log;
-            self.update_log_state(&mut state, log)?;
+            // If an update of LOG_STATE failed after its rename, the file names the log
+            // start this record proves. Put the current one back first. If it failed
+            // before, nothing needs writing, which a full disk would not allow.
+            if LogState::read(vfs, dir)? != log {
+                self.update_log_state(&mut state, log)?;
+            }
         } else if removed == 0 {
             // An earlier attempt may have unlinked the segments and failed to sync.
             vfs.sync_dir(dir)?;
