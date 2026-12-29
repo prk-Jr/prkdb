@@ -464,6 +464,13 @@ impl Catalog {
 
         // Counter first: a crash after it wastes `id`, never hands it out twice.
         self.storage.put(&next_key, &after.to_be_bytes()).await?;
+        // An earlier allocation of `name`, cancelled or unconfirmed, may have left its entry
+        // queued. A log applies puts in order, so by now it is visible: keep its id.
+        if let Some(entry) = self.read_forward_at(name, &forward_key).await? {
+            let id = entry.id;
+            self.remember_reverse(name, id);
+            return Ok(Allocation { id, created: false });
+        }
         self.storage
             .put(&self.reverse_key(id)?, name.as_bytes())
             .await?;
@@ -711,8 +718,9 @@ mod tests {
             cat.recorded("orders").await.unwrap().as_ref(),
             Some(&expected)
         );
-        // Two forward lookups straddle the allocation lock, then one counter read.
-        assert_eq!(store.reads.swap(0, Ordering::Relaxed), 3);
+        // Forward lookups before and under the allocation lock, one counter read, and a
+        // last lookup once the counter is written.
+        assert_eq!(store.reads.swap(0, Ordering::Relaxed), 4);
         let reopened = Catalog::new(store.clone(), vec![]);
         assert_eq!(reopened.id_for_type(ty, "orders").await.unwrap().id, id);
         assert_eq!(
@@ -965,5 +973,67 @@ mod tests {
         a.id_for_name("x").await.unwrap();
         assert_eq!(b.lookup("x").await.unwrap(), None);
         assert_eq!(b.id_for_name("y").await.unwrap(), CollectionId(1));
+    }
+
+    /// A log applies queued puts in order even when their caller has gone. An allocation
+    /// abandoned with its entry queued still lands, so the next one must return its id: two
+    /// ids for one name would strand the records written under the first.
+    #[tokio::test]
+    async fn an_abandoned_allocation_that_lands_keeps_the_name() {
+        use tokio::sync::{mpsc, oneshot, Semaphore};
+        type Queued = (Vec<u8>, Vec<u8>, oneshot::Sender<()>);
+        struct Log {
+            inner: InMemoryAdapter,
+            queue: mpsc::UnboundedSender<Queued>,
+        }
+        #[async_trait::async_trait]
+        impl StorageAdapter for Log {
+            async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+                self.inner.get(key).await
+            }
+            async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+                let (done, applied) = oneshot::channel();
+                self.queue
+                    .send((key.to_vec(), value.to_vec(), done))
+                    .unwrap();
+                applied.await.unwrap();
+                Ok(())
+            }
+            async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+                self.inner.delete(key).await
+            }
+        }
+        let (queue, mut queued) = mpsc::unbounded_channel::<Queued>();
+        let inner = InMemoryAdapter::new();
+        let (reached, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let writer = (inner.clone(), reached.clone(), release.clone());
+        tokio::spawn(async move {
+            let (inner, reached, release) = writer;
+            let mut held = false;
+            while let Some((key, value, done)) = queued.recv().await {
+                if !held && key.ends_with(b"members") {
+                    held = true;
+                    reached.add_permits(1);
+                    release.acquire().await.unwrap().forget();
+                }
+                inner.put(&key, &value).await.unwrap();
+                let _ = done.send(());
+            }
+        });
+        let cat = Arc::new(Catalog::new(Arc::new(Log { inner, queue }), vec![]));
+        let allocate = || {
+            let cat = cat.clone();
+            tokio::spawn(async move { cat.id_for_name("members").await })
+        };
+        let abandoned = allocate();
+        reached.acquire().await.unwrap().forget();
+        abandoned.abort();
+        assert!(abandoned.await.unwrap_err().is_cancelled());
+        let next = allocate();
+        for _ in 0..100 {
+            tokio::task::yield_now().await; // past its own checks, onto its first put
+        }
+        release.add_permits(1);
+        assert_eq!(next.await.unwrap().unwrap(), CollectionId(1));
     }
 }
