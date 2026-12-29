@@ -2472,6 +2472,7 @@ dependencies = [
  "memcomparable",
  "mimalloc",
  "minicbor",
+ "once_cell",
  "papaya",
  "parking_lot 0.12.5",
  "pin-project",

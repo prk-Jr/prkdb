@@ -748,7 +748,10 @@ impl PrkDb {
         let Some(coll) = self.catalog.lookup(name).await.map_err(Error::Storage)? else {
             return Ok(());
         };
-        let registry = crate::index_maintenance::registry_for(self.storage.allocation_lock());
+        let registry = crate::index_maintenance::registry_for(
+            self.storage.allocation_lock(),
+            self.namespace.as_deref().unwrap_or_default(),
+        );
         let refuse = async {
             if self.catalog.is_indexed(name).await? {
                 return Err(StorageError::Validation(format!(

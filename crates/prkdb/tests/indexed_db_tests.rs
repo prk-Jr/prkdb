@@ -1017,16 +1017,19 @@ mod late_acks {
     }
 }
 
+fn reading(id: u64, value: i64) -> Reading {
+    Reading {
+        id,
+        value,
+        label: format!("l{value}"),
+    }
+}
+
 /// The ordered view a range or prefix query builds is kept in step with later writes:
 /// new values, moved values and deleted records.
 #[tokio::test]
 async fn range_and_prefix_queries_follow_writes_after_the_first_query() {
     let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
-    let reading = |id: u64, value: i64| Reading {
-        id,
-        value,
-        label: format!("l{value}"),
-    };
     db.insert_batch(&(0..50).map(|i| reading(i, i as i64)).collect::<Vec<_>>())
         .await
         .unwrap();
@@ -1082,6 +1085,7 @@ async fn every_indexed_write_is_one_wal_frame() {
     let frames = || wal_adapter.write_path_health().publishes_total;
     db.insert(&acct(1, "a", "1@x")).await.unwrap();
     db.insert(&acct(2, "a", "2@x")).await.unwrap();
+    // The first insert also allocated the collection and recorded its owner.
     let mut before = frames();
     let mut one_frame = |what: &str, frames_now: u64| {
         assert_eq!(
@@ -1115,6 +1119,25 @@ async fn every_indexed_write_is_one_wal_frame() {
         .await
         .unwrap();
     one_frame("delete_where", frames());
+    db.insert(&acct(10, "g", "10@x")).await.unwrap();
+    one_frame("insert", frames());
+    db.insert_batch(&[acct(11, "g", "11@x"), acct(12, "g", "12@x")])
+        .await
+        .unwrap();
+    one_frame("insert_batch", frames());
+    db.delete(&acct(10, "g", "10@x")).await.unwrap();
+    one_frame("delete", frames());
+    db.delete_batch(&[acct(11, "g", "11@x"), acct(12, "g", "12@x")])
+        .await
+        .unwrap();
+    one_frame("delete_batch", frames());
+    db.insert(&reading(1, 1)).await.unwrap();
+    before = frames();
+    let mut tx = db.transaction();
+    tx.insert(&acct(13, "h", "13@x")).unwrap();
+    tx.insert(&reading(2, 2)).unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(frames() - before, 1, "transaction over two collections");
 }
 
 /// Refuses one selected batch before admission, after its caller registered the write.

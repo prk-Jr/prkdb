@@ -3290,8 +3290,13 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
         if groups.is_empty() {
             return Ok(count);
         }
-        for group in &groups {
-            self.storage.catalog.mark_indexed(&group.name).await?;
+        for group in &mut groups {
+            let index = self
+                .storage
+                .field_indexes
+                .collection(group.coll, &group.name);
+            self.storage.manage(group.coll, &index, group.spec).await?;
+            group.index = Some(index);
         }
         self.storage.commit_groups(groups, None, false).await?;
         Ok(count)
@@ -3354,7 +3359,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         let (change_tx, _) = tokio::sync::broadcast::channel(1024);
         Self {
             catalog: Arc::new(Catalog::new(storage.clone(), Vec::new())),
-            field_indexes: im::registry_for(storage.allocation_lock()),
+            field_indexes: im::registry_for(storage.allocation_lock(), &[]),
             resolved: papaya::HashMap::new(),
             storage,
             indexes: Arc::new(RwLock::new(BTreeMap::new())),
@@ -3413,7 +3418,6 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         let Some(coll) = self.catalog.lookup_for::<T>().await? else {
             return Ok(None);
         };
-        self.catalog.mark_indexed(&T::persisted_name()).await?;
         im::loaded(
             &*self.storage,
             &self.field_indexes,
@@ -3483,14 +3487,14 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         Ok(results)
     }
 
-    /// Takes `T`'s collection `coll` for a read-modify-write ([`im::Exclusive`]). Marks the
-    /// collection as managed by `IndexedStorage` first, which the name-based record API
-    /// refuses to write (it would bypass the indexes and the unique checks).
+    /// Takes `T`'s collection `coll` for a read-modify-write ([`im::Exclusive`]), managed
+    /// by `IndexedStorage` first ([`Self::manage`]).
     async fn hold_collection<T: Indexed + Collection>(
         &self,
         coll: CollectionId,
     ) -> Result<im::Exclusive, StorageError> {
-        self.catalog.mark_indexed(&T::persisted_name()).await?;
+        let index = self.field_indexes.collection(coll, &T::persisted_name());
+        self.manage(coll, &index, IndexSpec::of::<T>()).await?;
         im::exclusive(
             &*self.storage,
             &self.field_indexes,
@@ -3499,6 +3503,25 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             IndexSpec::of::<T>(),
         )
         .await
+    }
+
+    /// Before a typed write to `coll`: marks it as managed by `IndexedStorage` in the
+    /// catalog unless it is ([`im::adopt`]).
+    async fn manage(
+        &self,
+        coll: CollectionId,
+        index: &CollectionIndex,
+        spec: IndexSpec,
+    ) -> Result<(), StorageError> {
+        if index.is_marked() {
+            return Ok(());
+        }
+        if self.catalog.is_indexed(&index.name).await? {
+            index.set_marked();
+            return Ok(());
+        }
+        let mark = self.catalog.mark_indexed(&index.name);
+        im::adopt(&*self.storage, index, coll, spec, mark).await
     }
 
     /// Commits `writes` to `T`'s collection `coll`. `want_existed`: see [`im::commit`].
@@ -3545,10 +3568,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             }
         };
         let index = self.field_indexes.collection(coll, &T::persisted_name());
-        if !index.is_marked() {
-            self.catalog.mark_indexed(&index.name).await?;
-            index.set_marked();
-        }
+        self.manage(coll, &index, IndexSpec::of::<T>()).await?;
         self.resolved.pin().insert(ty, (coll, index.clone()));
         Ok(Some((coll, index)))
     }
@@ -5058,10 +5078,9 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         T: Indexed + Collection + DeserializeOwned,
         F: FnOnce(&mut T),
     {
-        let Some(coll) = self.catalog.lookup_for::<T>().await? else {
+        let Some((coll, _)) = self.resolve::<T>(false).await? else {
             return Ok(None);
         };
-        self.catalog.mark_indexed(&T::persisted_name()).await?;
         let pk = encode_record_key(&[], coll, id)?;
         let held = im::reserve(
             &*self.storage,
@@ -5414,7 +5433,8 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         }
     }
 
-    /// Query by range on indexed field
+    /// Query by range on indexed field: from `start` up to, not including, `end`
+    /// ([`Self::query_range_lockfree`] includes both).
     /// Uses BTreeMap's efficient range iteration - O(log n + k) where k = results
     pub async fn query_range<T: Indexed + Collection + DeserializeOwned>(
         &self,
@@ -5810,6 +5830,8 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         let collection_index = indexes
             .entry(collection_name.into_owned())
             .or_insert_with(MemoryIndex::new);
+        // Rebuilt from the stored records: entries of an earlier build may be stale.
+        collection_index.compound_indexes.remove(index_name);
 
         for (primary_key, record) in records {
             let record = &record;
@@ -6149,7 +6171,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         T: Indexed + Collection + DeserializeOwned,
         F: Fn(&T) -> bool,
     {
-        let Some(coll) = self.catalog.lookup_for::<T>().await? else {
+        let Some((coll, _)) = self.resolve::<T>(false).await? else {
             return Ok(0);
         };
         // Select and delete as one write, with no other write registering in between.
@@ -6266,7 +6288,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         P: Fn(&T) -> bool,
         U: Fn(&mut T),
     {
-        let Some(coll) = self.catalog.lookup_for::<T>().await? else {
+        let Some((coll, _)) = self.resolve::<T>(false).await? else {
             return Ok(0);
         };
         // Select, change and write as one write, with no other write registering between.

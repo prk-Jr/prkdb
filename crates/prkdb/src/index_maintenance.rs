@@ -46,9 +46,11 @@
 //! The locks and indexes are shared by every `IndexedStorage` over one storage (keyed by
 //! the storage's [`allocation_lock`](StorageAdapter::allocation_lock), as the catalog's
 //! type registry is), so two wrappers over one storage enforce one unique index. An
-//! adapter without an allocation lock gets indexes per `IndexedStorage`. The catalog marks
-//! every collection `IndexedStorage` writes, and the name-based record API (HTTP, CLI)
-//! refuses to write a marked collection ([`unindexed_write`]).
+//! adapter without an allocation lock gets indexes per `IndexedStorage`. Each key namespace
+//! has its own registry: collection ids are allocated per namespace. The catalog marks every
+//! collection `IndexedStorage` writes ([`adopt`]), and the name-based record API (HTTP, CLI)
+//! refuses to write a marked collection. Until then a name-based write drops the
+//! collection's loaded indexes ([`unindexed_write`]), so a query never sees stale ones.
 //!
 //! # Memory
 //!
@@ -66,15 +68,18 @@
 //! # Index value encoding
 //!
 //! An index key is the field's value in an order-preserving, self-delimiting encoding of
-//! its JSON form (see [`encode_json_value`]): integers sort numerically whatever their
-//! width or sign (so `query_by("age", &30)` finds a `u32` field, as the JSON encoding did),
-//! floats numerically, strings bytewise, sequences and maps element by element. The JSON
+//! its JSON form (see [`encode_json_value`]): numbers sort by value whatever their type,
+//! width or sign (so `query_by("age", &30)` finds a `u32` field, as the JSON encoding did,
+//! and integer bounds select from an `f64` field), exactly for integers up to 128 bits
+//! (64 inside a sequence or map, where `serde_json` reads larger ones as floats), strings
+//! bytewise, sequences and maps element by element. The JSON
 //! text it replaced sorted `9` after `10` and `-1` after `5`, so range queries were wrong
 //! across digit counts. A string's encoding without its terminator is a byte prefix of the
 //! encoding of every string it prefixes, which is what `query_prefix` scans.
 
 use crate::keys::{collection_prefix, CollectionId};
 use dashmap::DashMap;
+use once_cell::race::OnceBox;
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use prkdb_types::error::StorageError;
 use prkdb_types::index::{IndexDef, Indexed};
@@ -94,9 +99,9 @@ use std::sync::{Arc, OnceLock, PoisonError, Weak};
 const TAG_NULL: u8 = 0x10;
 const TAG_FALSE: u8 = 0x20;
 const TAG_TRUE: u8 = 0x21;
-const TAG_NEG_INT: u8 = 0x30;
-const TAG_INT: u8 = 0x31;
-const TAG_FLOAT: u8 = 0x40;
+const TAG_NEGATIVE: u8 = 0x30;
+const TAG_ZERO: u8 = 0x31;
+const TAG_POSITIVE: u8 = 0x32;
 const TAG_STR: u8 = 0x50;
 const TAG_SEQ: u8 = 0x60;
 const TAG_MAP: u8 = 0x70;
@@ -132,15 +137,16 @@ fn encode_simple_json(json: &[u8]) -> Option<Vec<u8>> {
         }
         b'-' | b'0'..=b'9' => {
             let text = std::str::from_utf8(json).ok()?;
-            let mut out = Vec::with_capacity(9);
-            if let Ok(u) = text.parse::<u64>() {
-                out.push(TAG_INT);
-                out.extend_from_slice(&u.to_be_bytes());
+            let (negative, magnitude) = if let Ok(u) = text.parse::<u64>() {
+                (false, u.into())
+            } else if let Ok(u) = text.parse::<u128>() {
+                (false, u)
             } else {
-                let i = text.parse::<i64>().ok().filter(|i| *i < 0)?;
-                out.push(TAG_NEG_INT);
-                out.extend_from_slice(&((i as u64) ^ (1 << 63)).to_be_bytes());
-            }
+                let i = text.parse::<i128>().ok().filter(|i| *i < 0)?;
+                (true, i.unsigned_abs())
+            };
+            let mut out = Vec::with_capacity(number_len(magnitude));
+            write_number(negative, magnitude, 0, &mut out);
             Some(out)
         }
         _ => None,
@@ -196,16 +202,11 @@ fn write_value(value: &serde_json::Value, out: &mut Vec<u8>) {
         Value::Bool(b) => out.push(if *b { TAG_TRUE } else { TAG_FALSE }),
         Value::Number(n) => {
             if let Some(u) = n.as_u64() {
-                out.push(TAG_INT);
-                out.extend_from_slice(&u.to_be_bytes());
+                write_number(false, u.into(), 0, out);
             } else if let Some(i) = n.as_i64() {
-                // Negative (non-negative values took the branch above): flipping the sign
-                // bit makes the two's-complement bytes sort numerically.
-                out.push(TAG_NEG_INT);
-                out.extend_from_slice(&((i as u64) ^ (1 << 63)).to_be_bytes());
+                write_number(i < 0, i.unsigned_abs().into(), 0, out);
             } else {
-                out.push(TAG_FLOAT);
-                out.extend_from_slice(&float_key(n.as_f64().unwrap_or(f64::NAN)));
+                write_float(n.as_f64().unwrap_or(f64::NAN), out);
             }
         }
         Value::String(s) => {
@@ -244,16 +245,60 @@ fn write_str_body(bytes: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// IEEE-754 bits rearranged so the bytes sort numerically; `-0.0` is `0.0`.
-fn float_key(f: f64) -> [u8; 8] {
-    let f = if f == 0.0 { 0.0 } else { f };
-    let bits = f.to_bits();
-    let key = if bits >> 63 == 1 {
-        !bits
+/// Length of [`write_number`]'s encoding of `mantissa`.
+fn number_len(mantissa: u128) -> usize {
+    if mantissa == 0 {
+        1
+    } else if (mantissa << mantissa.leading_zeros()) as u64 == 0 {
+        12
     } else {
-        bits ^ (1 << 63)
+        20
+    }
+}
+
+/// `±mantissa × 2^exponent`, exactly, so that numbers sort by value whatever type wrote
+/// them: `10`, `10.0` and `10u128` are one key, and integer bounds select floats.
+///
+/// After a tag for the sign come the exponent of the leading bit (biased, big-endian) and
+/// the mantissa shifted to start at its top bit: 64 bits, then `0`, or `1` and the low 64
+/// bits if any is set. A negative number's bytes are complemented, reversing their order.
+fn write_number(negative: bool, mantissa: u128, exponent: i32, out: &mut Vec<u8>) {
+    if mantissa == 0 {
+        out.push(TAG_ZERO);
+        return;
+    }
+    let shift = mantissa.leading_zeros();
+    let mantissa = mantissa << shift;
+    // -1073 (the smallest subnormal) to 1024 (the largest float), 1 to 128 for integers.
+    let leading = (exponent + 128 - shift as i32 + 2048) as u16;
+    let flip = if negative { 0xFF } else { 0x00 };
+    out.push(if negative { TAG_NEGATIVE } else { TAG_POSITIVE });
+    let start = out.len();
+    out.extend_from_slice(&leading.to_be_bytes());
+    out.extend_from_slice(&((mantissa >> 64) as u64).to_be_bytes());
+    let low = mantissa as u64;
+    out.push(u8::from(low != 0));
+    if low != 0 {
+        out.extend_from_slice(&low.to_be_bytes());
+    }
+    for byte in &mut out[start..] {
+        *byte ^= flip;
+    }
+}
+
+fn write_float(f: f64, out: &mut Vec<u8>) {
+    if !f.is_finite() {
+        // JSON has no such number: serde_json writes them as `null`.
+        out.push(TAG_NULL);
+        return;
+    }
+    let bits = f.to_bits();
+    let fraction = bits & ((1 << 52) - 1);
+    let (mantissa, exponent) = match ((bits >> 52) & 0x7FF) as i32 {
+        0 => (fraction, -1074),
+        e => (fraction | (1 << 52), e - 1075),
     };
-    key.to_be_bytes()
+    write_number(f.is_sign_negative(), mantissa.into(), exponent, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +501,36 @@ impl PkSet {
 /// values take different locks, so concurrent writers to one collection do not queue on a
 /// single lock.
 const SHARDS: usize = 256;
+
+/// [`SHARDS`] locks, each allocated when its shard is first locked for a write. A
+/// collection's first insert touches two shards; building all 512 up front cost it
+/// 150 KB, as every small collection then kept. A shard, once allocated, is never replaced,
+/// so its lock is one lock for the collection's lifetime.
+#[derive(Debug)]
+struct Shards256<T>(Box<[OnceBox<Mutex<T>>]>);
+
+impl<T: Default> Shards256<T> {
+    fn new() -> Self {
+        Self((0..SHARDS).map(|_| OnceBox::new()).collect())
+    }
+
+    /// Shard `i`, allocated if this is its first use.
+    fn at(&self, i: usize) -> &Mutex<T> {
+        self.0[i].get_or_init(Box::default)
+    }
+
+    /// Shard `i`, unless nothing was ever stored in it.
+    fn get(&self, i: usize) -> Option<&Mutex<T>> {
+        self.0[i].get()
+    }
+
+    /// The allocated shards, in order. A shard allocated meanwhile may be missed: callers
+    /// that need every registration hold `meta` or the namespace, as they must to lock the
+    /// shards one at a time.
+    fn iter(&self) -> impl Iterator<Item = &Mutex<T>> {
+        self.0.iter().filter_map(OnceBox::get)
+    }
+}
 
 /// The keys of one shard: in-flight writes, and each indexed key's current values with the
 /// sequence number of the write that set them. A collection without indexes keeps no
@@ -775,7 +850,7 @@ impl Drop for QueuedTicket {
             return;
         }
         let next = {
-            let mut shard = self.index.keys[self.index.key_shard(&self.pk)].lock();
+            let mut shard = self.index.keys.at(self.index.key_shard(&self.pk)).lock();
             let queued = shard
                 .queues
                 .as_mut()
@@ -830,7 +905,7 @@ impl Drop for ReservedKeys {
         }
         let mut wake: SmallVec<[Arc<Ticket>; 1]> = SmallVec::new();
         for pk in &self.keys {
-            let mut shard = self.index.keys[self.index.key_shard(pk)].lock();
+            let mut shard = self.index.keys.at(self.index.key_shard(pk)).lock();
             let ours = shard
                 .reservations
                 .as_ref()
@@ -940,8 +1015,8 @@ pub(crate) struct CollectionIndex {
     quarantined: tokio::sync::Notify,
     quarantine_set: std::sync::atomic::AtomicBool,
     meta: RwLock<Meta>,
-    keys: Box<[Mutex<KeyShard>]>,
-    values: Box<[Mutex<ValueShard>]>,
+    keys: Shards256<KeyShard>,
+    values: Shards256<ValueShard>,
     hasher: Fast,
     /// The collection's `#[index(unique)]` fields, set by the first load. A unique value's
     /// entries and claims live in the shard of `(field, value)`, so one lock covers its
@@ -975,7 +1050,10 @@ impl FieldIndexes<'_> {
                 .map(|entry| entry.pks.iter().map(|pk| pk.to_vec()).collect())
                 .unwrap_or_default()
         };
-        let mut pks = pick(&self.0.values[self.0.value_shard(field, value)].lock());
+        let Some(shard) = self.0.values.get(self.0.value_shard(field, value)) else {
+            return Vec::new();
+        };
+        let mut pks = pick(&shard.lock());
         pks.sort_unstable();
         pks
     }
@@ -1099,8 +1177,8 @@ impl CollectionIndex {
             quarantined: tokio::sync::Notify::new(),
             quarantine_set: std::sync::atomic::AtomicBool::new(false),
             meta: RwLock::new(Meta::default()),
-            keys: (0..SHARDS).map(|_| Mutex::default()).collect(),
-            values: (0..SHARDS).map(|_| Mutex::default()).collect(),
+            keys: Shards256::new(),
+            values: Shards256::new(),
             hasher: Fast::default(),
             unique: OnceLock::new(),
             fields: OnceLock::new(),
@@ -1201,7 +1279,7 @@ impl CollectionIndex {
     async fn drain(&self) -> Result<(), StorageError> {
         self.check_healthy()?;
         let mut outcomes: SmallVec<[Arc<Submitted>; 1]> = SmallVec::new();
-        for shard in &self.keys {
+        for shard in self.keys.iter() {
             for pending in shard.lock().pending.values_mut() {
                 outcomes.push(
                     pending
@@ -1280,18 +1358,46 @@ impl CollectionIndex {
                 .records
                 .insert(pk, (0, Some(record)));
         }
+        for def in defs.iter().filter(|def| def.unique) {
+            let shared = values
+                .iter()
+                .filter_map(|shard| shard.postings(def.field))
+                .flat_map(|postings| postings.values())
+                .filter(|entry| entry.pks.len() > 1)
+                .count();
+            if shared > 0 {
+                // Written before enforcement, or by an adapter without atomic batches.
+                tracing::warn!(
+                    collection = &*self.name,
+                    field = def.field,
+                    values = shared,
+                    "stored records share values of a unique index; writes that keep such a \
+                     value are refused until the duplicates are changed or deleted"
+                );
+            }
+        }
         let mut meta = self.meta.write();
         if meta.quarantine.is_some() {
             return;
         }
-        for (shard, fresh) in self.keys.iter().zip(keys) {
-            let mut shard = shard.lock();
-            shard.records = fresh.records;
+        for (i, fresh) in keys.into_iter().enumerate() {
+            if !fresh.records.is_empty() {
+                self.keys.at(i).lock().records = fresh.records;
+            } else if let Some(shard) = self.keys.get(i) {
+                shard.lock().records = fresh.records;
+            }
         }
-        for (shard, fresh) in self.values.iter().zip(values) {
-            let mut shard = shard.lock();
-            shard.postings = fresh.postings;
-            shard.ordered.clear();
+        for (i, fresh) in values.into_iter().enumerate() {
+            let shard = if fresh.postings.is_empty() {
+                self.values.get(i)
+            } else {
+                Some(self.values.at(i))
+            };
+            if let Some(shard) = shard {
+                let mut shard = shard.lock();
+                shard.postings = fresh.postings;
+                shard.ordered.clear();
+            }
         }
         meta.loaded = true;
     }
@@ -1319,13 +1425,14 @@ impl CollectionIndex {
         let unique = |field: &str| defs.iter().any(|d| d.unique && d.field == field);
         for write in writes.iter_mut() {
             let next = write.next.as_mut().map(|n| std::mem::take(&mut n.values));
-            let mut keys = self.keys[write.shard].lock();
+            let mut keys = self.keys.at(write.shard).lock();
             if indexed {
                 if acked {
                     self.apply(&mut keys, &write.pk, write.seq, next, &unique);
                 } else {
                     for (field, value) in next.iter().flatten().filter(|(f, _)| unique(f)) {
-                        self.values[self.value_shard(field, value)]
+                        self.values
+                            .at(self.value_shard(field, value))
                             .lock()
                             .release(field, value, &write.pk);
                     }
@@ -1375,7 +1482,8 @@ impl CollectionIndex {
             MapEntry::Occupied(o) if o.get().0 > seq => {
                 // Superseded: only the claims go.
                 for (field, value) in next_values.iter().filter(|(f, _)| unique(f)) {
-                    self.values[self.value_shard(field, value)]
+                    self.values
+                        .at(self.value_shard(field, value))
                         .lock()
                         .release(field, value, pk);
                 }
@@ -1385,7 +1493,8 @@ impl CollectionIndex {
             MapEntry::Vacant(_) => Vec::new(),
         };
         for (field, value) in prior.iter().filter(|e| !next_values.contains(e)) {
-            self.values[self.value_shard(field, value)]
+            self.values
+                .at(self.value_shard(field, value))
                 .lock()
                 .remove(field, value, pk);
         }
@@ -1394,7 +1503,7 @@ impl CollectionIndex {
             let is_unique = unique(field);
             if added || is_unique {
                 // A unique value's entry and claim share a shard: one lock moves it.
-                let mut shard = self.values[self.value_shard(field, value)].lock();
+                let mut shard = self.values.at(self.value_shard(field, value)).lock();
                 if added {
                     shard.add(field, value, pk, is_unique);
                 } else {
@@ -1455,7 +1564,7 @@ impl Drop for Exclusive {
         if let Some(keys) = &self.keys {
             let mut granted: SmallVec<[Arc<Ticket>; 1]> = SmallVec::new();
             for pk in keys {
-                let mut shard = self.index.keys[self.index.key_shard(pk)].lock();
+                let mut shard = self.index.keys.at(self.index.key_shard(pk)).lock();
                 if let Some(next) = hand_off(&mut shard, pk) {
                     granted.push(next);
                 }
@@ -1666,12 +1775,17 @@ impl IndexRegistry {
     }
 }
 
-type Registries = std::sync::Mutex<Vec<(Weak<tokio::sync::Mutex<()>>, Arc<IndexRegistry>)>>;
+/// Storage (by its allocation lock), key namespace, registry.
+type Registries =
+    std::sync::Mutex<Vec<(Weak<tokio::sync::Mutex<()>>, Box<[u8]>, Arc<IndexRegistry>)>>;
 
-/// The registry shared by every `IndexedStorage` over the storage whose allocation lock is
-/// `lock` (a fresh one when the storage has none). Entries for dropped storages are
-/// pruned, so a reopened storage starts empty and rebuilds.
-pub(crate) fn registry_for(lock: Option<Arc<tokio::sync::Mutex<()>>>) -> Arc<IndexRegistry> {
+/// The registry of key namespace `ns` over the storage whose allocation lock is `lock`,
+/// shared by everything that writes there (a fresh one when the storage has none). Entries
+/// for dropped storages are pruned, so a reopened storage starts empty and rebuilds.
+pub(crate) fn registry_for(
+    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    ns: &[u8],
+) -> Arc<IndexRegistry> {
     static REGISTRIES: OnceLock<Registries> = OnceLock::new();
     let Some(lock) = lock else {
         return Arc::new(IndexRegistry::default());
@@ -1680,24 +1794,53 @@ pub(crate) fn registry_for(lock: Option<Arc<tokio::sync::Mutex<()>>>) -> Arc<Ind
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    all.retain(|(owner, _)| owner.strong_count() > 0);
-    if let Some((_, registry)) = all
+    all.retain(|(owner, _, _)| owner.strong_count() > 0);
+    if let Some((_, _, registry)) = all
         .iter()
-        .find(|(owner, _)| owner.upgrade().is_some_and(|l| Arc::ptr_eq(&l, &lock)))
+        .find(|(owner, n, _)| **n == *ns && owner.upgrade().is_some_and(|l| Arc::ptr_eq(&l, &lock)))
     {
         return registry.clone();
     }
     let registry = Arc::new(IndexRegistry::default());
-    all.push((Arc::downgrade(&lock), registry.clone()));
+    all.push((Arc::downgrade(&lock), ns.into(), registry.clone()));
     registry
 }
 
-/// Whether `e` says the write was refused before it was queued (nothing can land).
-fn refused_before_queueing(e: &StorageError) -> bool {
-    matches!(
-        e,
-        StorageError::WriteBackpressure(_) | StorageError::WriteAbandoned(_)
-    )
+/// Whether `e` says that none of the write's `ops` operations can land. An invalid single
+/// operation (a record over the frame limit) says so; an adapter that applies a batch one
+/// operation at a time may have applied some before the invalid one.
+fn definitely_refused(e: &StorageError, ops: usize) -> bool {
+    match e {
+        StorageError::WriteBackpressure(_) | StorageError::WriteAbandoned(_) => true,
+        StorageError::Validation(_) => ops == 1,
+        _ => false,
+    }
+}
+
+/// Takes collection `coll` for `IndexedStorage` before its first typed write there: `mark`
+/// records it in the catalog, from when on the name-based API refuses to write it.
+///
+/// Under `write`, which every name-based write takes to check the mark, so each one either
+/// finishes before the indexes are read here or sees the mark. A record that does not
+/// decode fails this before `mark`: the name-based API that wrote it can still repair it.
+pub(crate) async fn adopt<S, F>(
+    storage: &S,
+    index: &CollectionIndex,
+    coll: CollectionId,
+    spec: IndexSpec,
+    mark: F,
+) -> Result<(), StorageError>
+where
+    S: StorageAdapter + ?Sized,
+    F: std::future::Future<Output = Result<(), StorageError>>,
+{
+    let _write = index.healthy_wait(index.write.lock()).await?;
+    // Loaded indexes may still miss a name-based write in flight; it drops them when done.
+    index.drain().await?;
+    load_locked(storage, coll, spec, index).await?;
+    index.healthy_wait(mark).await??;
+    index.set_marked();
+    Ok(())
 }
 
 /// This assurance is added only by input preparation, before invoking a callback.
@@ -1772,6 +1915,7 @@ where
     index.healthy_wait(refuse).await??;
     index.in_flight.fetch_add(1, Ordering::SeqCst);
     drop(guard);
+    let count = ops.len();
     let completion_indexes = smallvec::smallvec![index.clone()];
     StartedTail::start(
         async move {
@@ -1779,7 +1923,13 @@ where
                 Ok(ack) => ack.await,
                 Err(e) => Err(e),
             };
-            if acked.as_ref().is_err_and(|e| !refused_before_queueing(e)) {
+            let refused = acked.as_ref().is_err_and(|e| definitely_refused(e, count));
+            if !refused && index.is_loaded() {
+                // A query loaded the indexes before this write: they do not have it. The
+                // next use rebuilds them, once `in_flight` says this write has settled.
+                index.unload();
+            }
+            if acked.is_err() && !refused {
                 let settlement_indexes = smallvec::smallvec![index.clone()];
                 tokio::spawn(guarded_tail(
                     async move {
@@ -2027,8 +2177,8 @@ type Shards = SmallVec<[usize; 2]>;
 type Guards<'a, T> = SmallVec<[(usize, MutexGuard<'a, T>); 2]>;
 
 /// Locks the shards at `indices` (sorted, distinct) of `shards`, in order.
-fn lock_all<'a, T>(shards: &'a [Mutex<T>], indices: &[usize]) -> Guards<'a, T> {
-    indices.iter().map(|&i| (i, shards[i].lock())).collect()
+fn lock_all<'a, T: Default>(shards: &'a Shards256<T>, indices: &[usize]) -> Guards<'a, T> {
+    indices.iter().map(|&i| (i, shards.at(i).lock())).collect()
 }
 
 fn guard_for<'g, T>(
@@ -2426,6 +2576,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
         }
     }
 
+    let count = ops.len();
     let tail = StartedTail::start(
         async move {
             // Set on every path out of here, so later writes to the same keys never wait on
@@ -2470,7 +2621,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
                     Ok(prepared)
                 }
                 Err(e) => {
-                    if refused_before_queueing(&e) {
+                    if definitely_refused(&e, count) {
                         for p in &mut prepared {
                             p.index.finish(p.defs, &mut p.writes, false);
                         }
@@ -3147,6 +3298,92 @@ mod tests {
             encode_json_value(&serde_json::to_vec(&1.5f32).unwrap()).unwrap(),
             key(1.5f64)
         );
+    }
+
+    /// One order over every number: integers of any width and floats, compared by value.
+    #[test]
+    fn numbers_of_every_type_encode_in_one_numeric_order() {
+        let ascending = [
+            key(f64::MIN),
+            key(i128::MIN),
+            key(i128::MIN + 1),
+            key(i64::MIN),
+            key(i64::MIN + 1),
+            key(-10),
+            key(-3.5),
+            key(-1),
+            key(-f64::MIN_POSITIVE),
+            key(-5e-324),
+            key(0),
+            key(5e-324),
+            key(f64::MIN_POSITIVE),
+            key(0.5),
+            key(1),
+            key(1.5),
+            key(9),
+            key(10),
+            key((1u64 << 53) - 1),
+            key(1u64 << 53),
+            key((1u64 << 53) + 1), // not an f64
+            key(u64::MAX),
+            key(1u128 << 64),
+            key((1u128 << 64) + 1),
+            key(1u128 << 100),
+            key((1u128 << 100) + 1),
+            key(u128::MAX),
+            key(f64::MAX),
+        ];
+        for (i, pair) in ascending.windows(2).enumerate() {
+            assert!(pair[0] < pair[1], "position {i}");
+        }
+        for (int, float) in [(0, 0.0), (0, -0.0), (10, 10.0), (-7, -7.0)] {
+            assert_eq!(key(int), key(float));
+        }
+        assert_eq!(key(1u128 << 100), key((1u128 << 100) as f64));
+        assert_eq!(key(f64::NAN), key(()), "JSON writes both as null");
+        for n in [0, 1, u64::MAX.into(), (1 << 64) + 1, 1 << 100, u128::MAX] {
+            let mut out = Vec::new();
+            write_number(false, n, 0, &mut out);
+            assert_eq!(out.len(), number_len(n));
+        }
+    }
+
+    /// A small collection does not pay for shards it never uses.
+    #[test]
+    fn a_first_insert_allocates_only_the_shards_it_writes() {
+        let index = CollectionIndex::new("lazy");
+        assert_eq!(index.keys.iter().count() + index.values.iter().count(), 0);
+        let defs = [IndexDef {
+            field: "f",
+            unique: false,
+        }];
+        let value = IndexValue {
+            ordered: key(7u64),
+            json: Box::new(*b"7"),
+        };
+        index.install(&defs, vec![(Pk::from_static(b"pk"), vec![("f", value)])]);
+        assert_eq!(index.keys.iter().count(), 1);
+        assert_eq!(index.values.iter().count(), 1);
+        assert!(index
+            .read(|fields| fields.lookup("f", &key(8u64)))
+            .unwrap()
+            .is_empty());
+        assert_eq!(index.values.iter().count(), 1, "a lookup allocates none");
+    }
+
+    #[test]
+    fn only_a_single_invalid_operation_is_known_not_to_have_landed() {
+        let invalid = StorageError::Validation("too large".into());
+        assert!(definitely_refused(&invalid, 1));
+        assert!(!definitely_refused(&invalid, 2));
+        assert!(definitely_refused(
+            &StorageError::WriteBackpressure("full".into()),
+            2
+        ));
+        assert!(!definitely_refused(
+            &StorageError::Internal("unknown".into()),
+            1
+        ));
     }
 
     #[test]
