@@ -465,7 +465,8 @@ async fn crash_after_each_remove_finishes_removal_on_reopen() {
 #[tokio::test]
 async fn crash_before_the_release_sync_dir_finishes_removal_on_reopen() {
     // One directory sync covers the whole release, so it runs with both removals
-    // pending. `AfterRemove(1)` above covers the crash between the two.
+    // pending. FaultFs reverts unsynced removals together; wal_compaction.rs reopens
+    // every subset of them.
     crash_at(CrashPoint::BeforeSyncDir(2)).await;
 }
 

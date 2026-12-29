@@ -76,7 +76,8 @@ pub type CommitHook = Box<dyn FnOnce(RecordLoc) + Send>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WalHealth {
     Healthy,
-    /// Requests are queued and no batch completed for longer than the stall bound.
+    /// Requests are queued and no batch or Fast catch-up sync completed for longer than
+    /// the stall bound.
     Stalled {
         queued_bytes: usize,
         oldest_ms: u64,
@@ -197,6 +198,12 @@ fn remove_leftovers_before(
         }
         // Ending short of `next` is a gap an interrupted release may leave.
         check_whole(&path, &scan, scan.next_lsn)?;
+    }
+    if leftovers > 0 {
+        // A process killed between LOG_STATE's rename and its directory sync leaves a log
+        // start only the page cache holds. Make it durable before unlinking what it
+        // releases, or a power cut could keep the unlinks and lose the log start.
+        vfs.sync_dir(dir)?;
     }
     for &first in &segment_lsns[..leftovers] {
         let path = dir.join(segment_file_name(first));

@@ -145,6 +145,9 @@ fn a_drop_waits_for(barrier: Barrier) {
     let (returned, drop_returned) = mpsc::channel();
     let dropping = std::thread::spawn(move || {
         drop(db);
+        // A barrier the close skipped is still armed. Disarm it, so that the wait below
+        // fails instead of hanging.
+        vfs.0.lock().unwrap().take();
         returned.send(()).unwrap();
     });
     at_barrier

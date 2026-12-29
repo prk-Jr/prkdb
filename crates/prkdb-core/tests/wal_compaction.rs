@@ -372,7 +372,16 @@ impl Vfs for StepVfs {
 /// A log whose first `released` segments are fully elided and below the durable log
 /// start, but still on disk. Returns their first LSNs and the log start.
 fn released_prefix(dir: &Path, vfs: &StepVfs, released: usize) -> (Wal, Vec<Lsn>, Lsn) {
-    let (wal, _) = Wal::open(Arc::new(vfs.clone()), dir, opts(), 1, &mut |_, _, _| Ok(())).unwrap();
+    released_prefix_with(dir, vfs, released, opts())
+}
+
+fn released_prefix_with(
+    dir: &Path,
+    vfs: &StepVfs,
+    released: usize,
+    opts: WalOptions,
+) -> (Wal, Vec<Lsn>, Lsn) {
+    let (wal, _) = Wal::open(Arc::new(vfs.clone()), dir, opts, 1, &mut |_, _, _| Ok(())).unwrap();
     for i in 0..60u8 {
         wal.append_blocking(vec![i; 40], None).unwrap();
     }
@@ -446,11 +455,21 @@ fn a_failed_release_reports_the_error_and_a_reopen_finishes_it() {
 /// release may leave any subset of the released segments, gaps included.
 #[test]
 fn every_subset_of_released_segments_is_recovered() {
+    for front_release in [FrontRelease::ElidedOnly, FrontRelease::Retention] {
+        every_subset_is_recovered(front_release);
+    }
+}
+
+fn every_subset_is_recovered(front_release: FrontRelease) {
+    let opts = || WalOptions {
+        front_release,
+        ..opts()
+    };
     let mut clean_open = 0;
     for kept in 0..1u32 << 4 {
         let dir = tempfile::tempdir().unwrap();
         let vfs = StepVfs::default();
-        let (wal, firsts, upto) = released_prefix(dir.path(), &vfs, 4);
+        let (wal, firsts, upto) = released_prefix_with(dir.path(), &vfs, 4, opts());
         wal.close().unwrap();
         for (i, first) in firsts.iter().enumerate() {
             if kept & (1 << i) == 0 {
@@ -473,19 +492,21 @@ fn every_subset_of_released_segments_is_recovered() {
         assert_eq!(seen, (upto..=60).collect::<Vec<_>>(), "kept {kept:04b}");
         assert_eq!(wal.segments().first(), Some(&upto), "kept {kept:04b}");
         assert!(firsts.iter().all(|f| !wal_path(dir.path(), *f).exists()));
-        // Every leftover goes under one sync, before the open uses the log. Without any,
-        // the open costs nothing extra.
+        // The log start may have been read from a rename no sync covers yet, so the
+        // directory is synced before the first unlink. One more sync covers them all.
+        // Without a leftover, the open costs nothing extra.
         let steps = vfs.steps();
         if kept == 0 {
             clean_open = steps.len();
             continue;
         }
         let leftovers = kept.count_ones() as usize;
-        assert_eq!(steps.len(), clean_open + leftovers + 1, "{steps:?}");
+        assert_eq!(steps.len(), clean_open + leftovers + 2, "{steps:?}");
         let start = steps
             .iter()
             .position(|s| matches!(s, Step::Remove(_)))
             .expect("a leftover was removed");
+        assert_eq!(steps[start - 1], Step::SyncDir, "{steps:?}");
         assert!(steps[start..start + leftovers]
             .iter()
             .all(|s| matches!(s, Step::Remove(_))));
