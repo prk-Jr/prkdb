@@ -106,20 +106,18 @@ const MAX_BOUNDARIES: usize = (MAX_LEN as usize - V2_LEN) / 8;
 pub(super) struct StateFile {
     pub log: LogState,
     clean_close_lsn: Lsn,
+    restarts: Restarts,
+}
+
+/// Where each unclean Fast session ended. Only [`StateFile::begin`] adds to it, so it is
+/// fixed once a log is open and its readers need no lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Restarts {
     boundary_base: u32,
     boundaries: Vec<Lsn>,
 }
 
-impl StateFile {
-    fn clean(log: LogState) -> Self {
-        Self {
-            log,
-            clean_close_lsn: 1,
-            boundary_base: 0,
-            boundaries: Vec::new(),
-        }
-    }
-
+impl Restarts {
     pub fn session(&self) -> u64 {
         u64::from(self.boundary_base) + self.boundaries.len() as u64
     }
@@ -135,11 +133,29 @@ impl StateFile {
             .get(index)
             .is_some_and(|&first| lsn >= first)
     }
+}
+
+impl StateFile {
+    fn clean(log: LogState) -> Self {
+        Self {
+            log,
+            clean_close_lsn: 1,
+            restarts: Restarts {
+                boundary_base: 0,
+                boundaries: Vec::new(),
+            },
+        }
+    }
+
+    pub fn restarts(&self) -> &Restarts {
+        &self.restarts
+    }
 
     /// Check before repairing a torn tail. Damage to a known synced
     /// prefix must leave the original segment intact for recovery.
     pub fn check_recovery(&self, dir: &Path, next: Lsn) -> Result<(), WalError> {
-        if self.boundaries.last().is_some_and(|&n| n > next) || self.clean_close_lsn > next {
+        if self.restarts.boundaries.last().is_some_and(|&n| n > next) || self.clean_close_lsn > next
+        {
             return Err(WalError::CorruptSegment {
                 path: dir.join(LOG_STATE_FILE),
                 offset: 0,
@@ -158,20 +174,20 @@ impl StateFile {
     ) -> Result<(), WalError> {
         self.check_recovery(dir, next)?;
         if self.clean_close_lsn == 0 {
-            self.boundaries.push(next);
+            self.restarts.boundaries.push(next);
         } else if !fast {
             // A previous recovery may have died between renaming its clean
             // boundary file and syncing the directory. Make the visible
             // history durable before allowing any refill of the recovered tail.
-            if !self.boundaries.is_empty() {
+            if !self.restarts.boundaries.is_empty() {
                 vfs.sync_dir(dir)?;
             }
             return Ok(());
         }
         // Reserve one boundary before admitting Fast writes. Never discard
         // old evidence to fit the file or prevent a final Durable recovery.
-        if self.boundaries.len() > MAX_BOUNDARIES
-            || (fast && self.boundaries.len() == MAX_BOUNDARIES)
+        if self.restarts.boundaries.len() > MAX_BOUNDARIES
+            || (fast && self.restarts.boundaries.len() == MAX_BOUNDARIES)
         {
             return Err(WalError::Recovery(
                 "LOG_STATE restart history full, Fast writes refused".into(),
@@ -201,16 +217,16 @@ impl StateFile {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(V2_LEN + self.boundaries.len() * 8);
+        let mut out = Vec::with_capacity(V2_LEN + self.restarts.boundaries.len() * 8);
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&LOG_STATE_VERSION.to_le_bytes());
         out.extend_from_slice(&self.log.log_start.to_le_bytes());
         out.extend_from_slice(&self.log.deletes_compacted_through.to_le_bytes());
         out.extend_from_slice(&0u64.to_le_bytes());
         out.extend_from_slice(&self.clean_close_lsn.to_le_bytes());
-        out.extend_from_slice(&self.boundary_base.to_le_bytes());
-        out.extend_from_slice(&(self.boundaries.len() as u32).to_le_bytes());
-        for boundary in &self.boundaries {
+        out.extend_from_slice(&self.restarts.boundary_base.to_le_bytes());
+        out.extend_from_slice(&(self.restarts.boundaries.len() as u32).to_le_bytes());
+        for boundary in &self.restarts.boundaries {
             out.extend_from_slice(&boundary.to_le_bytes());
         }
         out.extend_from_slice(&crc32fast::hash(&out).to_le_bytes());
@@ -274,8 +290,10 @@ impl StateFile {
         Ok(Self {
             log,
             clean_close_lsn,
-            boundary_base,
-            boundaries,
+            restarts: Restarts {
+                boundary_base,
+                boundaries,
+            },
         })
     }
 
@@ -487,15 +505,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fs = crate::vfs::StdVfs;
         let mut state = StateFile::clean(LogState::default());
-        state.boundaries = vec![1; MAX_BOUNDARIES - 1];
+        state.restarts.boundaries = vec![1; MAX_BOUNDARIES - 1];
         state.begin(&fs, dir.path(), 1, true).unwrap();
         assert!(state.begin(&fs, dir.path(), 2, true).is_err());
         let mut recovered = StateFile::read(&fs, dir.path()).unwrap();
         recovered.begin(&fs, dir.path(), 2, false).unwrap();
         let mut again = StateFile::read(&fs, dir.path()).unwrap();
-        assert_eq!(again.session(), MAX_BOUNDARIES as u64);
-        assert!(again.diverged(1, 0));
-        assert!(!again.diverged(1, again.session() - 1));
+        assert_eq!(again.restarts.session(), MAX_BOUNDARIES as u64);
+        assert!(again.restarts.diverged(1, 0));
+        assert!(!again.restarts.diverged(1, again.restarts.session() - 1));
         assert!(again.begin(&fs, dir.path(), 2, true).is_err());
         assert_eq!(StateFile::read(&fs, dir.path()).unwrap(), recovered);
     }
@@ -541,16 +559,16 @@ mod restart_tests {
     #[test]
     fn sessions_use_the_first_boundary_after_their_own_restart() {
         let mut state = StateFile::clean(LogState::default());
-        state.boundary_base = 3;
-        state.boundaries = vec![10, 17];
+        state.restarts.boundary_base = 3;
+        state.restarts.boundaries = vec![10, 17];
         state.clean_close_lsn = 17;
         let state = StateFile::decode(&state.encode()).unwrap();
-        assert!(state.diverged(1, 2));
-        assert!(state.diverged(1, 6));
-        assert!(!state.diverged(17, 5));
+        assert!(state.restarts.diverged(1, 2));
+        assert!(state.restarts.diverged(1, 6));
+        assert!(!state.restarts.diverged(17, 5));
         for (session, first) in [(3, 10), (4, 17)] {
-            assert!(!state.diverged(first - 1, session));
-            assert!(state.diverged(first, session));
+            assert!(!state.restarts.diverged(first - 1, session));
+            assert!(state.restarts.diverged(first, session));
         }
     }
 
@@ -577,7 +595,7 @@ mod restart_tests {
     #[test]
     fn restart_capacity_fills_one_page_exactly() {
         let mut state = StateFile::clean(LogState::default());
-        state.boundaries = vec![1; MAX_BOUNDARIES];
+        state.restarts.boundaries = vec![1; MAX_BOUNDARIES];
         assert_eq!(state.encode().len(), 4096);
     }
 
@@ -638,7 +656,7 @@ mod restart_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut state = StateFile::clean(LogState::default());
         state.begin(&StrictFs, dir.path(), 1, false).unwrap();
-        state.boundaries.push(1);
+        state.restarts.boundaries.push(1);
         state.write(&StdVfs, dir.path()).unwrap();
         let mut recovered = StateFile::read(&StrictFs, dir.path()).unwrap();
         assert_eq!(recovered, state);

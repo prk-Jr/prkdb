@@ -29,6 +29,7 @@ struct Probe {
     fail_sync: AtomicBool,
     gate: Mutex<Option<SyncGate>>,
     marker_events: Mutex<Option<mpsc::Sender<Event>>>,
+    marker_gate: Mutex<Option<SyncGate>>,
 }
 
 struct ProbeFile {
@@ -52,6 +53,11 @@ impl VfsFile for ProbeFile {
     }
     fn sync_data(&self) -> io::Result<()> {
         if self.marker {
+            let gate = self.probe.marker_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.events.send(Event::SyncEntered).unwrap();
+                gate.release.recv().unwrap();
+            }
             self.inner.sync_data()?;
             self.probe.marker_syncs.fetch_add(1, Ordering::SeqCst);
             if let Some(events) = self.probe.marker_events.lock().unwrap().as_ref() {
@@ -311,4 +317,50 @@ fn a_failed_catch_up_sync_keeps_the_ack_and_poisons_the_next_write() {
     let next = wal.append_blocking(b"refused".to_vec(), None);
     assert!(matches!(next, Err(WalError::Poisoned(_))), "{next:?}");
     assert!(wal.close().is_err());
+}
+
+/// STO-32: reading the restart session, a cursor's validity or the log state takes no lock
+/// that a `LOG_STATE` update holds across its syncs. Until the update is durable, readers
+/// see the state before it; once the call returns, they see the new one.
+#[test]
+fn session_reads_do_not_wait_for_a_state_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = Arc::new(Probe::default());
+    let wal = Arc::new(acknowledged_unsynced_wal(dir.path(), &probe));
+    let before = wal.log_state();
+    let (events_tx, events_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *probe.marker_gate.lock().unwrap() = Some(SyncGate {
+        events: events_tx,
+        release: release_rx,
+    });
+    let updating = wal.clone();
+    let update = std::thread::spawn(move || updating.raise_deletes_compacted_through(1));
+    assert_eq!(events_rx.recv().unwrap(), Event::SyncEntered);
+
+    let (read_tx, read_rx) = mpsc::channel();
+    let reading = wal.clone();
+    let reader = std::thread::spawn(move || {
+        read_tx
+            .send((
+                reading.session(),
+                reading.cursor_diverged(1, 0),
+                reading.cursor_diverged(1, 1),
+                reading.log_state(),
+            ))
+            .unwrap();
+    });
+    // The limit only ends a failing run. The sync is held until after this returns.
+    let read = read_rx.recv_timeout(Duration::from_secs(10));
+    release_tx.send(()).unwrap();
+    update.join().unwrap().unwrap();
+    reader.join().unwrap();
+    assert_eq!(
+        read.expect("a reader waited for the LOG_STATE sync"),
+        (0, false, true, before),
+        "an update that is not durable yet must not be visible"
+    );
+    assert_eq!(before.deletes_compacted_through, 0);
+    assert_eq!(wal.log_state().deletes_compacted_through, 1);
+    Arc::into_inner(wal).unwrap().close().unwrap();
 }

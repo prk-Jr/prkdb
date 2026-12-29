@@ -14,7 +14,7 @@
 use crate::vfs::{OpenMode, Vfs, VfsFile};
 use crate::wal::config::{FrontRelease, SyncMode, WalConfig};
 use crate::wal::frame::{encode_frame, FrameKind, Lsn, MAX_PAYLOAD_LEN};
-use crate::wal::log_state::{LogState, StateFile};
+use crate::wal::log_state::{LogState, Restarts, StateFile};
 use crate::wal::segment::{
     read_frame, scan_segment, scan_segment_flow, scan_segment_from, segment_file_name,
     write_segment_header, RecordLoc, ScanFlowVisitor, ScanVisitor, SegmentScan, SEGMENT_HEADER_LEN,
@@ -282,7 +282,13 @@ struct Shared {
     vfs: Arc<dyn Vfs>,
     /// The durable `LOG_STATE` as last written (or read at open). The mutex serialises
     /// its rewrites.
+    /// Held across each `LOG_STATE` write, syncs included. Readers use the two fields
+    /// below instead (STO-32).
     log_state: std::sync::Mutex<StateFile>,
+    /// `log_state.log` as last made durable. Set only after its write succeeded, before
+    /// the update returns.
+    durable_log: RwLock<LogState>,
+    restarts: Restarts,
     /// `log_state.deletes_compacted_through`, readable without the lock. Raised *before*
     /// the file is written and before any rename it covers, so a reader that checks it
     /// after scanning never misses a rewrite that could have dropped a delete it scanned
@@ -724,6 +730,8 @@ impl Wal {
             segments: RwLock::new(segments),
             removed_below: AtomicU64::new(0),
             vfs: vfs.clone(),
+            durable_log: RwLock::new(state.log),
+            restarts: state.restarts().clone(),
             log_state: std::sync::Mutex::new(state),
             deletes_compacted_through: AtomicU64::new(log_state.deletes_compacted_through),
             queued_bytes: AtomicUsize::new(0),
@@ -1361,32 +1369,33 @@ impl Wal {
 
     /// The durable log state: where the log starts and the compaction floor.
     pub fn log_state(&self) -> LogState {
-        self.shared
-            .log_state
-            .lock()
-            .expect("log state lock poisoned")
-            .log
+        *self
+            .shared
+            .durable_log
+            .read()
+            .expect("durable log lock poisoned")
     }
 
     /// Persist alongside the last consumed LSN, scoped to this WAL directory.
     pub fn session(&self) -> u64 {
-        self.shared
-            .log_state
-            .lock()
-            .expect("log state lock poisoned")
-            .session()
+        self.shared.restarts.session()
     }
 
     /// Whether a later restart dropped the cursor, even if its bytes were
     /// reissued. A cursor from outside the known session range is unsafe.
     pub fn cursor_diverged(&self, lsn: Lsn, session: u64) -> bool {
-        lsn > self.acked_lsn()
-            || self
-                .shared
-                .log_state
-                .lock()
-                .expect("log state lock poisoned")
-                .diverged(lsn, session)
+        lsn > self.acked_lsn() || self.shared.restarts.diverged(lsn, session)
+    }
+
+    /// Makes `next` durable, then visible to [`Wal::log_state`].
+    fn update_log_state(&self, state: &mut StateFile, next: LogState) -> Result<(), WalError> {
+        state.update_log(next, &*self.shared.vfs, &self.shared.dir)?;
+        *self
+            .shared
+            .durable_log
+            .write()
+            .expect("durable log lock poisoned") = next;
+        Ok(())
     }
 
     /// The change-stream compaction floor: the highest LSN of a `Delete` compaction dropped
@@ -1417,8 +1426,7 @@ impl Wal {
             deletes_compacted_through: lsn,
             ..state.log
         };
-        state.update_log(next, &*self.shared.vfs, &self.shared.dir)?;
-        Ok(())
+        self.update_log_state(&mut state, next)
     }
 
     /// Moves the durable log start to `upto` (the first LSN of a later segment, so every
@@ -1454,8 +1462,7 @@ impl Wal {
             log_start: upto,
             ..state.log
         };
-        state.update_log(next, &*self.shared.vfs, &self.shared.dir)?;
-        Ok(())
+        self.update_log_state(&mut state, next)
     }
 
     fn check_fully_elided(&self, first_lsn: Lsn) -> Result<(), WalError> {
