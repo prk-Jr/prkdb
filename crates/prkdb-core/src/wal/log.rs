@@ -1880,6 +1880,7 @@ fn writer_body(
             Request::Close { reply } => {
                 #[cfg(feature = "shutdown-trace")]
                 vfs.shutdown_event("dequeue close");
+                let closing = Instant::now();
                 // Drain and commit whatever is already queued before the final sync, so a
                 // caller that enqueues writes and then calls `close()` doesn't lose them.
                 let mut drained = Vec::new();
@@ -1987,21 +1988,21 @@ fn writer_body(
                 }
                 #[cfg(feature = "shutdown-trace")]
                 vfs.shutdown_event("drain complete");
+                let drain = closing.elapsed();
+                let mut log_synced = drain;
                 // Only a synced Fast session may clear its dirty marker.
                 // Sync even an idle handle so a stale pre-crash writer cannot
                 // publish a close against a subsequent incarnation.
                 let final_result = if opts.sync_mode == SyncMode::Fast {
-                    active
-                        .file
-                        .sync_data()
-                        .map_err(WalError::Io)
-                        .and_then(|()| {
-                            shared
-                                .log_state
-                                .lock()
-                                .expect("log state lock poisoned")
-                                .finish(&**vfs, dir, last_written_lsn + 1)
-                        })
+                    let synced = active.file.sync_data();
+                    log_synced = closing.elapsed();
+                    synced.map_err(WalError::Io).and_then(|()| {
+                        shared
+                            .log_state
+                            .lock()
+                            .expect("log state lock poisoned")
+                            .finish(&**vfs, dir, last_written_lsn + 1)
+                    })
                 } else {
                     debug_assert!(unsynced_since.is_none());
                     Ok(())
@@ -2014,6 +2015,18 @@ fn writer_body(
                 *shared.health.write().expect("health lock poisoned") = InternalHealth::Closed;
                 #[cfg(feature = "shutdown-trace")]
                 vfs.shutdown_event("reply sending");
+                // Where a slow shutdown went: writing what was queued is this log's own
+                // work; the other two are syncs the close has to wait for.
+                let total = closing.elapsed();
+                tracing::info!(
+                    ?drain,
+                    log_sync = ?log_synced.saturating_sub(drain),
+                    state_write = ?total.saturating_sub(log_synced),
+                    ?total,
+                    ok = final_result.is_ok(),
+                    dir = %dir.display(),
+                    "WAL closed"
+                );
                 #[allow(
                     clippy::let_underscore_must_use,
                     reason = "The caller may have cancelled its reply receiver"
