@@ -1160,7 +1160,7 @@ mod rewrite_contract_tests {
         let stop_at = std::cell::Cell::new(1);
         let ctx = Ctx {
             wal: &wal,
-            index: &Index::new(),
+            index: &Index::default(),
             outbox: &LockFreeHashMap::new(),
             vfs: &StdVfs,
             log_dir: dir.path(),
@@ -1219,7 +1219,7 @@ mod rewrite_contract_tests {
             let stop = std::cell::Cell::new(false);
             let ctx = Ctx {
                 wal: &wal,
-                index: &Index::new(),
+                index: &Index::default(),
                 outbox: &LockFreeHashMap::new(),
                 vfs: &StdVfs,
                 log_dir: dir.path(),
