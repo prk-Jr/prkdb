@@ -28,7 +28,8 @@ TRAIT="crates/prkdb-types/src/storage.rs"
 #
 # The trait has two kinds of default. `get_many` and friends fall back to looping over the
 # single-key operation: correct, merely slower, and a wrapper that inherits one loses
-# nothing but throughput. `scan_prefix` and friends return "not supported": a wrapper that
+# nothing but throughput. `scan_prefix` and friends return "not supported" or
+# `UnsupportedCapability`: a wrapper that
 # inherits one is broken, and only at runtime.
 #
 # Flagging both kinds would report three benign performance fallbacks alongside every real
@@ -36,7 +37,7 @@ TRAIT="crates/prkdb-types/src/storage.rs"
 dangerous=$(awk '/pub trait StorageAdapter/{t=1} t' "$TRAIT" \
   | awk '/^}/{exit} {print}' \
   | grep -B1 -A6 'async fn ' \
-  | awk '/async fn /{name=$0; body=""} {body=body $0} /not supported/{if (name!="") {print name; name=""}}' \
+  | awk '/async fn /{name=$0; body=""} {body=body $0} /not supported|Err\(StorageError::UnsupportedCapability/{if (name!="") {print name; name=""}}' \
   | grep -oE 'fn [a-z_]+' | awk '{print $2}' | sort -u)
 
 # Methods the inner adapter implements as part of the trait.
