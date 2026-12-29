@@ -150,6 +150,40 @@ impl std::future::Future for WriteAck {
 ///     }
 /// }
 /// ```
+/// [`StorageAdapter::distinct_prefixes`] over the live keys of an adapter that has them in
+/// memory in no useful order.
+#[derive(Debug)]
+pub struct DistinctPrefixes<'a> {
+    prefix: &'a [u8],
+    len: usize,
+    found: std::collections::BTreeSet<Vec<u8>>,
+}
+
+impl<'a> DistinctPrefixes<'a> {
+    pub fn new(prefix: &'a [u8], len: usize) -> Self {
+        Self {
+            prefix,
+            len,
+            found: Default::default(),
+        }
+    }
+
+    pub fn see(&mut self, key: &[u8]) {
+        if !key.starts_with(self.prefix) {
+            return;
+        }
+        if let Some(head) = key.get(..self.len) {
+            if !self.found.contains(head) {
+                self.found.insert(head.to_vec());
+            }
+        }
+    }
+
+    pub fn into_sorted(self) -> Vec<Vec<u8>> {
+        self.found.into_iter().collect()
+    }
+}
+
 #[async_trait]
 pub trait StorageAdapter: Send + Sync + 'static {
     /// Retrieve bytes for a key.
@@ -282,6 +316,24 @@ pub trait StorageAdapter: Send + Sync + 'static {
     /// Errors are as for `scan_prefix`.
     async fn count_prefix(&self, prefix: &[u8]) -> Result<usize, StorageError> {
         Ok(self.scan_prefix(prefix).await?.len())
+    }
+
+    /// Optional: the distinct first `len` bytes of the live keys that start with `prefix`
+    /// and have at least `len` bytes, sorted, without reading values.
+    ///
+    /// For an adapter whose [`count_prefix`](Self::count_prefix) walks every key: creating
+    /// collections then takes one walk per open storage instead of one per collection. An
+    /// adapter with ordered keys counts a range cheaply and keeps the default, as does one
+    /// without an [`allocation_lock`](Self::allocation_lock), where it is not used. Errors
+    /// are as for `scan_prefix`.
+    async fn distinct_prefixes(
+        &self,
+        _prefix: &[u8],
+        _len: usize,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        Err(StorageError::UnsupportedCapability(
+            "distinct_prefixes".into(),
+        ))
     }
 
     /// Optional: scan a half-open key range [start, end) (lexicographic).

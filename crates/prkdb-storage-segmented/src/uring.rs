@@ -121,6 +121,14 @@ impl StorageAdapter for UringSegmentedAdapter {
         self.inner.count_prefix(prefix).await
     }
 
+    async fn distinct_prefixes(
+        &self,
+        prefix: &[u8],
+        len: usize,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        self.inner.distinct_prefixes(prefix, len).await
+    }
+
     async fn scan_range(
         &self,
         start: &[u8],

@@ -37,8 +37,8 @@
 //! keeps its name and its data.
 
 use crate::index_maintenance::{
-    admit_unindexed, registry_for as indexes_for, CollectionIndex, IndexRegistry, PerGroup,
-    Registered,
+    admit_unindexed, registry_for as indexes_for, CollectionIndex, IndexRegistry, PerGroup, RawIds,
+    Registered, StoredIds,
 };
 use crate::keys::{encode_key, CollectionId, SYSTEM_COLLECTION};
 use dashmap::DashMap;
@@ -271,13 +271,15 @@ impl Catalog {
     ///
     /// Also refuses the catalog's own entries: rewriting one could unmark a managed
     /// collection or hand its id to another.
+    ///
+    /// Ask [`Self::may_be_record_key`] first where most keys are ordinary ones.
     pub(crate) async fn admit_raw(
         storage: &Arc<dyn StorageAdapter>,
         keys: impl Iterator<Item = &[u8]>,
         api: &str,
     ) -> Result<Option<Registered<dyn StorageAdapter>>, StorageError> {
         let mut ids: PerGroup<CollectionId> = PerGroup::new();
-        for key in keys.filter(|key| key.first() == Some(&0)) {
+        for key in keys.filter(|key| Self::may_be_record_key(key)) {
             let Ok((_, coll, rest)) = crate::keys::decode_key(key) else {
                 continue;
             };
@@ -312,8 +314,13 @@ impl Catalog {
         catalog.admit_all(collections, api).await.map(Some)
     }
 
+    /// Whether `key` can be a record or catalog key of the empty namespace.
+    pub(crate) fn may_be_record_key(key: &[u8]) -> bool {
+        key.first() == Some(&0)
+    }
+
     /// Keeps `id`, which nobody has allocated, from ever being allocated while this storage
-    /// is open ([`crate::index_maintenance::RawIds`]). Returns its collection's name if it
+    /// is open ([`RawIds`]). Returns its collection's name if it
     /// has been allocated meanwhile.
     async fn claim_raw_id(&self, id: CollectionId) -> Result<Option<String>, StorageError> {
         let raw = &self.indexes().raw_ids;
@@ -340,15 +347,56 @@ impl Catalog {
         }
     }
 
-    /// An id from `next` on that no stored key looks like a record of. `raw` knows the ids of
-    /// keys written since the storage was opened; for the others this counts the id's keys
-    /// (KEY-23): once if the first id is free, and once more for every used one it tries. On
-    /// the WAL and in-memory backends a count looks at every key, but at no value.
+    /// An id from `next` on that no stored key looks like a record of (KEY-23). `raw` knows
+    /// the ids of keys written since the storage was opened, `stored` those of older keys.
     async fn unused_id(
         &self,
         mut next: u32,
-        raw: &crate::index_maintenance::RawIds,
+        raw: &RawIds,
+        stored: &mut StoredIds,
     ) -> Result<u32, StorageError> {
+        // Without a shared lock, another catalog's raw writers are not in `raw`.
+        if stored.is_none() && self.storage.allocation_lock().is_some() {
+            *stored = self.stored_ids(next).await?;
+        }
+        let Some(stored) = stored else {
+            return self.count_unused_id(next, raw).await;
+        };
+        while raw.ids.contains_key(&CollectionId(next)) || stored.binary_search(&next).is_ok() {
+            next = next.checked_add(1).ok_or_else(exhausted)?;
+        }
+        Ok(next)
+    }
+
+    /// The ids from `next` on, so of no collection, that stored keys look like records of.
+    /// On the WAL and in-memory backends this looks at every key, but at no value. `None` if
+    /// the adapter cannot tell.
+    async fn stored_ids(&self, next: u32) -> Result<StoredIds, StorageError> {
+        let first = crate::keys::collection_prefix(&[], CollectionId(next));
+        let id_at = first.len() - size_of::<u32>();
+        let heads = self
+            .storage
+            .distinct_prefixes(&first[..id_at], first.len())
+            .await;
+        let heads = match heads {
+            Ok(heads) => heads,
+            Err(StorageError::UnsupportedCapability(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut ids = Vec::new();
+        for head in heads {
+            let id = decode_u32(head.get(id_at..).unwrap_or_default(), "id of a stored key")?;
+            if id >= next {
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable();
+        Ok(Some(ids.into()))
+    }
+
+    /// [`Self::unused_id`] for an adapter that can only count the keys of one id: once if
+    /// `next` is free, and once more for every used id it tries.
+    async fn count_unused_id(&self, mut next: u32, raw: &RawIds) -> Result<u32, StorageError> {
         let mut step = 1;
         loop {
             let id = CollectionId(next);
@@ -635,12 +683,12 @@ impl Catalog {
         }
         // Raw writes look like records of the empty namespace only, `IndexedStorage`'s.
         let raw = self.ns.is_empty().then(|| &self.indexes().raw_ids);
-        let _deciding = match raw {
-            Some(raw) => Some(raw.deciding.lock().await),
+        let mut deciding = match raw {
+            Some(raw) => Some((raw, raw.deciding.lock().await)),
             None => None,
         };
-        if let Some(raw) = raw {
-            next = self.unused_id(next, raw).await?;
+        if let Some((raw, stored)) = &mut deciding {
+            next = self.unused_id(next, raw, stored).await?;
         }
         let after = next.checked_add(1).ok_or_else(exhausted)?;
         let id = CollectionId(next);

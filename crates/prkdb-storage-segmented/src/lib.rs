@@ -5,7 +5,7 @@
 use async_trait::async_trait;
 use bytes::BufMut;
 use prkdb_types::error::StorageError;
-use prkdb_types::storage::StorageAdapter;
+use prkdb_types::storage::{DistinctPrefixes, StorageAdapter};
 use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
@@ -503,6 +503,20 @@ impl StorageAdapter for SegmentedLogAdapter {
             .iter()
             .filter(|(k, v)| v.is_some() && k.starts_with(prefix))
             .count())
+    }
+
+    async fn distinct_prefixes(
+        &self,
+        prefix: &[u8],
+        len: usize,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        let mut found = DistinctPrefixes::new(prefix, len);
+        for (key, value) in &self.inner.lock().await.index {
+            if value.is_some() {
+                found.see(key);
+            }
+        }
+        Ok(found.into_sorted())
     }
 
     async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {

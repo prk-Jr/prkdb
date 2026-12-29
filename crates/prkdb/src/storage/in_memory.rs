@@ -10,7 +10,7 @@
 use dashmap::DashMap;
 use prkdb_types::error::StorageError;
 use prkdb_types::event::EventSeq;
-use prkdb_types::storage::StorageAdapter;
+use prkdb_types::storage::{DistinctPrefixes, StorageAdapter};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -180,6 +180,18 @@ impl StorageAdapter for InMemoryAdapter {
         Ok(m.iter()
             .filter(|entry| entry.key().starts_with(prefix))
             .count())
+    }
+
+    async fn distinct_prefixes(
+        &self,
+        prefix: &[u8],
+        len: usize,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        let mut found = DistinctPrefixes::new(prefix, len);
+        for entry in self.inner.read().await.iter() {
+            found.see(entry.key());
+        }
+        Ok(found.into_sorted())
     }
 
     async fn scan_range(

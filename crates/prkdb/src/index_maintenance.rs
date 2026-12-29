@@ -1924,6 +1924,11 @@ pub(crate) async fn exclusive<S: StorageAdapter + ?Sized>(
     Ok(held)
 }
 
+/// The ids no collection had when the first allocation since the open walked the stored keys,
+/// but that some key looks like a record of. Sorted; `None` before that walk, and where the
+/// adapter cannot do it. Later writers add theirs to [`RawIds::ids`], so once is enough.
+pub(crate) type StoredIds = Option<Box<[u32]>>;
+
 /// The indexes of every collection over one storage.
 #[derive(Debug, Default)]
 pub(crate) struct IndexRegistry {
@@ -1934,13 +1939,13 @@ pub(crate) struct IndexRegistry {
 /// Ids that no collection has but raw keys written since the storage was opened look like
 /// records of (KEY-23). An allocation never returns one, even while the write is in flight:
 /// those keys would become records without index entries, possibly second owners of a unique
-/// value. For keys written earlier it counts what is stored.
+/// value. For keys written earlier it looks at what is stored.
 #[derive(Debug, Default)]
 pub(crate) struct RawIds {
     pub(crate) ids: DashMap<CollectionId, ()>,
     /// Held to decide what an id is: by an allocation until its entries are stored, by a raw
     /// writer while it checks that the id is free and adds it.
-    pub(crate) deciding: tokio::sync::Mutex<()>,
+    pub(crate) deciding: tokio::sync::Mutex<StoredIds>,
 }
 
 impl IndexRegistry {
@@ -3068,16 +3073,20 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
 
 /// [`check_supported`] for the first write to a collection, before anything allocates or
 /// adopts it: a refused write must not take the collection from the other write paths. The
-/// keys need not have the collection's id yet, only its length. Returns the last write to
-/// each key, which is all [`commit`] would write.
+/// keys need not have the collection's id yet, only its length.
+///
+/// [`commit`] writes only the last write to each key. That is never more operations or bytes
+/// than all of them, so finding those first is only worth it if all of them are refused.
 pub(crate) fn check_first<S: StorageAdapter + ?Sized>(
     storage: &S,
     mut groups: Groups,
 ) -> Result<Groups, StorageError> {
-    for group in &mut groups {
-        group.writes = last_write_per_key(std::mem::take(&mut group.writes));
+    if check_supported(storage, &groups).is_err() {
+        for group in &mut groups {
+            group.writes = last_write_per_key(std::mem::take(&mut group.writes));
+        }
+        check_supported(storage, &groups)?;
     }
-    check_supported(storage, &groups)?;
     Ok(groups)
 }
 

@@ -19,7 +19,7 @@ use prkdb_core::wal::{
 use prkdb_metrics::storage::StorageMetrics;
 use prkdb_types::error::StorageError;
 use prkdb_types::replication::Change;
-use prkdb_types::storage::{ChangeCursor, StorageAdapter, WritePathHealth};
+use prkdb_types::storage::{ChangeCursor, DistinctPrefixes, StorageAdapter, WritePathHealth};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -2160,6 +2160,24 @@ impl StorageAdapter for WalStorageAdapter {
     async fn count_prefix(&self, prefix: &[u8]) -> Result<usize, StorageError> {
         let pinned = self.inner.index.pin();
         Ok(pinned.keys().filter(|key| key.starts_with(prefix)).count())
+    }
+
+    /// From the in-memory index alone, giving other tasks a turn during a long walk.
+    async fn distinct_prefixes(
+        &self,
+        prefix: &[u8],
+        len: usize,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        const KEYS_PER_TURN: usize = 16 * 1024;
+        let mut found = DistinctPrefixes::new(prefix, len);
+        let pinned = self.inner.index.pin_owned();
+        for (n, key) in pinned.keys().enumerate() {
+            if n % KEYS_PER_TURN == KEYS_PER_TURN - 1 {
+                tokio::task::yield_now().await;
+            }
+            found.see(key);
+        }
+        Ok(found.into_sorted())
     }
 
     /// Every change in the log after `offset` (an LSN), one per op, in LSN order. Reads

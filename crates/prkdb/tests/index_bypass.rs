@@ -318,6 +318,190 @@ async fn sparse_raw_keys_never_exhaust_the_collection_ids() {
     catalog.id_for_name("other").await.unwrap();
 }
 
+/// Memory storage that counts how often an allocation walks the stored keys, and can fail
+/// or pause a walk. `count_prefix` always fails: it would be a walk per id.
+#[derive(Clone)]
+struct Walks {
+    inner: InMemoryAdapter,
+    walks: Arc<AtomicUsize>,
+    fail: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+    paused: Arc<Semaphore>,
+}
+
+impl Walks {
+    fn over(inner: InMemoryAdapter) -> Self {
+        Self {
+            inner,
+            walks: Arc::default(),
+            fail: Arc::default(),
+            pause: Arc::default(),
+            paused: Arc::new(Semaphore::new(0)),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageAdapter for Walks {
+    async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.get(key).await
+    }
+    async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+        self.inner.put(key, value).await
+    }
+    async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+        self.inner.delete(key).await
+    }
+    async fn count_prefix(&self, _: &[u8]) -> Result<usize, StorageError> {
+        Err(StorageError::Internal("counted the keys of one id".into()))
+    }
+    async fn distinct_prefixes(
+        &self,
+        prefix: &[u8],
+        len: usize,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        self.walks.fetch_add(1, Ordering::SeqCst);
+        if self.fail.swap(false, Ordering::SeqCst) {
+            return Err(StorageError::BackendError("disk".into()));
+        }
+        if self.pause.swap(false, Ordering::SeqCst) {
+            self.paused.add_permits(1);
+            std::future::pending::<()>().await;
+        }
+        self.inner.distinct_prefixes(prefix, len).await
+    }
+    fn allocation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.inner.allocation_lock()
+    }
+}
+
+/// KEY-23: one walk over the stored keys serves every collection created while the storage
+/// is open, through any handle, and raw keys written after it still count.
+#[tokio::test]
+async fn creating_collections_walks_the_stored_keys_once_per_open() {
+    let storage = Walks::over(InMemoryAdapter::new());
+    for id in [1, 2, 3, 5] {
+        storage
+            .put(&key(CollectionId(id), 1), b"old")
+            .await
+            .unwrap();
+    }
+    let create = |name: &'static str| {
+        let catalog = Catalog::new(Arc::new(storage.clone()), Vec::new());
+        async move { catalog.id_for_name(name).await.map(|id| id.0) }
+    };
+    assert_eq!(create("a").await.unwrap(), 4);
+    assert_eq!(create("b").await.unwrap(), 6);
+    let ttl = TtlStorage::new(Arc::new(storage.clone()));
+    ttl.put(&key(CollectionId(7), 1), b"new").await.unwrap();
+    assert_eq!(create("c").await.unwrap(), 8);
+    assert_eq!(storage.walks.load(Ordering::SeqCst), 1);
+}
+
+/// KEY-23: a walk that failed or was cancelled part way leaves nothing behind: the next
+/// allocation walks again and still avoids the stored key.
+#[tokio::test]
+async fn an_unfinished_walk_over_the_stored_keys_is_repeated() {
+    for cancelled in [false, true] {
+        let storage = Walks::over(InMemoryAdapter::new());
+        storage.put(&key(CollectionId(1), 1), b"old").await.unwrap();
+        let catalog = Arc::new(Catalog::new(Arc::new(storage.clone()), Vec::new()));
+        if cancelled {
+            storage.pause.store(true, Ordering::SeqCst);
+            let first = {
+                let catalog = catalog.clone();
+                tokio::spawn(async move { catalog.id_for_name("a").await })
+            };
+            storage.paused.acquire().await.unwrap().forget();
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled());
+        } else {
+            storage.fail.store(true, Ordering::SeqCst);
+            let err = catalog.id_for_name("a").await.unwrap_err();
+            assert!(matches!(err, StorageError::BackendError(_)), "{err}");
+        }
+        assert_eq!(catalog.lookup("a").await.unwrap(), None);
+        let id = catalog.id_for_name("a").await.unwrap();
+        assert_eq!(id, CollectionId(2), "cancelled: {cancelled}");
+        assert_eq!(storage.walks.load(Ordering::SeqCst), 2);
+    }
+}
+
+/// Without an `allocation_lock` the handles over a storage share nothing, so one cannot know
+/// what another wrote since its first look: it looks at the stored keys every time.
+#[tokio::test]
+async fn an_adapter_without_an_allocation_lock_is_asked_for_every_collection() {
+    struct NoLock(InMemoryAdapter);
+    #[async_trait::async_trait]
+    impl StorageAdapter for NoLock {
+        async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.0.get(key).await
+        }
+        async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+            self.0.put(key, value).await
+        }
+        async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+            self.0.delete(key).await
+        }
+        async fn count_prefix(&self, prefix: &[u8]) -> Result<usize, StorageError> {
+            self.0.count_prefix(prefix).await
+        }
+        async fn distinct_prefixes(
+            &self,
+            prefix: &[u8],
+            len: usize,
+        ) -> Result<Vec<Vec<u8>>, StorageError> {
+            self.0.distinct_prefixes(prefix, len).await
+        }
+    }
+    let storage = Arc::new(NoLock(InMemoryAdapter::new()));
+    let catalog = Catalog::new(storage.clone(), Vec::new());
+    assert_eq!(catalog.id_for_name("a").await.unwrap(), CollectionId(1));
+    let other = TtlStorage::new(storage);
+    other.put(&key(CollectionId(2), 1), b"new").await.unwrap();
+    assert_eq!(catalog.id_for_name("b").await.unwrap(), CollectionId(3));
+}
+
+/// Every backend that walks its keys reports the live ones only, as its scan does.
+#[tokio::test]
+async fn distinct_prefixes_agree_with_a_scan_on_every_backend_that_has_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let backends: Vec<(&str, Arc<dyn StorageAdapter>)> = vec![
+        ("memory", Arc::new(InMemoryAdapter::new())),
+        (
+            "wal",
+            Arc::new(WalStorageAdapter::new(wal(&path("wal"))).unwrap()),
+        ),
+        (
+            "partitioned",
+            Arc::new(CollectionPartitionedAdapter::new(wal(&path("part"))).unwrap()),
+        ),
+        (
+            "segmented",
+            Arc::new(
+                prkdb_storage_segmented::SegmentedLogAdapter::new(path("seg"), 1 << 20, None, 100)
+                    .await
+                    .unwrap(),
+            ),
+        ),
+    ];
+    for (name, storage) in backends {
+        for key in [&b"\0a1"[..], b"\0a2", b"\0b1", b"\0gone", b"\0", b"xa1"] {
+            storage.put(key, b"v").await.unwrap();
+        }
+        storage.delete(b"\0gone").await.unwrap();
+        let found = storage.distinct_prefixes(&[0], 2).await.unwrap();
+        assert_eq!(found, [b"\0a", b"\0b"], "{name}");
+        let mut scanned: Vec<_> = storage.scan_prefix(&[0]).await.unwrap();
+        scanned.retain(|(key, _)| key.len() >= 2);
+        let mut heads: Vec<_> = scanned.iter().map(|(key, _)| key[..2].to_vec()).collect();
+        heads.sort();
+        heads.dedup();
+        assert_eq!(found, heads, "{name}");
+    }
+}
+
 /// An adapter with only the required methods cannot count keys; it still gets collections.
 #[tokio::test]
 async fn an_adapter_without_prefix_scans_can_create_collections() {
