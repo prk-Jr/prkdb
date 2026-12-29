@@ -131,7 +131,7 @@ Sources: **A** = 2026-09-23 correctness audit (A#n), **R** = 2026-09-07 senior r
 | KEY-20 | HIGH | Sled, SQLite and segmented storage applied a batch one record at a time, so a failure part way left duplicate or missing unique owners. Sled and SQLite batches are now transactions; a backend without atomic batches refuses multi-record writes that store into a unique collection. | `index_backends.rs` against 4664dd8 | Reproduced | 2 |
 | KEY-21 | HIGH | Dropping a runtime during an indexed write left its unique claims held for good, or its waiters asleep. Settle such writes behind a storage barrier, or quarantine the collection. | `index_abandoned.rs` against 4664dd8 | Reproduced | 2 |
 | KEY-22 | HIGH | Integers over 64 bits inside tuples, lists, maps and structs were indexed as `f64`: distinct unique values collided and ranges were wrong. Order them exactly up to 128 bits and refuse wider ones. | `index_integrity.rs` against 4664dd8 | Reproduced | 2 |
-| KEY-23 | MED | `Catalog::admit_raw` accepts a raw key whose collection id nobody has allocated. If the catalog later allocates that id, the key counts as one of the collection's records, without index entries. | Independent review of 38a078e; code reading of `catalog.rs` | Read, not reproduced | 2 |
+| KEY-23 | HIGH | A raw key shaped like a record of a collection id nobody has joined the collection that was allocated the id later, without index entries, and could be a second owner of a unique value. Fixed for keys written since the storage was opened: their ids are never allocated. Open for keys written before a reopen, which needs a decision. | `index_bypass.rs` against 0d7a2a7 | Reproduced | 2 |
 
 ### 3.3 Events, outbox, consumers (EVT)
 

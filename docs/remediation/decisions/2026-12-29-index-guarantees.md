@@ -45,7 +45,7 @@ A collection belongs to `IndexedStorage` from its first write there. An insert, 
 | `CollectionPartitionedAdapter` writes by collection name | yes |
 | `Catalog::id_for_name` | yes: it hands out an id to write under |
 
-One gap is open, KEY-23: a raw key shaped like a record of a collection id that nobody has allocated is accepted, and joins that collection if the id is allocated later. Two paths stay unguarded on purpose:
+A raw key shaped like a record of a collection id that nobody has is accepted, since it may be any binary key, and that id is then never given to a collection while the storage is open. One gap is open, KEY-23: after a reopen the id can be allocated, and the key then joins the collection without index entries. Two paths stay unguarded on purpose:
 
 - **`StorageAdapter` calls (`db.storage()`).** They are the layer underneath, which backup restore and `IndexedStorage` itself use. After writing records there, open a new handle so that its indexes are rebuilt.
 - **Multi-raft databases.** Their partitions are not under `IndexedStorage`. The collection catalog there is KEY-05 (Phase 4).

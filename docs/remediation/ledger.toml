@@ -1474,13 +1474,19 @@ changes = ["11323a078a262e0c0343fcaca0f72a701adf6211"]
 
 [[finding]]
 id = "KEY-23"
-title = "A raw key shaped like a record of a collection id not allocated yet is accepted and joins that collection later"
+title = "A raw key written before a reopen joins the collection that is later allocated the id it looks like"
 area = "keys"
-severity = "medium"
+severity = "high"
 phase = 2
 status = "open"
 sources = ["key-02-independent-review-2026-12-29"]
 evidence = ["crates/prkdb/src/catalog.rs"]
+regression_tests = [
+    "test:crates/prkdb/tests/index_bypass.rs::a_raw_key_of_an_unallocated_collection_never_joins_it",
+    "test:crates/prkdb/tests/index_bypass.rs::an_allocation_avoids_the_id_of_a_raw_write_in_flight",
+    "test:crates/prkdb/tests/index_bypass.rs::raw_writers_racing_an_allocation_never_reach_the_collection",
+]
+changes = ["462da4c537a420efc33a9cb41d20c818ddf1011e"]
 
 [[finding]]
 id = "STO-36"

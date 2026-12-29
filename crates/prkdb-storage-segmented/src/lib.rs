@@ -33,8 +33,9 @@ struct SegmentHandle {
 pub struct SegmentedLogAdapter {
     inner: std::sync::Arc<Mutex<Inner>>,
     /// Set when the adapter is dropped. A write whose caller was cancelled runs in a task of
-    /// its own, which takes this lock for every step: after the drop it changes nothing more
-    /// in a directory that may be open again.
+    /// its own, which takes this lock for every step: after the drop it starts nothing more in
+    /// a directory that may be open again. (One file operation already handed to Tokio's
+    /// blocking threads still runs, as it always did for a dropped write.)
     closed: std::sync::Arc<std::sync::Mutex<bool>>,
     /// Collection-id allocation lock (`StorageAdapter::allocation_lock`), created at open.
     allocation: std::sync::Arc<tokio::sync::Mutex<()>>,
