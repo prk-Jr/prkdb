@@ -637,3 +637,48 @@ async fn poll_spends_its_record_budget_once_across_three_partitions() {
     );
     assert!(c.poll(Duration::ZERO).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn automatic_commit_persists_only_previous_deliveries_when_due() {
+    for interval in [Duration::ZERO, Duration::MAX] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("events");
+        let s = Arc::new(
+            PartitionedStream::open(&root, 1, setup(&root, SyncMode::Durable))
+                .await
+                .unwrap(),
+        );
+        let log = s.partition(0).unwrap();
+        let batch = log.append(vec![rec(1), rec(2)]).await.unwrap();
+        let mut c = consumer(
+            &s,
+            StreamConsumerConfig {
+                auto_commit_interval: Some(interval),
+                ..config()
+            },
+        )
+        .await;
+        assert_eq!(
+            c.poll(Duration::ZERO).await.unwrap()[0].1.offset,
+            batch.first()
+        );
+        assert_eq!(c.committed(0).await.unwrap(), None);
+        assert_eq!(
+            c.poll(Duration::ZERO).await.unwrap()[0].1.offset,
+            batch.last()
+        );
+        assert_eq!(
+            c.committed(0).await.unwrap(),
+            interval.is_zero().then_some(batch.last())
+        );
+        // The delivered cursor follows the last record within its frame.
+        // The log end is the next frame and can be farther ahead.
+        let delivered = c.position(0).unwrap();
+        assert_eq!(delivered.raw(), batch.last().raw() + 1);
+        assert!(c.poll(Duration::ZERO).await.unwrap().is_empty());
+        assert_eq!(
+            c.committed(0).await.unwrap(),
+            interval.is_zero().then_some(delivered)
+        );
+    }
+}
