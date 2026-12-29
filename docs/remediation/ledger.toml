@@ -1464,3 +1464,15 @@ changes = [
     "b36e46a56ff1dd292ca43078596a82884b762e14",
     "c7b40440c26a942c31be7c909d1c971d1a4d011a",
 ]
+
+[[finding]]
+id = "STO-36"
+title = "A stopped compaction unlinks up to 63 unused rewrites while the closing adapter waits"
+area = "storage"
+severity = "low"
+phase = 2
+status = "fixed"
+sources = ["pr-107-storage-review-2026-12-29"]
+evidence = ["crates/prkdb/src/storage/compaction.rs:215"]
+regression_tests = ["test:crates/prkdb/tests/shutdown_work.rs::a_stop_leaves_a_bounded_number_of_scratch_files_to_remove"]
+changes = ["aa2bcb964789299ecd8ff197dc0bd055df61401a"]
