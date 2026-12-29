@@ -48,9 +48,9 @@
 //! type registry is), so two wrappers over one storage enforce one unique index. An
 //! adapter without an allocation lock gets indexes per `IndexedStorage`. Each key namespace
 //! has its own registry: collection ids are allocated per namespace. The catalog marks every
-//! collection `IndexedStorage` writes ([`adopt`]), and the name-based record API (HTTP, CLI)
-//! refuses to write a marked collection. Until then a name-based write drops the
-//! collection's loaded indexes ([`unindexed_write`]), so a query never sees stale ones.
+//! collection `IndexedStorage` writes ([`adopt`]), and every other write API refuses a
+//! marked collection. Until then such a write drops the collection's loaded indexes
+//! ([`admit_unindexed`]), so a query never sees stale ones.
 //! (Not without an allocation lock: such an adapter shares neither indexes nor catalog, and
 //! must be used through one handle.)
 //!
@@ -65,7 +65,8 @@
 //!
 //! Every write (one record, a batch, a transaction, puts and deletes together) is one
 //! `submit_batch`: one WAL frame on `WalStorageAdapter`, so a crash leaves all of it or
-//! none of it. Adapters without a native `submit_batch` apply the deletes, then the puts.
+//! none of it. An adapter whose batches are not atomic (`StorageAdapter::atomic_batches`)
+//! refuses a write of several records that stores one in a collection with a unique field.
 //!
 //! # Index value encoding
 //!

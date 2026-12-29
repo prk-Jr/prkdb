@@ -62,11 +62,18 @@ let thirty_admins = db.query_compound::<User>("role_age",
 ).await?;
 ```
 
-## Index Persistence
+## Index Rebuilds
 
-It's highly recommended to utilize PrkDB's background synchronization engine to flush Index tree states persistently to disk. Without this, your database will need to rebuild its entire index catalog synchronously at startup!
+Indexes live in memory and are never written to disk. PrkDB rebuilds a collection's indexes from its stored records the first time the collection is used after a restart, so an index can never disagree with the records a crash left behind. The first use of a large collection takes longer for this reason.
 
-```rust
-// Auto-sync in background thread every 30 seconds
-db.start_auto_sync(Duration::from_secs(30)).await;
-```
+## Unique Fields
+
+A write that would give a `#[index(unique)]` value to a second record fails with `UniqueViolation` and changes nothing. Batches and transactions are checked as a whole, so two records can swap values in one write.
+
+- **Optional fields:** `None` counts as a value, so only one record in the collection may hold it.
+- **Storage backends:** single-record writes are checked on every backend. Batches and transactions on a collection with a unique field need a backend that applies them all or not at all: the write-ahead log, in-memory, sled and SQLite backends do. The segmented backends refuse them with `UnsupportedCapability`.
+- **Batch size:** on the write-ahead log, one batch or transaction can hold up to 64 MiB. A larger one is refused as a whole, never split.
+
+## Use One API per Collection
+
+Once `IndexedStorage` has written to a collection, write to it only through `IndexedStorage`. Other write paths, such as `CollectionHandle`, the HTTP API and raw `PrkDb` puts, refuse it, because they would leave its indexes out of date. Reads work through any of them.

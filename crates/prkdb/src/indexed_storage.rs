@@ -15,11 +15,22 @@
 //! ## Features
 //!
 //! - **Secondary indexes** - Query by any `#[index]` field, rebuilt from the records on
-//!   first use after a restart; `#[index(unique)]` enforced on every write
+//!   first use after a restart; `#[index(unique)]` enforced on every write (`None` counts
+//!   as a value: one record may hold it)
 //! - **Full-text search** - Tokenized text search with ranking
 //! - **Batch operations** - Optimized `insert_batch`, `delete_batch`, `upsert_batch`
 //! - **Change notifications** - Subscribe to insert/delete events
 //! - **Auto-sync** - Periodic index persistence to disk
+//!
+//! ## Storage backends
+//!
+//! A write of several records to a collection with a unique field needs a backend that
+//! applies it completely or not at all ([`StorageAdapter::atomic_batches`]): the WAL,
+//! in-memory, sled and SQLite adapters do. On any other it is refused with
+//! [`StorageError::UnsupportedCapability`] before it changes anything.
+//!
+//! Once `IndexedStorage` has written a collection, the other write APIs (`CollectionHandle`,
+//! the name-based record API, raw `PrkDb` writes) refuse it: they would bypass its indexes.
 //!
 //! ## Quick Start
 //!
