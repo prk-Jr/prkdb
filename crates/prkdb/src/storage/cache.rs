@@ -3,6 +3,7 @@ use hashlink::{DefaultHashBuilder, LinkedHashMap};
 use parking_lot::Mutex;
 use prkdb_metrics::storage::StorageMetrics;
 use std::borrow::Borrow;
+use std::collections::HashSet;
 use std::hash::{BuildHasher, Hash};
 use std::sync::{Arc, Weak};
 
@@ -81,14 +82,14 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLruCache<K, V> {
 
     /// Get a value from the cache
     pub async fn get(&self, key: &K) -> Option<V> {
-        self.read(key, |value| Some(value.clone()))
+        self.get_if(key, |_| true)
     }
 
-    /// Marks the entry for `key` most recently used and returns what `read` takes from it,
-    /// under the shard's lock. Borrow guarantees the lookup hashes like the stored key,
-    /// for the shard as well as for its map.
+    /// Marks the entry for `key` most recently used and returns its value if `accept`
+    /// does. Borrow guarantees the lookup hashes like the stored key, for the shard as
+    /// well as for its map. Only the clone happens under the shard's lock.
     #[inline]
-    pub(super) fn read<Q, R>(&self, key: &Q, read: impl FnOnce(&V) -> Option<R>) -> Option<R>
+    pub(super) fn get_if<Q>(&self, key: &Q, accept: impl FnOnce(&V) -> bool) -> Option<V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -98,7 +99,7 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLruCache<K, V> {
         match shard.map.raw_entry_mut().from_key_hashed_nocheck(hash, key) {
             RawEntryMut::Occupied(mut entry) => {
                 entry.to_back();
-                read(entry.get())
+                accept(entry.get()).then(|| entry.get().clone())
             }
             RawEntryMut::Vacant(_) => None,
         }
@@ -112,15 +113,32 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLruCache<K, V> {
     pub(super) fn store(&self, key: K, value: V) {
         let hash = self.hasher.hash_one(&key);
         // Freeing what this displaces can be slow, so it happens after the unlock.
-        let displaced = self.shard(hash).lock().insert(key, value);
+        let displaced = self.shard(hash).lock().insert(hash, key, value);
         drop(displaced);
     }
 
-    /// Insert multiple entries, in order: the last value of a repeated key stays.
+    /// Insert multiple entries, in order. Only the last value of a repeated key is stored:
+    /// the shards are locked entry by entry, so a reader could otherwise be given a value
+    /// that the batch itself replaces.
     pub async fn put_batch(&self, entries: Vec<(K, V)>) {
-        for (key, value) in entries {
-            self.store(key, value);
+        let last = self.last_of_each_key(&entries);
+        for ((key, value), last) in entries.into_iter().zip(last) {
+            if last {
+                self.store(key, value);
+            }
         }
+    }
+
+    /// For each entry, whether no later one has its key.
+    fn last_of_each_key(&self, entries: &[(K, V)]) -> Vec<bool> {
+        let mut seen = HashSet::with_capacity_and_hasher(entries.len(), self.hasher);
+        let mut last: Vec<bool> = entries
+            .iter()
+            .rev()
+            .map(|(key, _)| seen.insert(key))
+            .collect();
+        last.reverse();
+        last
     }
 
     /// Remove multiple keys
@@ -137,7 +155,7 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLruCache<K, V> {
 
     fn evict(&self, key: &K) {
         let hash = self.hasher.hash_one(key);
-        let removed = self.shard(hash).lock().map.remove(key);
+        let removed = self.shard(hash).lock().take(hash, key);
         drop(removed);
     }
 
@@ -154,7 +172,8 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLruCache<K, V> {
     /// Clear all shards
     pub async fn clear(&self) {
         for shard in &self.shards {
-            shard.lock().clear();
+            let emptied: Vec<_> = shard.lock().map.drain().collect();
+            drop(emptied);
         }
     }
 
@@ -217,18 +236,35 @@ impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
     /// into a full cache evicts the least recently used entry; overwriting a key never
     /// evicts.
     pub fn put(&mut self, key: K, value: V) {
-        self.insert(key, value);
+        let hash = self.map.hasher().hash_one(&key);
+        self.insert(hash, key, value);
     }
 
-    /// [`Self::put`], returning the value it replaced or the entry it evicted.
-    fn insert(&mut self, key: K, value: V) -> (Option<V>, Option<(K, V)>) {
-        let replaced = self.map.insert(key, value);
-        let evicted = if replaced.is_none() && self.map.len() > self.capacity {
+    /// [`Self::put`] given the key's hash. Returns what is left over, for the caller to
+    /// free: the given key and the value it replaced, or the entry it evicted.
+    fn insert(&mut self, hash: u64, key: K, value: V) -> Option<(K, V)> {
+        match self.map.raw_entry_mut().from_key_hashed_nocheck(hash, &key) {
+            RawEntryMut::Occupied(mut entry) => {
+                entry.to_back();
+                return Some((key, entry.replace_value(value)));
+            }
+            RawEntryMut::Vacant(entry) => {
+                entry.insert_hashed_nocheck(hash, key, value);
+            }
+        }
+        if self.map.len() > self.capacity {
             self.evict_lru()
         } else {
             None
-        };
-        (replaced, evicted)
+        }
+    }
+
+    /// Removes and returns the entry for `key`, given its hash.
+    fn take(&mut self, hash: u64, key: &K) -> Option<(K, V)> {
+        match self.map.raw_entry_mut().from_key_hashed_nocheck(hash, key) {
+            RawEntryMut::Occupied(entry) => Some(entry.remove_entry()),
+            RawEntryMut::Vacant(_) => None,
+        }
     }
 
     /// Remove a key from the cache
@@ -567,7 +603,7 @@ mod tests {
             let cache = &cache;
             scope.spawn(move || {
                 sent.send(None).unwrap();
-                sent.send(Some(cache.read(&b"one"[..], |v| Some(*v))))
+                sent.send(Some(cache.get_if(&b"one"[..], |_| true)))
                     .unwrap();
             });
             assert_eq!(received.recv().unwrap(), None);
@@ -579,32 +615,83 @@ mod tests {
             assert_eq!(received.recv().unwrap(), Some(Some(1)));
         });
         cache.put(b"three".to_vec(), 3).await;
-        assert_eq!(cache.read(&b"two"[..], |v| Some(*v)), None);
+        assert_eq!(cache.get_if(&b"two"[..], |_| true), None);
     }
 
-    /// Freeing a large value takes long enough to matter to a thread blocked on the shard,
-    /// so whatever an operation displaces is freed after the lock is released.
+    /// The WAL adapter gives every entry of a batch one LSN, so a reader could not tell a
+    /// superseded value of a repeated key from the batch's last one. It must never be in
+    /// the cache, not even until the batch reaches the next entry.
     #[tokio::test]
-    async fn displaced_values_are_freed_outside_the_shard_lock() {
-        struct Probe(Weak<ShardedLruCache<u32, Arc<Probe>>>, Arc<AtomicUsize>);
-        impl Drop for Probe {
+    async fn put_batch_never_stores_a_superseded_value() {
+        type Values = ShardedLruCache<u32, Arc<Superseded>>;
+        struct Superseded(Weak<Values>, bool, Arc<AtomicUsize>);
+        impl Drop for Superseded {
             fn drop(&mut self) {
-                if let Some(cache) = self.0.upgrade() {
-                    assert!(cache.shards[0].try_lock().is_some(), "freed under the lock");
-                    self.1.fetch_add(1, Ordering::Relaxed);
+                if let (Some(cache), true) = (self.0.upgrade(), self.1) {
+                    // One that had been stored would be freed by its replacement, with
+                    // the key present.
+                    let stored = cache.shards[0].lock().map.contains_key(&1);
+                    assert!(!stored, "a superseded value was stored");
+                    self.2.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
         let freed = Arc::new(AtomicUsize::new(0));
-        let cache = Arc::new(ShardedLruCache::with_shard_count(1, 1));
-        let probe = || Arc::new(Probe(Arc::downgrade(&cache), freed.clone()));
-        cache.put(1, probe()).await;
-        cache.put(1, probe()).await;
-        assert_eq!(freed.load(Ordering::Relaxed), 1, "replaced");
-        cache.put(2, probe()).await;
-        assert_eq!(freed.load(Ordering::Relaxed), 2, "evicted");
-        cache.remove(&2).await;
-        assert_eq!(freed.load(Ordering::Relaxed), 3, "removed");
+        let cache: Arc<Values> = Arc::new(ShardedLruCache::with_shard_count(8, 1));
+        let value = |old| Arc::new(Superseded(Arc::downgrade(&cache), old, freed.clone()));
+        let entries = vec![
+            (1, value(true)),
+            (1, value(true)),
+            (1, value(false)),
+            (2, value(false)),
+        ];
+        cache.put_batch(entries).await;
+        assert_eq!(freed.load(Ordering::Relaxed), 2);
+        assert!(!cache.get(&1).await.unwrap().1);
+        assert!(cache.get(&2).await.is_some());
+    }
+
+    /// Freeing a large key or value takes long enough to matter to a thread blocked on the
+    /// shard, so whatever an operation displaces is freed after the lock is released.
+    #[tokio::test]
+    async fn displaced_entries_are_freed_outside_the_shard_lock() {
+        type Probes = ShardedLruCache<Probe, Probe>;
+        #[derive(Clone)]
+        struct Probe(u32, Weak<Probes>, Arc<AtomicUsize>);
+        impl PartialEq for Probe {
+            fn eq(&self, other: &Self) -> bool {
+                self.0 == other.0
+            }
+        }
+        impl Eq for Probe {}
+        impl Hash for Probe {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                self.0.hash(state);
+            }
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if let Some(cache) = self.1.upgrade() {
+                    let free = cache.shards[0].try_lock().is_some();
+                    assert!(free, "freed under the shard's lock");
+                    self.2.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let freed = Arc::new(AtomicUsize::new(0));
+        let cache: Arc<Probes> = Arc::new(ShardedLruCache::with_shard_count(1, 1));
+        let probe = |n| Probe(n, Arc::downgrade(&cache), freed.clone());
+        cache.put(probe(1), probe(1)).await;
+        cache.put(probe(1), probe(1)).await;
+        assert_eq!(freed.load(Ordering::Relaxed), 2, "replaced");
+        cache.put(probe(2), probe(2)).await;
+        assert_eq!(freed.load(Ordering::Relaxed), 4, "evicted");
+        cache.remove(&probe(2)).await;
+        // The entry, and the key it was looked up by.
+        assert_eq!(freed.load(Ordering::Relaxed), 7, "removed");
+        cache.put(probe(3), probe(3)).await;
+        cache.clear().await;
+        assert_eq!(freed.load(Ordering::Relaxed), 9, "cleared");
     }
 
     /// The shard comes from hash bits the shard's own map does not use, so every shard is
@@ -640,17 +727,14 @@ mod tests {
         let cache = ShardedLruCache::with_shard_count(2, 1);
         cache.put(b"first".to_vec(), (7, vec![1])).await;
         cache.put(b"second".to_vec(), (8, vec![2])).await;
-        assert_eq!(
-            cache.read(&b"first"[..], |v| Some(v.clone())),
-            Some((7, vec![1]))
-        );
+        assert_eq!(cache.get_if(&b"first"[..], |_| true), Some((7, vec![1])));
         cache.put(b"third".to_vec(), (9, vec![3])).await;
         assert!(cache.get(&b"second".to_vec()).await.is_none());
         assert_eq!(cache.get(&b"first".to_vec()).await, Some((7, vec![1])));
         let sharded = ShardedLruCache::with_shard_count(64, 16);
         for k in 0u8..64 {
             sharded.put(vec![k], k).await;
-            assert_eq!(sharded.read(&[k][..], |v| Some(*v)), Some(k));
+            assert_eq!(sharded.get_if(&[k][..], |_| true), Some(k));
         }
     }
 

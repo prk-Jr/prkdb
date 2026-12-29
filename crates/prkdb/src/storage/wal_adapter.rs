@@ -1193,11 +1193,7 @@ impl WalStorageAdapter {
     #[inline]
     fn cached(&self, key: &[u8], lsn: Lsn) -> Option<Vec<u8>> {
         let metrics = &self.inner.metrics;
-        let hit = self
-            .inner
-            .cache
-            .read(key, |(at, value)| (*at == lsn).then(|| value.clone()));
-        let Some(hit) = hit else {
+        let Some((_, hit)) = self.inner.cache.get_if(key, |(at, _)| *at == lsn) else {
             metrics.record_cache_miss();
             return None;
         };
