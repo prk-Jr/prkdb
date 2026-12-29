@@ -791,6 +791,34 @@ async fn a_checkpoint_during_a_compaction_run_fails_fast() {
 #[path = "helpers/close_trace.rs"]
 mod close_trace;
 
+/// The time reported outside syncs leaves out each sync once, whatever file it is on,
+/// from the start to the return, and nothing else.
+#[test]
+fn time_outside_syncs_excludes_only_syncs_and_counts_overlaps_once() {
+    let ms = std::time::Duration::from_millis;
+    let origin = std::time::Instant::now();
+    let trace = close_trace::CloseTrace::default();
+    for (operation, start, end) in [
+        ("other sync", 130, 150),
+        ("WAL sync", 110, 120),
+        ("directory sync", 140, 160),
+        ("directory sync", 142, 145),
+        ("state rename", 165, 170),
+        ("scratch removal", 170, 180),
+        // Running at the start and at the return, and outside both.
+        ("WAL sync", 90, 105),
+        ("directory sync", 195, 245),
+        ("WAL sync", 10, 20),
+        ("WAL sync", 300, 310),
+    ] {
+        trace.add(operation, origin + ms(start), origin + ms(end), true);
+    }
+    let outside = |from, to| trace.outside_syncs(origin + ms(from), origin + ms(to));
+    assert_eq!(outside(100, 200), ms(100 - 5 - 10 - 30 - 5));
+    assert_eq!(outside(100, 103), ms(0));
+    assert_eq!(outside(165, 180), ms(15));
+}
+
 /// Dropping the last handle while a background compaction is running stops it within a
 /// frame and releases the directory: a reopen right after the drop succeeds (no
 /// `Locked`), and the unfinished rewrite is gone.
@@ -850,7 +878,8 @@ async fn dropping_the_adapter_stops_a_background_run_and_frees_the_directory() {
     let timeline = trace.timeline(started, returned);
     #[cfg(feature = "chaos")]
     println!("Shutdown timeline {timeline:?}");
-    println!("drop during a background run returned in {dropped_in:?}, I/O (operation, offset, duration, success) {spans:?}");
+    let outside = trace.outside_syncs(started, returned);
+    println!("drop during a background run returned in {dropped_in:?}, {outside:?} of it outside syncs, I/O (operation, offset, duration, success) {spans:?}");
     assert!(dropped_in < Duration::from_millis(200), "{dropped_in:?}");
     // The clean-close marker must follow the active segment sync. The
     // final rename is durable only after syncing its containing directory.

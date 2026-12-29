@@ -3,6 +3,7 @@
 //! the death of the process, the next open has every acknowledged write that was durable,
 //! no dropped delete or outbox removal undone, and nothing left over.
 
+use prkdb::storage::compaction::CompactionStep;
 use prkdb::storage::config::StorageConfig;
 use prkdb::storage::{CompactionConfig, WalStorageAdapter};
 use prkdb_core::vfs::{LockGuard, OpenMode, Vfs, VfsFile};
@@ -311,6 +312,187 @@ async fn every_operation(mode: SyncMode) {
         }
         assert!(at > 20, "only {at} operations to interrupt");
     }
+}
+
+/// Every file below `dir` and its content.
+fn contents(fs: &FaultFs, dir: &str) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut paths = fs.read_dir(Path::new(dir)).unwrap();
+    paths.sort();
+    let mut files = Vec::new();
+    for path in paths {
+        let Ok(file) = fs.open(&path, OpenMode::Read) else {
+            files.extend(contents(fs, path.to_str().unwrap()));
+            continue;
+        };
+        let mut bytes = vec![0; file.len().unwrap() as usize];
+        assert_eq!(file.read_at(0, &mut bytes).unwrap(), bytes.len());
+        files.push((path, bytes));
+    }
+    files
+}
+
+const NEVER: usize = usize::MAX / 2;
+
+/// A directory whose process died right after the log start moved: the dead segments are
+/// still there, and only the release record says they may go. Also returns the states a
+/// power cut may leave, the last being what the process saw.
+async fn killed_during_a_release(mode: SyncMode) -> (FaultFs, Vec<State>) {
+    let fs = FaultFs::new();
+    fs.mkdir_durable(Path::new("/db")).unwrap();
+    let vfs = Interrupted {
+        fs: fs.clone(),
+        armed: Arc::new(AtomicBool::new(false)),
+        ops: Arc::new(AtomicUsize::new(0)),
+        at: NEVER,
+        fault: Fault::Kill,
+    };
+    let db = open(Arc::new(vfs.clone()), mode).unwrap();
+    let states = fill(&db, mode).await;
+    vfs.armed.store(true, Ordering::SeqCst);
+    let ops = vfs.ops.clone();
+    db.compact_with_hook(move |step| {
+        if matches!(step, CompactionStep::LogStartRaised { .. }) {
+            ops.store(NEVER, Ordering::SeqCst);
+        }
+        Ok(())
+    })
+    .await
+    .expect_err("killed");
+    drop(db);
+    let released = |p: &PathBuf| p.to_str().unwrap().ends_with(".released.wal.compact");
+    assert_eq!(leftovers(&fs).iter().filter(|p| released(p)).count(), 1);
+    (fs, states)
+}
+
+/// Opens and closes, interrupted at operation `at`. Returns how many operations it began.
+fn interrupted_open(fs: &FaultFs, mode: SyncMode, at: usize, fault: Fault) -> usize {
+    let vfs = Interrupted {
+        fs: fs.clone(),
+        armed: Arc::new(AtomicBool::new(true)),
+        ops: Arc::new(AtomicUsize::new(0)),
+        at,
+        fault,
+    };
+    drop(open(Arc::new(vfs.clone()), mode));
+    vfs.ops.load(Ordering::SeqCst)
+}
+
+/// Recovery may itself be interrupted, any number of times, at any operation. The open
+/// that is not finishes the release, loses nothing that was durable, and leaves a
+/// directory with no trace of it. Opening again changes nothing.
+async fn repeated_interruptions(mode: SyncMode) {
+    // How much of an open is recovery: five segments and their record to unlink, and the
+    // syncs before and after.
+    let (fs, _) = killed_during_a_release(mode).await;
+    let recovery = interrupted_open(&fs, mode, NEVER, Fault::Once);
+    let clean = interrupted_open(&fs, mode, NEVER, Fault::Once);
+    assert!(recovery >= clean + 8, "{recovery} against {clean}");
+
+    for fault in [Fault::Kill, Fault::Once, Fault::PowerLoss(Tear::Garbage)] {
+        for first in 0..recovery {
+            for second in 0..recovery {
+                let what = format!("{mode:?}, {fault:?} at {first}, then at {second}");
+                let (fs, states) = killed_during_a_release(mode).await;
+                assert!(interrupted_open(&fs, mode, first, fault) > first, "{what}");
+                interrupted_open(&fs, mode, second, fault);
+                // A third time, at the same place.
+                interrupted_open(&fs, mode, second, fault);
+                let db = open(Arc::new(fs.clone()), mode).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let recovered = state(&db).await;
+                let allowed = match fault {
+                    Fault::PowerLoss(_) => &states[..],
+                    _ => &states[states.len() - 1..],
+                };
+                assert!(allowed.contains(&recovered), "{what}: {recovered:?}");
+                drop(db);
+                let files = contents(&fs, DIR);
+                assert_only_ordinary_files(&files, &what);
+                let db = open(Arc::new(fs.clone()), mode).unwrap();
+                assert_eq!(state(&db).await, recovered, "{what}, again");
+                drop(db);
+                if mode == SyncMode::Durable {
+                    // A Fast open and close record the clean shutdown in LOG_STATE.
+                    assert_eq!(contents(&fs, DIR), files, "{what}: not idempotent");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_of_a_durable_release_survives_repeated_interruptions() {
+    repeated_interruptions(SyncMode::Durable).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_of_a_fast_release_survives_repeated_interruptions() {
+    repeated_interruptions(SyncMode::Fast).await;
+}
+
+/// What a build that knows nothing of release records can open: its own kinds of file,
+/// and no segment below the log start.
+fn assert_only_ordinary_files(files: &[(PathBuf, Vec<u8>)], what: &str) {
+    let log_start = files
+        .iter()
+        .find(|(path, _)| path.ends_with("LOG_STATE"))
+        .map(|(_, bytes)| u64::from_le_bytes(bytes[12..20].try_into().unwrap()))
+        .expect("the log start moved");
+    assert!(log_start > 1, "{what}: log start {log_start}");
+    for (path, _) in files {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if ["FORMAT", "LOCK", "LOG_STATE"].contains(&name) || name.ends_with(".ckpt") {
+            continue;
+        }
+        let first = name.strip_suffix(".wal").and_then(|lsn| lsn.parse().ok());
+        assert!(
+            first.is_some_and(|first: u64| first >= log_start),
+            "{what}: {name} (log start {log_start})"
+        );
+    }
+}
+
+/// An older build does not know the record, so for it the directory is as if the record
+/// were missing: it must refuse, name the reason, and change nothing. The same directory
+/// with its record still opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_without_its_record_is_refused_and_left_untouched() {
+    let mode = SyncMode::Durable;
+    let (fs, states) = killed_during_a_release(mode).await;
+    let record = leftovers(&fs)
+        .into_iter()
+        .find(|p| p.to_str().unwrap().contains(".released."))
+        .unwrap();
+    let (_, bytes) = contents(&fs, DIR)
+        .into_iter()
+        .find(|(path, _)| *path == record)
+        .unwrap();
+    let refused = |what: &str, reason: &str| {
+        let before = contents(&fs, DIR);
+        for _ in 0..2 {
+            let refused = open(Arc::new(fs.clone()), mode).err();
+            assert!(
+                matches!(&refused, Some(StorageError::Corruption(why))
+                    if why.contains("holds a live frame") && why.contains(reason)),
+                "{what}: {refused:?}"
+            );
+            assert_eq!(contents(&fs, DIR), before, "{what}: changed by a refusal");
+        }
+    };
+    fs.remove(&record).unwrap();
+    refused("missing", "it has no release record");
+    let mut flipped = bytes.clone();
+    flipped[bytes.len() / 2] ^= 1;
+    for (what, damaged) in [
+        ("flipped", &flipped[..]),
+        ("short", &bytes[..bytes.len() - 1]),
+    ] {
+        fs.create(&record).unwrap().write_at(0, damaged).unwrap();
+        refused(what, "its release record is not valid");
+        fs.remove(&record).unwrap();
+    }
+    fs.create(&record).unwrap().write_at(0, &bytes).unwrap();
+    let db = open(Arc::new(fs.clone()), mode).unwrap();
+    assert_eq!(&state(&db).await, states.last().unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread")]

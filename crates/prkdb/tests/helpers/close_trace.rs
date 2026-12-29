@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// A sync of a rewrite, a release record or a checkpoint: not part of a close.
+const OTHER_SYNC: &str = "other sync";
+
 #[derive(Clone, Default)]
 pub struct CloseTrace(Arc<Mutex<Vec<Span>>>, Arc<Mutex<Option<ReplacementFault>>>);
 
@@ -49,18 +52,21 @@ impl CloseTrace {
     ) -> io::Result<T> {
         let start = Instant::now();
         let result = f();
-        let end = Instant::now();
+        self.add(operation, start, Instant::now(), result.is_ok());
+        result
+    }
+
+    pub fn add(&self, operation: &'static str, start: Instant, end: Instant, ok: bool) {
         self.0.lock().unwrap().push(Span {
             #[cfg(feature = "chaos")]
             thread: std::thread::current().id(),
             // Keep the original barrier report independent of diagnostic detail.
-            timeline_only: matches!(operation, "state create" | "state write"),
+            timeline_only: matches!(operation, "state create" | "state write" | OTHER_SYNC),
             operation,
             start,
             end,
-            ok: result.is_ok(),
+            ok,
         });
-        result
     }
 
     pub fn report(&self, since: Instant) -> Vec<(&'static str, Duration, Duration, bool)> {
@@ -82,6 +88,27 @@ impl CloseTrace {
             .collect()
     }
 
+    /// How long between `since` and `returned` no sync was running, on any file or
+    /// thread, including one that had started before. Creating, writing, renaming and
+    /// unlinking files count as outside. Reported next to the total, never in place of it.
+    pub fn outside_syncs(&self, since: Instant, returned: Instant) -> Duration {
+        let mut syncs: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|span| span.operation.ends_with(" sync"))
+            .map(|span| (span.start, span.end.min(returned)))
+            .collect();
+        syncs.sort_unstable();
+        let (mut outside, mut end) = (Duration::ZERO, since);
+        for (start, stop) in syncs {
+            outside += start.min(returned).saturating_duration_since(end);
+            end = end.max(stop);
+        }
+        outside + returned.saturating_duration_since(end)
+    }
+
     // Report only after stopping the original timer. The tail includes task
     // scheduling and caller overhead, so it cannot isolate scheduler latency.
     pub fn check_stop(&self, start: Instant, total: Duration, released: Instant, written: usize) {
@@ -92,7 +119,8 @@ impl CloseTrace {
             .collect();
         let hook = released.duration_since(start);
         let tail = total.checked_sub(hook);
-        println!("compaction stop total={total:?} hook released at={hook:?} remaining={tail:?} written={written} removals (operation, offset, duration, success)={removals:?}");
+        let outside = self.outside_syncs(start, start + total);
+        println!("compaction stop total={total:?} outside syncs={outside:?} hook released at={hook:?} remaining={tail:?} written={written} removals (operation, offset, duration, success)={removals:?}");
         assert!(
             released >= start && hook <= total,
             "hook release outside stop interval"
@@ -114,7 +142,7 @@ impl CloseTrace {
             .lock()
             .unwrap()
             .iter()
-            .filter(|s| s.start >= since && s.end <= returned)
+            .filter(|s| s.start >= since && s.end <= returned && s.operation != OTHER_SYNC)
             .map(|s| Step {
                 label: s.operation,
                 thread: s.thread,
@@ -138,7 +166,7 @@ impl CloseTrace {
         } else if path.extension().is_some_and(|ext| ext == "wal") {
             "WAL sync"
         } else {
-            return file;
+            OTHER_SYNC
         };
         Arc::new(TimedFile {
             file,

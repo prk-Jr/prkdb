@@ -493,8 +493,13 @@ impl Drop for HandleGuard {
         let mut state = self.0.state.lock();
         state.closing = true;
         self.0.closing.store(true, Ordering::Release);
-        while state.running {
-            self.0.idle.wait(&mut state);
+        if state.running {
+            let started = std::time::Instant::now();
+            while state.running {
+                self.0.idle.wait(&mut state);
+            }
+            // The WAL logs the rest of a slow shutdown itself ("WAL closed").
+            info!(waited = ?started.elapsed(), "closing waited for a compaction to stop");
         }
         #[cfg(feature = "chaos")]
         {
