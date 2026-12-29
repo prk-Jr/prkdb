@@ -37,7 +37,7 @@ def diff(base):
 
 
 def plan(rows):
-    # A historical 115s per mutant leaves room for baseline builds within 45m.
+    # A historical 115s per mutant, measured with several workers, leaves room for baseline builds within 45m.
     # Above the Actions matrix limit each job gets more work. Never truncate.
     total = min(256, max(1, math.ceil(len(rows) / 12)))
     digest = hashlib.sha256(json.dumps(rows).encode()).hexdigest()

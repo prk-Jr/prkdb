@@ -28,7 +28,9 @@ This is a model of the system calls, not of prkdb, on a shared laptop.
 
 Releasing dead segments used to sync the directory after each unlink. It now syncs once after the last. In the regression test, releasing 12 segments goes from 12 directory syncs to 1.
 
-The log start is durable before the first unlink, so no acknowledged data depends on the order. A crash can now leave any subset of the released segments, and recovery accepts the gaps. **A build without this change refuses to open a directory left with such a gap.** That matters only when downgrading after a crash during a release.
+The log start is durable before the first unlink, so no acknowledged data depends on the order. A crash can now leave any subset of the released segments, and recovery accepts the gaps. **For the key-value log, a build without this change refuses to open a directory left with such a gap.** That matters only when downgrading after a crash during a release. Stream logs already accepted gaps.
+
+Recovery now also syncs the directory before it removes any leftover, so the log start is durable first (STO-33). Only an open that finds leftovers pays for that sync.
 
 In the same ext4 model, the release phase took 2.5 to 4.6 ms instead of 191 to 214 ms on an idle disk. Writer p99 over a whole compaction run did not improve consistently, so no p99 gain is claimed.
 

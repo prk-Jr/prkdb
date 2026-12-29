@@ -1383,10 +1383,7 @@ phase = 2
 status = "fixed"
 sources = ["pr-107-storage-review-2026-12-29"]
 evidence = ["crates/prkdb-core/src/wal/log.rs:2272"]
-regression_tests = [
-    "test:crates/prkdb-core/tests/wal_shutdown.rs::a_held_catch_up_sync_does_not_delay_the_fast_reply",
-    "test:crates/prkdb-core/tests/wal_shutdown.rs::a_failed_catch_up_sync_keeps_the_ack_and_poisons_the_next_write",
-]
+regression_tests = ["test:crates/prkdb-core/tests/wal_shutdown.rs::a_held_catch_up_sync_does_not_delay_the_fast_reply"]
 changes = ["c1af8089a5d0444dde3560f0bc462f95368c82f0"]
 
 [[finding]]
@@ -1410,3 +1407,15 @@ phase = 2
 status = "open"
 sources = ["pr-107-storage-review-2026-12-29"]
 evidence = ["crates/prkdb-core/src/wal/log.rs:1420"]
+
+[[finding]]
+id = "STO-33"
+title = "Recovery unlinks released segments before the log start that releases them is durable"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["pr-107-storage-review-2026-12-29"]
+evidence = ["crates/prkdb-core/src/wal/log.rs:202"]
+regression_tests = ["test:crates/prkdb-core/tests/wal_compaction.rs::every_subset_of_released_segments_is_recovered"]
+changes = ["bc42f6a13ded21bd12c95a7c55efeabea7048aa7"]

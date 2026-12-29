@@ -114,6 +114,7 @@ Sources: **A** = 2026-09-23 correctness audit (A#n), **R** = 2026-09-07 senior r
 | STO-30 | MED | In Fast mode, a batch that came due for the periodic sync waited for it before its callers were answered, although Fast acknowledges after the write. Answer first, then sync. A failed sync still poisons only later writes. | core `wal/log.rs:2272` at 8dfc0fc | Held the sync and saw the append blocked, now answered. | 2 |
 | STO-31 | MED | Writer stall times came from the system clock, so setting it could report a working writer as stalled or hide a stalled one. Use a monotonic clock. | core `wal/log.rs:239` at 8dfc0fc | Read. | 2 |
 | STO-32 | LOW | `session()` and `cursor_diverged()` take the log state lock, which `LOG_STATE` updates hold across their syncs. A reader waits for them. Acceptance test: `session_reads_do_not_wait_for_a_state_sync`. | core `wal/log.rs` | Read. | 2 |
+| STO-33 | MED | A process killed between the `LOG_STATE` rename and its directory sync left a log start that was not durable. The next open unlinked the released segments first, so a power cut could keep the unlinks and lose the log start, and the log was then refused. Sync the directory before the first unlink. | core `wal/log.rs:202` at c1af808 | Recorded the order of syncs and unlinks on reopen. | 2 |
 
 ### 3.2 Keys, indexes, partitioning (KEY)
 
@@ -562,6 +563,7 @@ No unrelated refactoring.
 
 | Rev | Date | Change |
 |---|---|---|
+| 48 | 2026-12-29 | Added STO-33 for recovery unlinking before the log start is durable. |
 | 47 | 2026-12-29 | Added STO-30 (Fast replies waited for the catch-up sync), STO-31 (stall times on the system clock) and STO-32 (log state reads wait for syncs, open). |
 | 46 | 2026-12-29 | Added STO-29 for the directory sync per released segment. |
 | 45 | 2026-12-29 | PR #107 review added STO-28 for scratch files left by failed segment replacement. |
