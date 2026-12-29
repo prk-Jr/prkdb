@@ -2524,6 +2524,11 @@ mod tests {
         let after = db.metrics();
         assert_eq!(after.cache_misses - before.cache_misses, 1);
         assert_eq!(after.cache_hits - before.cache_hits, 1);
+        // The read from the file and the hit each count the key and the value.
+        assert_eq!(
+            after.read_bytes_total - before.read_bytes_total,
+            2 * (1 + 3)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

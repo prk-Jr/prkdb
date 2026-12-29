@@ -307,8 +307,11 @@ mod tests {
     #[tokio::test]
     async fn test_sharded_cache_basic() {
         let cache = ShardedLruCache::new(100);
+        assert!(cache.is_empty().await);
 
         cache.put(vec![1], vec![10]).await;
+        // One entry leaves every other shard empty, and the cache is still not.
+        assert!(!cache.is_empty().await);
         cache.put(vec![2], vec![20]).await;
 
         assert_eq!(cache.get(&vec![1]).await, Some(vec![10]));
