@@ -463,10 +463,10 @@ async fn crash_after_each_remove_finishes_removal_on_reopen() {
     }
 }
 #[tokio::test]
-async fn crash_before_each_sync_dir_finishes_removal_on_reopen() {
-    for n in 1..=2 {
-        crash_at(CrashPoint::BeforeSyncDir(n)).await;
-    }
+async fn crash_before_the_release_sync_dir_finishes_removal_on_reopen() {
+    // One directory sync covers the whole release, so it runs with both removals
+    // pending. `AfterRemove(1)` above covers the crash between the two.
+    crash_at(CrashPoint::BeforeSyncDir(2)).await;
 }
 
 #[derive(Default)]
