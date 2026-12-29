@@ -6344,7 +6344,7 @@ Invert the KEY-04 tripwire into `key04_secondary_indexes_survive_reopen` (same s
 
 **Carried over from the KEY-02 review (2026-12-29), performance only:**
 
-- Concurrent value-changing updates take collection-wide locks → destination: Task 2.17 performance · acceptance: a `concurrent_index_updates` case in `crates/prkdb/benches/query_bench.rs`, no slower than its baseline on the dedicated host · fixed by: open.
+- Concurrent value-changing updates share one gate per collection (`Moves::gate`), which a range scan they overlap takes exclusively; the cost under contention is not measured → destination: Task 2.17 performance · acceptance: a `concurrent_index_updates` case in `crates/prkdb/benches/query_bench.rs`, no slower than its baseline on the dedicated host · fixed by: open.
 - Fast single-writer and warm InMemory insert misses → destination: Task 2.17 performance · acceptance: the thresholds of this task, unchanged, on the dedicated bare-metal Linux host · fixed by: open.
 
 ---
