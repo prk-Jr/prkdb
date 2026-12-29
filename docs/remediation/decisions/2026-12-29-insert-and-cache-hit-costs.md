@@ -9,7 +9,7 @@ insert (99,456 against 91,312) and the WAL cache-hit get (2,511 against 2,052).
 
 - **Insert.** serde writes a `Vec<u8>` field as a number per byte, and serde_json's
   formatter made one `memcpy` call for each. `record_json` writes the same bytes with
-  constant-length appends. The stored JSON is unchanged.
+  constant-length appends, taking the digits from a table. The stored JSON is unchanged.
 - **Get.** A hit hashed its key twice in the cache, once for the shard and once for the
   shard's map, went through an async lock it never waited on, and carried the file-read
   path's state in the future that every call allocates. The cache now hashes once and uses
@@ -28,9 +28,9 @@ the insert's change is comparable.
 | Case | Base | This branch | Hosted limit |
 |---|---|---|---|
 | WAL cache-hit get | 2,511 | 2,046 | 2,052 |
-| First indexed insert | 102,863 | 82,239 | 91,312 |
+| First indexed insert | 102,863 | 65,873 | 91,312 |
 
-Merged with `wip-claude-107-index` at `ac75a95`: get 2,048, insert 77,712.
+Merged with `wip-claude-107-index` at `4664dd8`: get 2,048, insert 77,712.
 
 ## Limits
 
