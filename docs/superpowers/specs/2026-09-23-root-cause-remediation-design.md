@@ -110,7 +110,7 @@ Sources: **A** = 2026-09-23 correctness audit (A#n), **R** = 2026-09-07 senior r
 | STO-26 | HIGH | A queued compaction pinned the adapter even when the last handle occupied the only blocking worker. Cancellation during the final write could also force a sync of an abandoned rewrite. Claim the gate on the worker and check cancellation before syncing scratch data. | `wal_adapter.rs:1536`, `compaction.rs:670` at d97c0fc | Reproduced with a saturated pool and a rewrite probe. The cause of shard 48's elapsed time remains unknown. | 2 |
 | STO-27 | MED | The backup snapshot reader silently accepted EOF partway through a key length. Require all four bytes once a new entry starts. Clean EOF between entries remains valid because concurrent deletes can reduce the entry count. | `storage/snapshot.rs:152` at 09ba70e | Reproduced in plain and gzip snapshots. | 2 |
 | STO-28 | MED | Compaction lost track of the current scratch file when replacement failed before rename. Keep it pending until the segment generation changes. If directory sync fails after rename, relocate the installed segment and clean up only the remaining rewrites. | `storage/compaction.rs:772` at fd6afa9 | Injected rename and directory sync failures and checked cleanup, live outbox offsets and reopen. | 2 |
-| STO-34 | HIGH | Segmented storage loaded its index snapshot instead of its segments on reopen, losing records synced after the snapshot. Replay the segments over it. | `prkdb-storage-segmented/src/lib.rs` at 4664dd8 | Reproduced | 2 |
+| STO-36 | HIGH | Segmented storage loaded its index snapshot instead of its segments on reopen, losing records synced after the snapshot. Replay the segments over it. | `prkdb-storage-segmented/src/lib.rs` at 4664dd8 | Reproduced | 2 |
 
 ### 3.2 Keys, indexes, partitioning (KEY)
 
@@ -131,6 +131,7 @@ Sources: **A** = 2026-09-23 correctness audit (A#n), **R** = 2026-09-07 senior r
 | KEY-20 | HIGH | Sled, SQLite and segmented storage applied a batch one record at a time, so a failure part way left duplicate or missing unique owners. Sled and SQLite batches are now transactions; a backend without atomic batches refuses multi-record writes that store into a unique collection. | `index_backends.rs` against 4664dd8 | Reproduced | 2 |
 | KEY-21 | HIGH | Dropping a runtime during an indexed write left its unique claims held for good, or its waiters asleep. Settle such writes behind a storage barrier, or quarantine the collection. | `index_abandoned.rs` against 4664dd8 | Reproduced | 2 |
 | KEY-22 | HIGH | Integers over 64 bits inside tuples, lists, maps and structs were indexed as `f64`: distinct unique values collided and ranges were wrong. Order them exactly up to 128 bits and refuse wider ones. | `index_integrity.rs` against 4664dd8 | Reproduced | 2 |
+| KEY-23 | MED | `Catalog::admit_raw` accepts a raw key whose collection id nobody has allocated. If the catalog later allocates that id, the key counts as one of the collection's records, without index entries. | Independent review of 38a078e; code reading of `catalog.rs` | Read, not reproduced | 2 |
 
 ### 3.3 Events, outbox, consumers (EVT)
 
@@ -566,7 +567,7 @@ No unrelated refactoring.
 
 | Rev | Date | Change |
 |---|---|---|
-| 47 | 2026-12-29 | Maintainer decisions on the remaining KEY-02 gaps (`docs/remediation/decisions/2026-12-29-index-guarantees.md`) added KEY-19 to KEY-22 and STO-34. The crash harness gained index checks and an `index` profile (Task 2.18b). KEY-02 stays open until its performance is qualified. |
+| 47 | 2026-12-29 | Maintainer decisions on the remaining KEY-02 gaps (`docs/remediation/decisions/2026-12-29-index-guarantees.md`) added KEY-19 to KEY-22 and STO-36, and the independent review added KEY-23 (open). The crash harness gained index checks and an `index` profile (Task 2.18b). KEY-02 stays open until its performance is qualified. |
 | 46 | 2026-12-29 | Reviews of the KEY-02 candidate added KEY-16 for inexact float reads, KEY-17 for late-landing allocations and KEY-18 for unchecked deletes. KEY-02 stays open until its performance is qualified. |
 | 45 | 2026-12-29 | PR #107 review added STO-28 for scratch files left by failed segment replacement. |
 | 44 | 2026-12-28 | PR #107 review added RFT-12. A follower requires a successful same-term ReadIndex with a positive index and one `x-prkdb-read-quorum: v1` response header after quorum confirmation. It waits for local application within the same five-second budget. Older leaders omit this header, so follower reads fail until the leader upgrades. This leaves RFT-06 open. |

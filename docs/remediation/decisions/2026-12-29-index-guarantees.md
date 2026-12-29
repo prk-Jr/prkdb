@@ -34,18 +34,18 @@ The refusal comes before anything is written, claimed or announced. It applies t
 
 ## No write goes around the indexes
 
-A collection belongs to `IndexedStorage` from its first write there. From then on every other write path refuses it with an error naming the API and the collection, before changing anything. Reads keep working.
+A collection belongs to `IndexedStorage` from its first write there. A first write that the backend cannot take (too large, or a batch it cannot apply atomically) does not count. One refused for another reason, such as a duplicate value, does. From then on every other write path refuses it with an error naming the API and the collection, before changing anything. Reads keep working.
 
 | Path | Refused for an `IndexedStorage` collection |
 | --- | --- |
 | `CollectionHandle` puts, deletes, batches, time-to-live writes | yes |
-| Expiry of records with a time to live | skipped; the expiry entry is dropped |
+| Expiry of records with a time to live | the record stays in storage; `TtlStorage` still reports it as expired |
 | `PrkDb` record API by name (HTTP, command line) | yes |
 | `PrkDb::put`, `PrkDb::delete` and `PrkDb` transactions with a raw key | yes, when the key belongs to such a collection |
 | `CollectionPartitionedAdapter` writes by collection name | yes |
 | `Catalog::id_for_name` | yes: it hands out an id to write under |
 
-Two paths stay unguarded on purpose:
+One gap is open, KEY-23: a raw key shaped like a record of a collection id that nobody has allocated is accepted, and joins that collection if the id is allocated later. Two paths stay unguarded on purpose:
 
 - **`StorageAdapter` calls (`db.storage()`).** They are the layer underneath, which backup restore and `IndexedStorage` itself use. After writing records there, open a new handle so that its indexes are rebuilt.
 - **Multi-raft databases.** Their partitions are not under `IndexedStorage`. The collection catalog there is KEY-05 (Phase 4).
@@ -60,11 +60,13 @@ Tests: `the_wal_frame_limit_is_exact_and_refuses_the_whole_write`, `the_compress
 
 ## Integers are ordered exactly up to 128 bits
 
-This holds at any depth: in tuples, lists, maps and structs as well as plain fields. An integer beyond 128 bits is refused with `Validation` instead of being rounded. Index keys exist only in memory, so stored records are unaffected.
+This holds at any depth: in tuples, lists, maps and structs as well as plain fields. An integer beyond 128 bits is refused instead of being rounded, with `Validation`, or with `Serialization` if it is also beyond the range of a float (about 310 digits). Index keys exist only in memory, so stored records are unaffected.
 
 ## Interrupted writes
 
-A write keeps its unique values claimed until it is known whether it landed. If its runtime shuts down first, the claim is settled in the background with a storage barrier. If that fails, the collection refuses writes until the database is reopened; the claim is never released early.
+A write keeps its unique values claimed until it is known whether it landed. If its runtime shuts down first, the claim is settled in the background with a storage barrier. If that fails, `IndexedStorage` refuses the collection until the database is reopened; the claim is never released early. The same happens if no handle of the storage is left to settle it.
+
+The other write paths follow the same rule for a collection `IndexedStorage` does not manage yet: it cannot take the collection until their unfinished writes are settled. If one cannot be settled, those paths keep working and only `IndexedStorage` is refused until a reopen.
 
 Tests: `crates/prkdb/tests/index_abandoned.rs`.
 
@@ -78,4 +80,5 @@ Tests: `crates/prkdb/tests/index_abandoned.rs`.
 - Restoring a backup with the command line still works for such collections.
 - Batches on a unique collection fail on the segmented backends. Write the records one at a time.
 - `StorageAdapter` has two new methods with defaults, `atomic_batches` and `check_batch_size`. A custom adapter that already applies `submit_batch` atomically must return `true` from the first to keep accepting batches on unique collections.
+- A single put or delete on SQLite is now a transaction of its own, so that an abandoned one cannot land late.
 - SQLite and sled batches are now transactions. A batch that fails part way changes nothing.

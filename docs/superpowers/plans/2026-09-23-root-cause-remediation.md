@@ -6347,6 +6347,8 @@ Invert the KEY-04 tripwire into `key04_secondary_indexes_survive_reopen` (same s
 - Concurrent value-changing updates share one gate per collection (`Moves::gate`), which a range scan they overlap takes exclusively; the cost under contention is not measured → destination: Task 2.17 performance · acceptance: a `concurrent_index_updates` case in `crates/prkdb/benches/query_bench.rs`, no slower than its baseline on the dedicated host · fixed by: open.
 - Fast single-writer and warm InMemory insert misses → destination: Task 2.17 performance · acceptance: the thresholds of this task, unchanged, on the dedicated bare-metal Linux host · fixed by: open.
 
+**Carried over from the independent KEY-02 review (2026-12-29), KEY-23:** a raw key shaped like a record of an unallocated collection id is accepted, and joins that collection if the id is allocated later. Refusing such keys would also refuse binary user keys that databases may already hold, so either allocation skips an id whose key range is not empty, or the maintainer decides to refuse them → destination: this task, *before Task 2.24* · acceptance: `a_raw_key_of_an_unallocated_collection_never_joins_it` in `crates/prkdb/tests/index_bypass.rs` · fixed by: open.
+
 ---
 
 ### Task 2.18: Harness — checkpoint, compaction, typed collections (§7.1 "after 2d")
@@ -7096,7 +7098,7 @@ exit "$fail"
 
 ### Task 2.25: Phase 2 durable baseline and gate
 
-**Carried over from the KEY-02 screening (2026-12-29):** the stream-read instruction count can include the start of an extra Tokio blocking worker, because `setup_stream_read` in `crates/prkdb/benches/iai_hot_paths.rs` does not settle the pool first. Destination: this task's performance qualification · acceptance: `bench_stream_read_100` gives one count over 20 runs on Linux, with the measured work unchanged · fixed by: open.
+**Carried over from the KEY-02 screening (2026-12-29):** the stream-read instruction count can include the start of an extra Tokio blocking worker, because `setup_stream_read` in `crates/prkdb/benches/iai_hot_paths.rs` does not settle the pool first. A control on `967a631` and `4664dd8` confirms it: with a 500 ms pause after the warm-up read, both run three threads and the counts differ by about 0.2 % instead of 3.3 %. The pause is a diagnostic, not a fix. Do not drop the warm-up read either: that gives a much lower count (about 413,000) that nobody has explained. Destination: this task's performance qualification · acceptance: `bench_stream_read_100` gives one count over 20 runs on Linux, with the measured work unchanged · fixed by: open.
 
 **Current bounded health slice:** `381a26cb1a8edbda425bc38ef5eaf1e7c5a1e3a8` catches six current `health_snapshot` survivors with unchanged production code. The exact elapsed `>` to `>=` equality mutation remains open: acceptance requires a deterministic exact-boundary witness or an individual equivalence proof, followed by the unchanged assembled Linux mutation gate. Do not treat the six local catches as a new full inventory.
 

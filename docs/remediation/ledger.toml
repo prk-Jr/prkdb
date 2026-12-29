@@ -1428,8 +1428,9 @@ regression_tests = [
     "test:crates/prkdb/tests/index_backends.rs::atomic_backends_keep_unique_values_through_batches",
     "test:crates/prkdb/tests/index_backends.rs::an_oversized_write_is_refused_before_it_is_submitted",
     "test:crates/prkdb-storage-sql/src/lib.rs::a_cancelled_batch_never_keeps_the_write_lock",
+    "test:crates/prkdb/tests/index_backends.rs::a_refused_first_write_does_not_adopt_the_collection",
 ]
-changes = ["0aa5e5324b2afa50600ddc692f63401913bff05e", "da669176c13df09a6433e9099d49d33304c4107f"]
+changes = ["0aa5e5324b2afa50600ddc692f63401913bff05e", "da669176c13df09a6433e9099d49d33304c4107f", "6c3a6546ba123d1ee82b3ca144702d197e7c74cb"]
 
 [[finding]]
 id = "KEY-21"
@@ -1445,8 +1446,15 @@ regression_tests = [
     "test:crates/prkdb/tests/index_abandoned.rs::an_abandoned_write_that_cannot_be_settled_quarantines_the_collection",
     "test:crates/prkdb/tests/index_abandoned.rs::a_waiter_on_another_runtime_is_woken_by_the_settlement",
     "test:crates/prkdb/tests/index_abandoned.rs::an_adoption_sees_an_abandoned_name_write",
+    "test:crates/prkdb/tests/index_abandoned.rs::an_abandoned_write_is_settled_for_a_handle_over_another_adapter_clone",
+    "test:crates/prkdb/tests/index_abandoned.rs::an_unsettled_name_write_stops_adoption_but_not_name_writes",
+    "test:crates/prkdb/tests/index_abandoned.rs::a_name_write_completes_although_its_caller_is_cancelled",
+    "test:crates/prkdb/tests/index_bypass.rs::a_partly_refused_handle_write_does_not_leave_stale_indexes",
+    "test:crates/prkdb/src/index_maintenance.rs::a_write_dropped_with_the_last_handle_quarantines_instead_of_settling",
+    "test:crates/prkdb-storage-sql/src/lib.rs::no_abandoned_single_write_lands_after_the_barrier",
+    "test:crates/prkdb-storage-segmented/src/lib.rs::a_write_completes_although_its_caller_is_cancelled",
 ]
-changes = ["0aa5e5324b2afa50600ddc692f63401913bff05e"]
+changes = ["0aa5e5324b2afa50600ddc692f63401913bff05e", "c74beadd94e7413006e08adf2e820951139cf843", "a43892393c9676601ac53d560e825bd5a0aefc87", "6c3a6546ba123d1ee82b3ca144702d197e7c74cb"]
 
 [[finding]]
 id = "KEY-22"
@@ -1464,7 +1472,17 @@ regression_tests = [
 changes = ["11323a078a262e0c0343fcaca0f72a701adf6211"]
 
 [[finding]]
-id = "STO-34"
+id = "KEY-23"
+title = "A raw key shaped like a record of a collection id not allocated yet is accepted and joins that collection later"
+area = "keys"
+severity = "medium"
+phase = 2
+status = "open"
+sources = ["key-02-independent-review-2026-12-29"]
+evidence = ["crates/prkdb/src/catalog.rs"]
+
+[[finding]]
+id = "STO-36"
 title = "Reopening a segmented store ignores records synced after its last index snapshot"
 area = "storage"
 severity = "high"

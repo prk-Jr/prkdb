@@ -10,7 +10,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 |---|---|---|---|
 | 0 | Honesty and tracking | gate_passed | 6/6 |
 | 1 | Harness and baseline | gate_passed | 2/2 |
-| 2 | Format v2 and single-node root fixes | in_progress | 0/58 |
+| 2 | Format v2 and single-node root fixes | in_progress | 0/59 |
 | 3 | Semantics | not_started | 0/9 |
 | 4 | Raft | not_started | 0/16 |
 | 5 | Documentation and release | not_started | 0/9 |
@@ -62,7 +62,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | STO-19 | high | 2 | fixed | WAL short reads expose fabricated bytes and recovery truncates acknowledged Durable frames |
 | STO-22 | high | 2 | fixed | Published stream partitions can be recreated at LSN 1 after identity or WAL loss, while extra numeric directories are ignored |
 | STO-26 | high | 2 | fixed | Last WAL drop can wait for queued compaction and sync abandoned scratch data |
-| STO-34 | high | 2 | fixed | Reopening a segmented store ignores records synced after its last index snapshot |
+| STO-36 | high | 2 | fixed | Reopening a segmented store ignores records synced after its last index snapshot |
 | TST-01 | high | 4 | open | Chaos monkey tolerates 20% of acknowledged writes missing |
 | TST-09 | high | 2 | in_progress | Perf gate async WAL and index benchmarks exclude operation work from instruction counts |
 | TST-11 | high | 2 | fixed | FaultFs::power_loss keeps the pre-crash synced baseline: a second power loss can resurrect data the first one lost |
@@ -83,6 +83,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | KEY-13 | medium | 2 | fixed | Maximum cursor page size overflows and loses matching records |
 | KEY-15 | medium | 2 | fixed | Auto-sync retains the index and loops after the owner drops |
 | KEY-18 | medium | 2 | fixed | CollectionHandle deletes bypass the indexes of an IndexedStorage collection |
+| KEY-23 | medium | 2 | open | A raw key shaped like a record of a collection id not allocated yet is accepted and joins that collection later |
 | RFT-08 | medium | 4 | open | RPC client never sends x-prkdb-cluster-secret; mTLS mode configures no server TLS, so cluster cannot elect |
 | RFT-09 | medium | 4 | open | a_committed_write_replicates_to_every_node failed the unmutated baseline in CI run 34021601202 |
 | STO-03 | medium | 2 | fixed | WAL append outside publish_barrier can leave the live index pointing at a stale offset |
