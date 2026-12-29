@@ -327,6 +327,148 @@ fn an_adoption_sees_an_abandoned_name_write() {
     }
 }
 
+/// Only the abandoned write itself used its `Arc` of the adapter, but another handle works
+/// over a clone of the adapter and waits for the same claims.
+#[test]
+fn an_abandoned_write_is_settled_for_a_handle_over_another_adapter_clone() {
+    for (stop, landed) in STOPS {
+        let rt = runtime();
+        let storage = Stopping::new();
+        let other = Arc::new(IndexedStorage::new(Arc::new(storage.clone())));
+        within(&rt, other.insert(&login(1, "old"))).unwrap();
+        let only = IndexedStorage::new(Arc::new(storage.clone()));
+        abandon(&rt, &storage, stop, async move {
+            let _ = only.insert(&login(1, "new")).await;
+        });
+        storage.settle.add_permits(100);
+        let rival = within(&rt, other.insert(&login(2, "new")));
+        assert_eq!(rival.is_err(), landed, "{stop:?}: {rival:?}");
+        let held = within(&rt, other.query_by::<Login>("name", &"new")).unwrap();
+        assert_eq!(held.len(), 1, "{stop:?}");
+    }
+}
+
+/// A handle opened over a clone of the adapter after the last one went away neither waits
+/// for ever nor becomes a second owner. Which error it gets depends on what the runtime
+/// dropped first: the write (settled: it landed) or the handle (nothing left to settle it).
+#[test]
+fn a_write_abandoned_with_the_last_handle_never_hangs_a_later_one() {
+    let rt = runtime();
+    let storage = Stopping::new();
+    let only = IndexedStorage::new(Arc::new(storage.clone()));
+    abandon(&rt, &storage, Stop::Accepted { lands: true }, async move {
+        let _ = only.insert(&login(1, "new")).await;
+    });
+    storage.settle.add_permits(100);
+    let later = IndexedStorage::new(Arc::new(storage.clone()));
+    let err = within(&rt, later.insert(&login(2, "new"))).unwrap_err();
+    assert!(
+        matches!(err, StorageError::UniqueViolation { .. }) || err.to_string().contains("reopen"),
+        "{err}"
+    );
+}
+
+/// A collection `IndexedStorage` never adopted has no index to protect: a write to it that
+/// cannot be settled does not stop later ordinary writes, only a later adoption.
+#[test]
+fn an_unsettled_name_write_stops_adoption_but_not_name_writes() {
+    let rt = runtime();
+    let storage = Stopping::new();
+    let names = PrkDb::builder()
+        .with_storage(storage.clone())
+        .build()
+        .unwrap();
+    let json = |l: &Login| serde_json::to_vec(l).unwrap();
+    within(
+        &rt,
+        names.put_collection_record("login", "1", &json(&login(1, "a"))),
+    )
+    .unwrap();
+    storage.fail_barrier.store(true, Ordering::SeqCst);
+    storage.settle.add_permits(100);
+    *storage.stop.lock().unwrap() = Some(Stop::Failed { lands: true });
+    within(
+        &rt,
+        names.put_collection_record("login", "2", &json(&login(2, "b"))),
+    )
+    .unwrap_err();
+    let db = IndexedStorage::new(Arc::new(storage.clone()));
+    let err = within(&rt, db.insert(&login(3, "c"))).unwrap_err();
+    assert!(err.to_string().contains("quarantined"), "{err}");
+    within(
+        &rt,
+        names.put_collection_record("login", "4", &json(&login(4, "d"))),
+    )
+    .unwrap();
+    let stored = within(&rt, names.get_collection_record("login", "4")).unwrap();
+    assert_eq!(stored, Some(json(&login(4, "d"))));
+}
+
+/// Applies a batch only once released, inside the submitting future.
+#[derive(Clone)]
+struct Gated {
+    inner: InMemoryAdapter,
+    waiting: Arc<Semaphore>,
+    release: Arc<Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl StorageAdapter for Gated {
+    async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.get(key).await
+    }
+    async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+        self.inner.put(key, value).await
+    }
+    async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+        self.inner.delete(key).await
+    }
+    async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+        self.inner.scan_prefix(prefix).await
+    }
+    fn allocation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.inner.allocation_lock()
+    }
+    async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
+        self.waiting.add_permits(1);
+        self.release.acquire().await.unwrap().forget();
+        self.inner.submit_batch(ops).await
+    }
+}
+
+/// An HTTP client that disconnects mid-write does not stop the write.
+#[tokio::test]
+async fn a_name_write_completes_although_its_caller_is_cancelled() {
+    let storage = Gated {
+        inner: InMemoryAdapter::new(),
+        waiting: Arc::new(Semaphore::new(0)),
+        release: Arc::new(Semaphore::new(0)),
+    };
+    let names = PrkDb::builder()
+        .with_storage(storage.clone())
+        .build()
+        .unwrap();
+    let write = names.put_collection_record("login", "1", b"{}");
+    tokio::select! {
+        biased;
+        r = write => panic!("finished early: {r:?}"),
+        permit = storage.waiting.acquire() => permit.unwrap().forget(),
+    }
+    storage.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while names
+            .get_collection_record("login", "1")
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the cancelled write was lost");
+}
+
 /// The real WAL, whose writer thread outlives every runtime: runtimes shut down at varying
 /// points of concurrent value-changing writes, and after each the indexes, the records and
 /// a reopened database agree, with one owner per value.
@@ -340,11 +482,14 @@ fn runtimes_dropped_during_wal_writes_leave_consistent_indexes() {
     let rt = runtime();
     let check = |db: &IndexedStorage<WalStorageAdapter>| {
         within(&rt, async {
+            // Waits until every abandoned write has settled: `all` reads what storage holds
+            // now, so a write landing between it and a query would look like a stale index.
+            db.query_by::<Login>("team", &1).await.unwrap();
             let mut all = db.all::<Login>().await.unwrap();
             all.sort_by_key(|l| l.id);
             for l in &all {
                 let held = db.query_by::<Login>("name", &l.name).await.unwrap();
-                assert_eq!(held, [l.clone()]);
+                assert_eq!(held, std::slice::from_ref(l));
             }
             assert_eq!(
                 db.query_by::<Login>("team", &1).await.unwrap().len(),
@@ -369,18 +514,21 @@ fn runtimes_dropped_during_wal_writes_leave_consistent_indexes() {
             });
         }
         std::thread::sleep(Duration::from_micros(300 * round));
-        doomed.shutdown_background();
+        // Returns once no worker can submit another write.
+        doomed.shutdown_timeout(Duration::from_secs(20));
         check(&db);
     }
     let before = check(&db);
-    // A settlement thread may still hold the storage for a moment.
-    let storage = Arc::downgrade(db.inner());
+    // A settlement thread may still hold the storage for a moment. Dropping the last `Arc`
+    // here closes the directory before it is opened again.
+    let storage = db.inner().clone();
     drop(db);
     within(&rt, async {
-        while storage.strong_count() > 0 {
+        while Arc::strong_count(&storage) > 1 {
             tokio::task::yield_now().await;
         }
     });
+    drop(storage);
     let reopened = IndexedStorage::new(Arc::new(open()));
     assert_eq!(check(&reopened), before);
 }

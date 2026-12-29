@@ -798,12 +798,7 @@ impl PrkDb {
             .admit(coll, name, "the name-based API (HTTP, CLI)")
             .await
             .map_err(Error::Storage)?;
-        let written = match self.storage.submit_batch(vec![op]).await {
-            Ok(ack) => ack.await,
-            Err(e) => Err(e),
-        };
-        admitted.finish(written.as_ref().err(), 1);
-        written.map_err(Error::Storage)
+        admitted.submit(op).await.map_err(Error::Storage)
     }
 
     /// Deletes record `id` of collection `name`; a collection never written has nothing to

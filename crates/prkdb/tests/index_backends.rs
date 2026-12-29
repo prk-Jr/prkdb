@@ -63,7 +63,7 @@ async fn seats<S: StorageAdapter>(db: &IndexedStorage<S>) -> Vec<(u64, String)> 
     all.sort_by_key(|s| s.id);
     for s in &all {
         let held = db.query_by::<Seat>("place", &s.place).await.unwrap();
-        assert_eq!(held, [s.clone()], "one owner of {}", s.place);
+        assert_eq!(held, std::slice::from_ref(s), "one owner of {}", s.place);
     }
     assert_eq!(
         db.query_by::<Seat>("row", &1).await.unwrap().len(),
@@ -269,6 +269,39 @@ async fn an_oversized_write_is_refused_before_it_is_submitted() {
     assert!(matches!(err, StorageError::Validation(_)), "{err}");
     assert_eq!(storage.submissions.load(Ordering::SeqCst), submitted);
     assert_eq!(seats(&db).await, named(&[(1, "a")]));
+}
+
+/// A first write the backend cannot take leaves the storage as it was: no collection id is
+/// allocated and the collection is not taken over from the other write paths.
+#[tokio::test]
+async fn a_refused_first_write_does_not_adopt_the_collection() {
+    let storage = Arc::new(Minimal {
+        limit: Some(500),
+        ..Default::default()
+    });
+    let db = IndexedStorage::new(storage.clone());
+    let untouched = || async { storage.scan_prefix(b"").await.unwrap().is_empty() };
+
+    db.insert_batch(&[seat(1, "a"), seat(2, "b")])
+        .await
+        .unwrap_err();
+    assert!(untouched().await, "a batch");
+    db.insert(&seat(1, &"x".repeat(500))).await.unwrap_err();
+    assert!(untouched().await, "an oversized record");
+    let mut tx = db.transaction();
+    tx.insert(&seat(1, "a")).unwrap();
+    tx.insert(&note(1)).unwrap();
+    tx.commit().await.unwrap_err();
+    assert!(untouched().await, "a transaction");
+
+    // Several operations on one record are one write, and deletes from a collection never
+    // written are none.
+    let mut tx = db.transaction();
+    tx.delete(&note(1)).unwrap();
+    tx.insert(&seat(1, "a")).unwrap();
+    tx.insert(&seat(1, "b")).unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(seats(&db).await, named(&[(1, "b")]));
 }
 
 #[derive(Collection, Serialize, Deserialize, Clone, Debug, PartialEq)]

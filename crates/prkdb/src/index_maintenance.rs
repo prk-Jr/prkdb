@@ -1955,8 +1955,28 @@ impl IndexRegistry {
 }
 
 /// Storage (by its allocation lock), key namespace, registry.
-type Registries =
-    std::sync::Mutex<Vec<(Weak<tokio::sync::Mutex<()>>, Box<[u8]>, Arc<IndexRegistry>)>>;
+type Registries = Vec<(Weak<tokio::sync::Mutex<()>>, Box<[u8]>, Arc<IndexRegistry>)>;
+
+fn registries() -> std::sync::MutexGuard<'static, Registries> {
+    static REGISTRIES: OnceLock<std::sync::Mutex<Registries>> = OnceLock::new();
+    REGISTRIES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn is_owner(owner: &Weak<tokio::sync::Mutex<()>>, lock: &Arc<tokio::sync::Mutex<()>>) -> bool {
+    std::ptr::eq(owner.as_ptr(), Arc::as_ptr(lock))
+}
+
+/// Whether a live handle uses the indexes of the storage whose allocation lock is `lock`.
+fn registry_in_use(lock: Option<Arc<tokio::sync::Mutex<()>>>) -> bool {
+    lock.is_some_and(|lock| {
+        registries()
+            .iter()
+            .any(|(owner, _, registry)| is_owner(owner, &lock) && Arc::strong_count(registry) > 1)
+    })
+}
 
 /// The registry of key namespace `ns` over the storage whose allocation lock is `lock`,
 /// shared by everything that writes there (a fresh one when the storage has none). Entries
@@ -1965,18 +1985,14 @@ pub(crate) fn registry_for(
     lock: Option<Arc<tokio::sync::Mutex<()>>>,
     ns: &[u8],
 ) -> Arc<IndexRegistry> {
-    static REGISTRIES: OnceLock<Registries> = OnceLock::new();
     let Some(lock) = lock else {
         return Arc::new(IndexRegistry::default());
     };
-    let mut all = REGISTRIES
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut all = registries();
     all.retain(|(owner, _, _)| owner.strong_count() > 0);
     if let Some((_, _, registry)) = all
         .iter()
-        .find(|(owner, n, _)| **n == *ns && owner.upgrade().is_some_and(|l| Arc::ptr_eq(&l, &lock)))
+        .find(|(owner, n, _)| **n == *ns && is_owner(owner, &lock))
     {
         return registry.clone();
     }
@@ -1985,16 +2001,18 @@ pub(crate) fn registry_for(
     registry
 }
 
-/// Whether `e` says that none of the write's `ops` operations can land. An invalid single
-/// operation (a record over the frame limit) says so, as does an invalid batch of an
-/// adapter whose batches are `atomic` ([`StorageAdapter::atomic_batches`]); an adapter that
-/// applies a batch one operation at a time may have applied some before the invalid one.
-fn definitely_refused(e: &StorageError, ops: usize, atomic: bool) -> bool {
-    match e {
-        StorageError::WriteBackpressure(_) | StorageError::WriteAbandoned(_) => true,
-        StorageError::Validation(_) => ops == 1 || atomic,
-        _ => false,
-    }
+/// Whether `e` says that nothing of the write can land. `whole`: the error is about all of
+/// it, because it was a single operation or one batch of an adapter whose batches are atomic
+/// ([`StorageAdapter::atomic_batches`]). Otherwise the backend may have refused a later
+/// operation after applying earlier ones.
+fn definitely_refused(e: &StorageError, whole: bool) -> bool {
+    whole
+        && matches!(
+            e,
+            StorageError::WriteBackpressure(_)
+                | StorageError::WriteAbandoned(_)
+                | StorageError::Validation(_)
+        )
 }
 
 /// Takes collection `coll` for `IndexedStorage` before its first typed write there: `mark`
@@ -2098,6 +2116,9 @@ async fn healthy_wait_all<F: std::future::Future>(
 ///
 /// The caller writes and then calls [`Registered::finish`]. If it is cancelled in between,
 /// dropping the result settles the write.
+///
+/// A quarantine does not refuse the write: a collection `IndexedStorage` does not manage has
+/// no index or unique value to protect, and an adoption still fails until a reopen.
 pub(crate) async fn admit_unindexed<S, F>(
     storage: Arc<S>,
     collections: PerGroup<Arc<CollectionIndex>>,
@@ -2119,8 +2140,8 @@ where
     }
     let mut admitted = Admitting(SmallVec::new());
     for index in collections {
-        let _write = index.healthy_wait(index.write.lock()).await?;
-        if index.healthy_wait(is_indexed(index.name.clone())).await?? {
+        let _write = index.write.lock().await;
+        if is_indexed(index.name.clone()).await? {
             return Err(StorageError::Validation(format!(
                 "collection {} is managed by IndexedStorage, which maintains its secondary \
                  indexes and #[index(unique)] constraints; {api} would bypass them. Nothing \
@@ -2213,7 +2234,8 @@ impl<S: StorageAdapter + ?Sized> Registered<S> {
         }
     }
 
-    /// Ends a write past the indexes that had `ops` operations and returned `error`, if any.
+    /// Ends a write past the indexes that made `ops` changes to storage, in any number of
+    /// calls, and returned `error`, if any.
     pub(crate) fn finish(self, error: Option<&StorageError>, ops: usize) {
         match error {
             None => {
@@ -2222,7 +2244,7 @@ impl<S: StorageAdapter + ?Sized> Registered<S> {
                 self.unload();
                 self.end(true);
             }
-            Some(e) if definitely_refused(e, ops, self.storage.atomic_batches()) => {
+            Some(e) if definitely_refused(e, ops == 1) => {
                 self.end(false);
             }
             Some(_) => self.settle_detached(),
@@ -2273,9 +2295,16 @@ impl<S: StorageAdapter + ?Sized> Drop for Registered<S> {
             return;
         }
         self.unload();
-        if Arc::strong_count(&self.storage) == 1 {
-            // Nobody else can use this storage, and keeping it would delay its close.
-            self.writes = RegisteredWrites::Closed;
+        if Arc::strong_count(&self.storage) == 1 && !registry_in_use(self.storage.allocation_lock())
+        {
+            // No handle is left to wait for these claims, and keeping the storage would delay
+            // its close. The adapter may have been cloned, though, and a handle opened over
+            // the clone gets these indexes: it must be refused, not wait for ever.
+            self.quarantine(&StorageError::Internal(
+                "a write was abandoned by the last handle of its storage; outcome unknown; \
+                 reopen the database"
+                    .into(),
+            ));
             return;
         }
         let storage = self.storage.clone();
@@ -2304,6 +2333,24 @@ impl<S: StorageAdapter + ?Sized> Drop for Registered<S> {
                 index.quarantine(&error);
             }
         }
+    }
+}
+
+impl Registered<dyn StorageAdapter> {
+    /// Submits `op`, the write this admitted, and finishes it. Completes even if the caller
+    /// is cancelled.
+    pub(crate) async fn submit(self, op: WriteOp) -> Result<(), StorageError> {
+        StartedTail::start(async move {
+            let written = match self.storage.submit_batch(vec![op]).await {
+                Ok(ack) => ack.await,
+                Err(e) => Err(e),
+            };
+            self.finish(written.as_ref().err(), 1);
+            written
+        })
+        .await
+        .finish()
+        .await
     }
 }
 
@@ -2969,7 +3016,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
         match acked {
             Ok(()) => Ok(registered.end(true)),
             Err(e) => {
-                if definitely_refused(&e, count, registered.storage.atomic_batches()) {
+                if definitely_refused(&e, count == 1 || registered.storage.atomic_batches()) {
                     registered.end(false);
                 } else {
                     registered.settle_detached();
@@ -3004,6 +3051,19 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
         }
     }
     Ok(done)
+}
+
+/// [`check_supported`] for the first write to a collection, before anything allocates or
+/// adopts it: a refused write must not take the collection from the other write paths. The
+/// keys need not have the collection's id yet, only its length.
+pub(crate) fn check_first<S: StorageAdapter + ?Sized>(
+    storage: &S,
+    mut groups: Groups,
+) -> Result<(), StorageError> {
+    for group in &mut groups {
+        group.writes = last_write_per_key(std::mem::take(&mut group.writes));
+    }
+    check_supported(storage, &groups)
 }
 
 /// Refuses a write the backend cannot apply safely, before it registers anything.
@@ -3336,6 +3396,34 @@ mod tests {
         async fn barrier(&self) -> Result<(), StorageError> {
             self.barriers.fetch_add(1, Ordering::SeqCst);
             panic!("injected name-write settlement panic");
+        }
+    }
+
+    /// Dropping the last user of a storage does not keep it open to settle the write, and
+    /// says so to whoever opens the indexes over a clone of the adapter. While another
+    /// handle uses them, the write is settled for it.
+    #[tokio::test]
+    async fn a_write_dropped_with_the_last_handle_quarantines_instead_of_settling() {
+        for other_handle in [false, true] {
+            let adapter = crate::storage::InMemoryAdapter::new();
+            let registry = registry_for(adapter.allocation_lock(), &[]);
+            let index = registry.collection(CollectionId(1), "named");
+            let _other = other_handle.then_some(registry);
+            let admitted = admit_unindexed(
+                Arc::new(adapter.clone()),
+                smallvec::smallvec![index.clone()],
+                "a test",
+                |_| std::future::ready(Ok(false)),
+            )
+            .await
+            .unwrap();
+            drop(admitted);
+            assert_eq!(index.check_healthy().is_ok(), other_handle);
+            if other_handle {
+                let drained =
+                    tokio::time::timeout(std::time::Duration::from_secs(20), index.drain()).await;
+                drained.expect("nobody settled the write").unwrap();
+            }
         }
     }
 
@@ -3924,22 +4012,17 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_batch_is_known_not_to_have_landed_only_if_batches_are_atomic() {
-        let invalid = StorageError::Validation("too large".into());
-        for atomic in [false, true] {
-            assert!(definitely_refused(&invalid, 1, atomic));
-            assert_eq!(definitely_refused(&invalid, 2, atomic), atomic);
-            assert!(definitely_refused(
-                &StorageError::WriteBackpressure("full".into()),
-                2,
-                atomic
-            ));
-            assert!(!definitely_refused(
-                &StorageError::Internal("unknown".into()),
-                1,
-                atomic
-            ));
+    fn a_refusal_is_definite_only_if_it_is_about_the_whole_write() {
+        for refusal in [
+            StorageError::Validation("too large".into()),
+            StorageError::WriteBackpressure("full".into()),
+            StorageError::WriteAbandoned("stopped".into()),
+        ] {
+            assert!(definitely_refused(&refusal, true));
+            assert!(!definitely_refused(&refusal, false));
         }
+        let unknown = StorageError::Internal("unknown".into());
+        assert!(!definitely_refused(&unknown, true));
     }
 
     #[test]

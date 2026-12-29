@@ -3248,6 +3248,7 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
     /// one `submit_batch` (KEY-02): one WAL frame on `WalStorageAdapter`. Isolation from
     /// concurrent readers is still TXN-02's (Phase 3).
     pub async fn commit(mut self) -> Result<usize, StorageError> {
+        self.check_first().await?;
         let count = self.operations.len();
         let mut groups: im::Groups = smallvec::SmallVec::new();
         for op in self.operations.drain(..) {
@@ -3318,6 +3319,74 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
         Ok(count)
     }
 
+    /// Refuses what the backend cannot apply safely ([`im::check_first`]) before
+    /// [`Self::commit`] allocates or adopts any of its collections. Does nothing once all of
+    /// them are managed: `im::commit` checks before it writes.
+    async fn check_first(&self) -> Result<(), StorageError> {
+        // By collection name: whether it exists (or an earlier operation creates it).
+        let mut exists: std::collections::HashMap<&str, bool> = Default::default();
+        let mut managed = true;
+        for op in &self.operations {
+            let (TxOperation::Insert { collection, ty, .. }
+            | TxOperation::Delete { collection, ty, .. }) = op;
+            if exists.contains_key(collection.as_str()) {
+                continue;
+            }
+            let coll = self.storage.catalog.lookup_type(*ty, collection).await?;
+            managed &= coll.is_some_and(|coll| {
+                let index = self.storage.field_indexes.collection(coll, collection);
+                index.is_marked()
+            });
+            exists.insert(collection, coll.is_some());
+        }
+        if managed {
+            return Ok(());
+        }
+        let mut groups: im::Groups = smallvec::SmallVec::new();
+        for op in &self.operations {
+            let (collection, spec, id, next) = match op {
+                TxOperation::Insert {
+                    collection,
+                    spec,
+                    id,
+                    data,
+                    index_values,
+                    ..
+                } => {
+                    exists.insert(collection, true);
+                    let next = NextRecord {
+                        data: bytes::Bytes::copy_from_slice(data),
+                        values: index_values.clone(),
+                    };
+                    (collection, *spec, id, Some(next))
+                }
+                TxOperation::Delete {
+                    collection,
+                    spec,
+                    id,
+                    ..
+                } => {
+                    if !exists[collection.as_str()] {
+                        continue; // deletes nothing, as in `commit`
+                    }
+                    (collection, *spec, id, None)
+                }
+            };
+            let write = PendingWrite::new(encode_key(&[], UNALLOCATED, id)?, next);
+            match groups.iter_mut().find(|g| *g.name == **collection) {
+                Some(group) => group.writes.push(write),
+                None => groups.push(CollectionWrites {
+                    coll: UNALLOCATED,
+                    name: Arc::from(collection.as_str()),
+                    spec,
+                    writes: smallvec::smallvec![write],
+                    index: None,
+                }),
+            }
+        }
+        im::check_first(&*self.storage.storage, groups)
+    }
+
     /// Rollback transaction, discarding all buffered operations
     pub fn rollback(mut self) {
         self.operations.clear();
@@ -3337,6 +3406,9 @@ impl<'a, S: StorageAdapter> Drop for Transaction<'a, S> {
         }
     }
 }
+
+/// Stands in for the id of a collection not allocated yet, in keys that are only measured.
+const UNALLOCATED: CollectionId = CollectionId(u32::MAX);
 
 /// The encoded id inside a stored key built by this module (empty namespace), without
 /// encoding it a second time.
@@ -3703,16 +3775,28 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     /// each distinct key's write did. `want_existed`: see [`im::commit`].
     async fn put_records<'r, T: Indexed + Collection + 'r>(
         &self,
-        records: impl IntoIterator<Item = &'r T>,
+        records: impl IntoIterator<Item = &'r T, IntoIter: Clone>,
         want_existed: bool,
     ) -> Result<im::CommittedList, StorageError> {
+        let records = records.into_iter();
+        let first = !self
+            .resolved
+            .pin()
+            .contains_key(&std::any::TypeId::of::<T>());
+        if first {
+            let writes = records
+                .clone()
+                .map(|record| Self::put_write(UNALLOCATED, record))
+                .collect::<Result<im::Writes, _>>()?;
+            let group = Self::group::<T>(UNALLOCATED, writes);
+            im::check_first(&*self.storage, smallvec::smallvec![group])?;
+        }
         let resolved = self.resolve::<T>(true).await?.ok_or_else(|| {
             StorageError::Internal(
                 "allocating indexed collection lookup returned no collection".into(),
             )
         })?;
         let writes = records
-            .into_iter()
             .map(|record| Self::put_write(resolved.0, record))
             .collect::<Result<im::Writes, _>>()?;
         self.commit_one::<T>(resolved, writes, want_existed).await

@@ -12,6 +12,7 @@ use prkdb::PrkDb;
 use prkdb_core::wal::WalConfig;
 use prkdb_macros::Collection;
 use prkdb_types::error::StorageError;
+use prkdb_types::event::EventSeq;
 use prkdb_types::storage::StorageAdapter;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -294,6 +295,55 @@ async fn a_raw_transaction_touching_a_managed_collection_writes_nothing() {
     let mut free = storage.begin_transaction();
     free.put(b"free", b"v").unwrap();
     free.commit().await.unwrap();
+}
+
+/// Refuses every outbox entry, as an overloaded backend does.
+#[derive(Clone, Default)]
+struct RefusingOutbox(InMemoryAdapter);
+
+#[async_trait::async_trait]
+impl StorageAdapter for RefusingOutbox {
+    async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        self.0.get(key).await
+    }
+    async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+        self.0.put(key, value).await
+    }
+    async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+        self.0.delete(key).await
+    }
+    async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+        self.0.scan_prefix(prefix).await
+    }
+    async fn event_append(&self, _: &str, _: &[u8]) -> Result<EventSeq, StorageError> {
+        Err(StorageError::WriteBackpressure("full".into()))
+    }
+    fn allocation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.0.allocation_lock()
+    }
+}
+
+/// `CollectionHandle` stores the record, then its event. The backend refusing the event
+/// does not mean that nothing was written: indexes loaded before it must be rebuilt.
+#[tokio::test]
+async fn a_partly_refused_handle_write_does_not_leave_stale_indexes() {
+    let storage = RefusingOutbox::default();
+    allocate(&Arc::new(storage.clone())).await;
+    let db = IndexedStorage::new(Arc::new(storage.clone()));
+    assert!(members(&db).await.is_empty());
+    let handles = PrkDb::builder()
+        .with_storage(storage)
+        .register_collection::<Member>()
+        .build()
+        .unwrap();
+    let handle = handles.collection::<Member>();
+    handle.put_sync(member(1, "a")).await.unwrap_err();
+    // The handle stores bincode, which the rebuild reports; stale indexes would be empty.
+    let found = db.query_by::<Member>("email", &"a").await;
+    assert!(
+        matches!(found, Err(StorageError::Corruption(_))),
+        "{found:?}"
+    );
 }
 
 /// A record given a TTL before the adoption is not deleted when it expires, and does not
