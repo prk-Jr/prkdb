@@ -3850,7 +3850,7 @@ mod adapter_boundary_tests {
             &|| false,
         )
         .unwrap();
-        assert_eq!(batches, [64, 1]);
+        assert_eq!(batches, [8, 1]);
         assert_eq!(db.get(b"key").await.unwrap().unwrap(), b"current");
     }
 

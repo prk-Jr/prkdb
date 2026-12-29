@@ -211,8 +211,11 @@ const COMPACT_SUFFIX: &str = ".compact";
 /// held in memory.
 const WRITE_CHUNK: usize = 1 << 20;
 
-/// A batch (one log sync) holds at most this many rewritten segments...
-pub const BATCH_SEGMENTS: usize = 64;
+/// A batch (one log sync) holds at most this many rewritten segments. A stopped run has to
+/// unlink the ones it has not renamed while the closing adapter waits, and on a busy file
+/// system each unlink can take tens of milliseconds, so this is small. It only matters for
+/// segments under 32 MiB: larger ones reach the next limit first.
+pub const BATCH_SEGMENTS: usize = 8;
 /// ...or this many bytes of rewrites waiting to be renamed (the extra disk space a run
 /// needs at most, beyond one segment).
 pub const BATCH_BYTES: u64 = 256 << 20;
@@ -721,6 +724,12 @@ fn release_part(dead: &[SealedSegment], limit: u64) -> usize {
     dead.iter().take_while(fits).count().max(1)
 }
 
+/// The length of the record that releases `part`.
+fn record_len(part: &[SealedSegment]) -> u64 {
+    let lsns: u64 = part.iter().map(|seg| seg.next_lsn - seg.first_lsn).sum();
+    SEGMENT_HEADER_LEN + lsns * FRAME_HEADER_LEN as u64
+}
+
 /// Moves the log start past `leading`, whose segments are fully elided or covered by a
 /// release record, and removes them.
 fn release(
@@ -799,7 +808,7 @@ pub(crate) fn run(
         next = i + 1;
     }
     let dead = next;
-    if dead > 0 && (ctx.stop)() {
+    if (ctx.stop)() {
         return stopped(report, &lengths);
     }
     if unrewritten {
@@ -814,11 +823,9 @@ pub(crate) fn run(
             }
             let to = from + release_part(&sealed[from..dead], ctx.release_record_bytes);
             let part = &sealed[from..to];
-            let lsns = part[part.len() - 1].next_lsn - part[0].first_lsn;
-            let record_bytes = SEGMENT_HEADER_LEN + lsns * FRAME_HEADER_LEN as u64;
-            match throttle.charge(record_bytes, ctx.stop) {
-                Err(e) if is_stop(&e) => return stopped(report, &lengths),
-                charged => charged.map_err(wal_storage_err)?,
+            // Pacing fails only when the run is told to stop.
+            if throttle.charge(record_len(part), ctx.stop).is_err() {
+                return stopped(report, &lengths);
             }
             let upto = ctx.wal.record_release(part).map_err(wal_storage_err)?;
             step(hook, CompactionStep::ReleaseRecorded { log_start: upto })?;
@@ -1123,6 +1130,63 @@ mod rewrite_contract_tests {
         // A segment is released whole, however many frames it has.
         assert_eq!(release_part(&dead[3..], frames(1)), 1);
         assert_eq!(RELEASE_RECORD_BYTES, 16_777_216);
+        assert_eq!(record_len(&dead[1..3]), SEGMENT_HEADER_LEN + frames(20));
+    }
+
+    /// A stop during the first scan ends the run without an error, and a run counts the
+    /// segments of a release that an earlier one left unfinished.
+    #[tokio::test]
+    async fn a_run_reports_a_stop_while_scanning_and_a_release_it_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wal, _) = Wal::open(
+            std::sync::Arc::new(StdVfs),
+            dir.path(),
+            WalOptions::from_config(&WalConfig::default()),
+            1,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap();
+        let compression = CompressionConfig::default();
+        for _ in 0..3 {
+            let ops = vec![BatchOp::OutboxPut {
+                id: "gone".into(),
+                payload: vec![1; 10],
+            }];
+            let batch = Batch { ops }.encode(&compression).unwrap();
+            wal.append(batch, None).await.unwrap();
+            wal.roll().await.unwrap();
+        }
+        let polls = std::cell::Cell::new(0);
+        let stop_at = std::cell::Cell::new(1);
+        let ctx = Ctx {
+            wal: &wal,
+            index: &Index::new(),
+            outbox: &LockFreeHashMap::new(),
+            vfs: &StdVfs,
+            log_dir: dir.path(),
+            compression: &compression,
+            tombstone_retention_lsns: 0,
+            max_bytes_per_sec: None,
+            release_record_bytes: RELEASE_RECORD_BYTES,
+            stop: &|| polls.replace(polls.get() + 1) >= stop_at.get(),
+        };
+        let mut steps = 0;
+        let mut hook = |_| {
+            steps += 1;
+            Ok(())
+        };
+        // Not told to stop at the start; told to at the first frame.
+        let report = run(&ctx, &mut hook, &|| Ok(())).unwrap();
+        assert!(report.stopped_early);
+        assert_eq!(report.bytes_after, report.bytes_before);
+
+        let sealed = wal.sealed_segments().unwrap();
+        let upto = wal.record_release(&sealed[..2]).unwrap();
+        wal.set_log_start(upto).unwrap();
+        stop_at.set(usize::MAX);
+        let report = run(&ctx, &mut hook, &|| Ok(())).unwrap();
+        assert_eq!(report.segments_removed, 3, "two finished, one released");
+        assert!(steps > 0);
     }
 
     #[tokio::test]

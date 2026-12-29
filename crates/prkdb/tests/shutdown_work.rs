@@ -328,3 +328,40 @@ async fn a_stopped_compaction_starts_no_new_step() {
         assert!(count(name) >= at_least, "{name}: {steps:?}");
     }
 }
+
+/// However many segments a run has to rewrite, a stop leaves only a few unused rewrites to
+/// unlink, because the caller waits while they go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_leaves_a_bounded_number_of_scratch_files_to_remove() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = Recorder::default();
+    let cfg = config(dir.path(), SyncMode::Fast);
+    let db = WalStorageAdapter::open_with_vfs(cfg, Arc::new(fs.clone())).unwrap();
+    db.put(b"live", b"kept").await.unwrap();
+    for i in 0..300u32 {
+        db.put(b"k", &[i as u8; 350]).await.unwrap();
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let (flag, log) = (stop.clone(), fs.clone());
+    let report = db
+        .compact_with_hook_until(
+            move |step| {
+                if matches!(step, CompactionStep::SegmentReplaced { .. }) {
+                    log.take();
+                    flag.store(true, Ordering::Release);
+                }
+                Ok(())
+            },
+            stop,
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.segments_rewritten, 1);
+    let removed = fs.take();
+    assert!(
+        removed.iter().all(|op| op.starts_with("remove ")),
+        "{removed:?}"
+    );
+    // A batch is eight rewrites, and the first of them was renamed.
+    assert_eq!(removed.len(), 7, "{removed:?}");
+}
