@@ -355,8 +355,8 @@ async fn readme_line_200() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 240
-async fn readme_line_240() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 244
+async fn readme_line_244() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -380,8 +380,8 @@ async fn readme_line_240() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 247
-async fn readme_line_247() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 251
+async fn readme_line_251() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -405,8 +405,8 @@ async fn readme_line_247() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 255
-async fn readme_line_255() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 259
+async fn readme_line_259() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -433,8 +433,8 @@ async fn readme_line_255() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 266
-async fn readme_line_266() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 270
+async fn readme_line_270() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -457,8 +457,8 @@ async fn readme_line_266() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 273
-async fn readme_line_273() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 277
+async fn readme_line_277() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -489,8 +489,8 @@ async fn readme_line_273() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 310
-async fn readme_line_310() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 314
+async fn readme_line_314() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -521,8 +521,8 @@ async fn readme_line_310() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 324
-async fn readme_line_324() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 328
+async fn readme_line_328() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -559,8 +559,8 @@ async fn readme_line_324() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 347
-async fn readme_line_347() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 351
+async fn readme_line_351() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -602,8 +602,8 @@ async fn readme_line_347() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 374
-async fn readme_line_374() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 378
+async fn readme_line_378() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -636,8 +636,8 @@ async fn readme_line_374() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 389
-async fn readme_line_389() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 393
+async fn readme_line_393() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -664,8 +664,8 @@ async fn readme_line_389() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 417
-async fn readme_line_417() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 421
+async fn readme_line_421() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -699,8 +699,8 @@ async fn readme_line_417() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 435
-async fn readme_line_435() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 439
+async fn readme_line_439() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -734,8 +734,8 @@ async fn readme_line_435() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 449
-async fn readme_line_449() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 453
+async fn readme_line_453() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -776,8 +776,8 @@ async fn readme_line_449() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 470
-async fn readme_line_470() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 474
+async fn readme_line_474() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -821,8 +821,8 @@ async fn readme_line_470() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 492
-async fn readme_line_492() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 496
+async fn readme_line_496() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -854,8 +854,8 @@ async fn readme_line_492() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 508
-async fn readme_line_508() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 512
+async fn readme_line_512() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -890,8 +890,8 @@ async fn readme_line_508() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 524
-async fn readme_line_524() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 528
+async fn readme_line_528() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -926,8 +926,8 @@ async fn readme_line_524() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 542
-async fn readme_line_542() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 546
+async fn readme_line_546() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -956,8 +956,8 @@ async fn readme_line_542() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 555
-async fn readme_line_555() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 559
+async fn readme_line_559() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -998,8 +998,8 @@ async fn readme_line_555() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 572
-async fn readme_line_572() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 576
+async fn readme_line_576() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -1029,8 +1029,8 @@ async fn readme_line_572() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 585
-async fn readme_line_585() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 589
+async fn readme_line_589() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -1058,8 +1058,8 @@ async fn readme_line_585() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 597
-async fn readme_line_597() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 601
+async fn readme_line_601() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -1093,8 +1093,8 @@ async fn readme_line_597() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 615
-async fn readme_line_615() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 619
+async fn readme_line_619() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -1127,8 +1127,8 @@ async fn readme_line_615() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 632
-async fn readme_line_632() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 636
+async fn readme_line_636() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -1154,8 +1154,8 @@ async fn readme_line_632() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 642
-async fn readme_line_642() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 646
+async fn readme_line_646() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -1185,8 +1185,8 @@ async fn readme_line_642() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 652
-async fn readme_line_652() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 656
+async fn readme_line_656() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -1214,8 +1214,8 @@ async fn readme_line_652() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 665
-async fn readme_line_665() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 669
+async fn readme_line_669() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -1249,8 +1249,8 @@ async fn readme_line_665() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 680
-async fn readme_line_680() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 684
+async fn readme_line_684() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -1291,8 +1291,8 @@ async fn readme_line_680() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 702
-async fn readme_line_702() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 706
+async fn readme_line_706() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -1331,8 +1331,8 @@ async fn readme_line_702() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 810
-async fn readme_line_810() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 814
+async fn readme_line_814() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
@@ -1366,8 +1366,8 @@ async fn readme_line_810() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// README.md line 828
-async fn readme_line_828() -> Result<(), Box<dyn std::error::Error>> {
+/// README.md line 832
+async fn readme_line_832() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = a_db();
     let client = a_client();
     let mut storage = any_storage();
