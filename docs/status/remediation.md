@@ -10,7 +10,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 |---|---|---|---|
 | 0 | Honesty and tracking | gate_passed | 6/6 |
 | 1 | Harness and baseline | gate_passed | 2/2 |
-| 2 | Format v2 and single-node root fixes | in_progress | 0/59 |
+| 2 | Format v2 and single-node root fixes | in_progress | 0/60 |
 | 3 | Semantics | not_started | 0/9 |
 | 4 | Raft | not_started | 0/16 |
 | 5 | Documentation and release | not_started | 0/9 |
@@ -84,6 +84,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | KEY-13 | medium | 2 | fixed | Maximum cursor page size overflows and loses matching records |
 | KEY-15 | medium | 2 | fixed | Auto-sync retains the index and loops after the owner drops |
 | KEY-18 | medium | 2 | fixed | CollectionHandle deletes bypass the indexes of an IndexedStorage collection |
+| KEY-24 | medium | 2 | fixed | An expired record whose deletion fails loses its TTL metadata and reads as permanent |
 | RFT-08 | medium | 4 | open | RPC client never sends x-prkdb-cluster-secret; mTLS mode configures no server TLS, so cluster cannot elect |
 | RFT-09 | medium | 4 | open | a_committed_write_replicates_to_every_node failed the unmutated baseline in CI run 34021601202 |
 | STO-03 | medium | 2 | fixed | WAL append outside publish_barrier can leave the live index pointing at a stale offset |

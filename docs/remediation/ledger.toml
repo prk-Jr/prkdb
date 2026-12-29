@@ -1489,6 +1489,20 @@ regression_tests = [
 changes = ["462da4c537a420efc33a9cb41d20c818ddf1011e"]
 
 [[finding]]
+id = "KEY-24"
+title = "An expired record whose deletion fails loses its TTL metadata and reads as permanent"
+area = "keys"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["key-02-independent-review-2026-12-29"]
+evidence = ["crates/prkdb/src/ttl.rs"]
+regression_tests = [
+    "test:crates/prkdb/src/ttl.rs::an_expired_record_that_cannot_be_deleted_stays_expired",
+]
+changes = ["31c5181966784e0167335b32440a621ea5f4ebc6"]
+
+[[finding]]
 id = "STO-36"
 title = "Reopening a segmented store ignores records synced after its last index snapshot"
 area = "storage"
