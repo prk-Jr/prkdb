@@ -8,6 +8,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 docker exec "$c" sh -c "rm -rf /src/$name && mkdir -p /src/$name /out/$name"
 docker cp -q "$tar" "$c:/src/$name.tar"
 docker exec "$c" tar -xf "/src/$name.tar" -C "/src/$name"
+# Cargo judges freshness by modification time, and versions share one target directory:
+# without this it can reuse another version's build.
+docker exec "$c" find "/src/$name" -type f -exec touch {} +
 docker cp -q "$here/insert_cost.rs" "$c:/src/$name/crates/prkdb/examples/insert_cost.rs"
 docker exec -w "/src/$name" -e CARGO_INCREMENTAL=0 -e CARGO_BUILD_JOBS=4 -e CARGO_TARGET_DIR=/target \
   -e CARGO_PROFILE_RELEASE_DEBUG=line-tables-only "$c" bash -c "
