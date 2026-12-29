@@ -137,8 +137,8 @@ impl SegmentHandle {
 /// damage. Every one is checked before any is removed, so a refusal changes nothing: each
 /// must end at or before the log start, and under [`FrontRelease::ElidedOnly`] be fully
 /// elided (compaction released it), without a damaged frame, and end at or before the
-/// next segment present. Under [`FrontRelease::Retention`] its frames are not read:
-/// retention released it with whatever it held.
+/// next segment present. Under [`FrontRelease::Retention`] its frames are not read. The
+/// first removal waits for a directory sync that makes the log start itself durable.
 fn remove_leftovers_before(
     vfs: &dyn Vfs,
     dir: &Path,
@@ -486,8 +486,8 @@ impl Wal {
     /// front. Segments that start before it are what a crash between writing `LOG_STATE`
     /// and removing them leaves: each must end at or before the log start and, under
     /// [`FrontRelease::ElidedOnly`], be entirely elided; all are checked, then removed
-    /// here (one `sync_dir` after the last); one that fails a check is `CorruptSegment` and
-    /// nothing is removed. Under [`FrontRelease::Retention`] (streams, Task 2.15b) their
+    /// here (one `sync_dir` before the first, one after the last); one that fails a check is
+    /// `CorruptSegment` and nothing is removed. Under [`FrontRelease::Retention`] (streams, Task 2.15b) their
     /// frames are not checked: retention released them live. A first segment that
     /// starts *after* the log start means segments are missing: `CorruptSegment` naming the
     /// missing LSN range. Last segment: a torn tail is logged,
