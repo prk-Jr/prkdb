@@ -10,7 +10,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 |---|---|---|---|
 | 0 | Honesty and tracking | gate_passed | 6/6 |
 | 1 | Harness and baseline | gate_passed | 2/2 |
-| 2 | Format v2 and single-node root fixes | in_progress | 0/53 |
+| 2 | Format v2 and single-node root fixes | in_progress | 0/58 |
 | 3 | Semantics | not_started | 0/9 |
 | 4 | Raft | not_started | 0/16 |
 | 5 | Documentation and release | not_started | 0/9 |
@@ -39,6 +39,10 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | KEY-14 | high | 2 | fixed | Indexed reads and snapshots use different postings from ordinary writes |
 | KEY-16 | high | 2 | fixed | Stored f64 fields can read back as the neighbouring float |
 | KEY-17 | high | 2 | fixed | An abandoned collection allocation that lands late gives one name two ids |
+| KEY-19 | high | 2 | fixed | Raw, by-name, TTL and handle writes bypass the indexes of an IndexedStorage collection |
+| KEY-20 | high | 2 | fixed | A batch failing part way on sled, SQLite or segmented storage leaves partial unique ownership |
+| KEY-21 | high | 2 | fixed | A runtime dropped during an indexed write strands its unique claims |
+| KEY-22 | high | 2 | fixed | Integers over 64 bits nested in compound index values are ordered and compared as floats |
 | REL-01 | high | 5 | open | prkdb-client path dep has no version; dry-run failures suppressed; validate_all.sh reports success on failure |
 | RFT-05 | high | 4 | open | Commit waiters keyed by index only; not failed on step-down, so a deposed leader's client can see another leader's entry |
 | RFT-06 | high | 4 | open | ReadIndex heartbeat sends prev_log_index:0 with leader_commit; no no-op on election lets a linearizable read miss an acked write |
@@ -58,6 +62,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | STO-19 | high | 2 | fixed | WAL short reads expose fabricated bytes and recovery truncates acknowledged Durable frames |
 | STO-22 | high | 2 | fixed | Published stream partitions can be recreated at LSN 1 after identity or WAL loss, while extra numeric directories are ignored |
 | STO-26 | high | 2 | fixed | Last WAL drop can wait for queued compaction and sync abandoned scratch data |
+| STO-34 | high | 2 | fixed | Reopening a segmented store ignores records synced after its last index snapshot |
 | TST-01 | high | 4 | open | Chaos monkey tolerates 20% of acknowledged writes missing |
 | TST-09 | high | 2 | in_progress | Perf gate async WAL and index benchmarks exclude operation work from instruction counts |
 | TST-11 | high | 2 | fixed | FaultFs::power_loss keeps the pre-crash synced baseline: a second power loss can resurrect data the first one lost |

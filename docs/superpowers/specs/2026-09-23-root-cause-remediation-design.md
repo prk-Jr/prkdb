@@ -110,6 +110,7 @@ Sources: **A** = 2026-09-23 correctness audit (A#n), **R** = 2026-09-07 senior r
 | STO-26 | HIGH | A queued compaction pinned the adapter even when the last handle occupied the only blocking worker. Cancellation during the final write could also force a sync of an abandoned rewrite. Claim the gate on the worker and check cancellation before syncing scratch data. | `wal_adapter.rs:1536`, `compaction.rs:670` at d97c0fc | Reproduced with a saturated pool and a rewrite probe. The cause of shard 48's elapsed time remains unknown. | 2 |
 | STO-27 | MED | The backup snapshot reader silently accepted EOF partway through a key length. Require all four bytes once a new entry starts. Clean EOF between entries remains valid because concurrent deletes can reduce the entry count. | `storage/snapshot.rs:152` at 09ba70e | Reproduced in plain and gzip snapshots. | 2 |
 | STO-28 | MED | Compaction lost track of the current scratch file when replacement failed before rename. Keep it pending until the segment generation changes. If directory sync fails after rename, relocate the installed segment and clean up only the remaining rewrites. | `storage/compaction.rs:772` at fd6afa9 | Injected rename and directory sync failures and checked cleanup, live outbox offsets and reopen. | 2 |
+| STO-34 | HIGH | Segmented storage loaded its index snapshot instead of its segments on reopen, losing records synced after the snapshot. Replay the segments over it. | `prkdb-storage-segmented/src/lib.rs` at 4664dd8 | Reproduced | 2 |
 
 ### 3.2 Keys, indexes, partitioning (KEY)
 
@@ -126,6 +127,10 @@ Sources: **A** = 2026-09-23 correctness audit (A#n), **R** = 2026-09-07 senior r
 | KEY-16 | HIGH | `serde_json` without `float_roundtrip` parses some decimals one ULP off, so a stored `f64` changed on its first read. Enable the feature for the workspace. | `Cargo.toml:39` at 1baf1cb | Reproduced with random floats | 2 |
 | KEY-17 | HIGH | A collection allocation cancelled with its entry queued still lands. The next allocation of the name could miss it and assign a second id, stranding acknowledged records. Look again after the counter is written. | `catalog.rs:419` at 2ae8157 | Reproduced with an ordered queue | 2 |
 | KEY-18 | MED | `CollectionHandle` deletes skipped the encoding check that puts make, removing records of an `IndexedStorage` collection without their index entries. Refuse them. | `collection_handle.rs:607` at 2ae8157 | Reproduced | 2 |
+| KEY-19 | HIGH | `CollectionHandle`, raw `PrkDb` writes, transactions, TTL writes and expiry, by-name writes of the partitioned adapter and ids from `Catalog::id_for_name` could change an `IndexedStorage` collection without its indexes or unique checks. Refuse them before any change. | `index_bypass.rs` against 4664dd8 | Reproduced | 2 |
+| KEY-20 | HIGH | Sled, SQLite and segmented storage applied a batch one record at a time, so a failure part way left duplicate or missing unique owners. Sled and SQLite batches are now transactions; a backend without atomic batches refuses multi-record writes that store into a unique collection. | `index_backends.rs` against 4664dd8 | Reproduced | 2 |
+| KEY-21 | HIGH | Dropping a runtime during an indexed write left its unique claims held for good, or its waiters asleep. Settle such writes behind a storage barrier, or quarantine the collection. | `index_abandoned.rs` against 4664dd8 | Reproduced | 2 |
+| KEY-22 | HIGH | Integers over 64 bits inside tuples, lists, maps and structs were indexed as `f64`: distinct unique values collided and ranges were wrong. Order them exactly up to 128 bits and refuse wider ones. | `index_integrity.rs` against 4664dd8 | Reproduced | 2 |
 
 ### 3.3 Events, outbox, consumers (EVT)
 
@@ -561,6 +566,7 @@ No unrelated refactoring.
 
 | Rev | Date | Change |
 |---|---|---|
+| 47 | 2026-12-29 | Maintainer decisions on the remaining KEY-02 gaps (`docs/remediation/decisions/2026-12-29-index-guarantees.md`) added KEY-19 to KEY-22 and STO-34. The crash harness gained index checks and an `index` profile (Task 2.18b). KEY-02 stays open until its performance is qualified. |
 | 46 | 2026-12-29 | Reviews of the KEY-02 candidate added KEY-16 for inexact float reads, KEY-17 for late-landing allocations and KEY-18 for unchecked deletes. KEY-02 stays open until its performance is qualified. |
 | 45 | 2026-12-29 | PR #107 review added STO-28 for scratch files left by failed segment replacement. |
 | 44 | 2026-12-28 | PR #107 review added RFT-12. A follower requires a successful same-term ReadIndex with a positive index and one `x-prkdb-read-quorum: v1` response header after quorum confirmation. It waits for local application within the same five-second budget. Older leaders omit this header, so follower reads fail until the leader upgrades. This leaves RFT-06 open. |
