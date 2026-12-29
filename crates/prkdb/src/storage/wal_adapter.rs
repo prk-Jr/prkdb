@@ -2454,6 +2454,73 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A slow reader or writer can store its entry after the key has moved on. The entry
+    /// names an older frame than the index does, so it may cost a miss and nothing else.
+    #[tokio::test]
+    async fn an_entry_stored_late_is_never_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WalStorageAdapter::new(WalConfig {
+            log_dir: dir.path().to_path_buf(),
+            ..WalConfig::test_config()
+        })
+        .unwrap();
+        let key = b"k".to_vec();
+        db.put(&key, b"old").await.unwrap();
+        let old = db.inner.cache.get(&key).await.unwrap();
+        let late = || db.inner.cache.put(key.clone(), old.clone());
+
+        db.put(&key, b"new").await.unwrap();
+        late().await;
+        assert_eq!(db.get(&key).await.unwrap(), Some(b"new".to_vec()));
+        late().await;
+        assert_eq!(
+            db.snapshot_get_many(vec![key.clone()]).await.unwrap(),
+            [Some(b"new".to_vec())]
+        );
+        late().await;
+        assert_eq!(
+            db.scan_prefix(b"k").await.unwrap(),
+            [(key.clone(), b"new".to_vec())]
+        );
+
+        db.delete(&key).await.unwrap();
+        late().await;
+        assert_eq!(db.get(&key).await.unwrap(), None);
+        assert!(db.scan_prefix(b"k").await.unwrap().is_empty());
+
+        db.put(&key, b"again").await.unwrap();
+        late().await;
+        assert_eq!(db.get(&key).await.unwrap(), Some(b"again".to_vec()));
+    }
+
+    /// Every op of a batch has the frame's LSN, so the LSN cannot tell two values of one key
+    /// apart: the cache has to be left holding the last.
+    #[tokio::test]
+    async fn the_last_op_of_a_key_in_a_batch_wins_cached_and_uncached() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WalStorageAdapter::new(WalConfig {
+            log_dir: dir.path().to_path_buf(),
+            ..WalConfig::test_config()
+        })
+        .unwrap();
+        let put = |value: &[u8]| BatchOp::Put {
+            key: b"k".to_vec(),
+            value: value.to_vec(),
+        };
+        let del = || BatchOp::Delete { key: b"k".to_vec() };
+        for (ops, last) in [
+            (vec![put(b"1"), put(b"2")], Some(b"2".to_vec())),
+            (vec![put(b"3"), del(), put(b"4")], Some(b"4".to_vec())),
+            (vec![put(b"5"), del()], None),
+            (vec![del(), put(b"6")], Some(b"6".to_vec())),
+        ] {
+            db.write(ops).await.unwrap();
+            assert_eq!(db.get(b"k").await.unwrap(), last, "cached");
+            db.inner.cache.clear().await;
+            assert_eq!(db.get(b"k").await.unwrap(), last, "from the file");
+        }
+    }
+
     /// A hit clones the cached value under the shard's lock, so the clone of a large one
     /// must not copy its bytes.
     #[tokio::test]
