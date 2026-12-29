@@ -145,25 +145,31 @@ impl StorageAdapter for SqliteAdapter {
         Ok(row.map(|r| r.get::<Vec<u8>, _>(0)))
     }
 
+    /// A transaction, for the reason [`Self::submit_batch`] gives.
     async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+        let backend = |e: sqlx::Error| StorageError::BackendError(e.to_string());
+        let mut tx = self.pool.begin().await.map_err(backend)?;
         sqlx::query(
             "INSERT INTO kv(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
         )
         .bind(key)
         .bind(value)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| StorageError::BackendError(e.to_string()))?;
-        Ok(())
+        .map_err(backend)?;
+        tx.commit().await.map_err(backend)
     }
 
+    /// A transaction, for the reason [`Self::submit_batch`] gives.
     async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+        let backend = |e: sqlx::Error| StorageError::BackendError(e.to_string());
+        let mut tx = self.pool.begin().await.map_err(backend)?;
         sqlx::query("DELETE FROM kv WHERE k = ?")
             .bind(key)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
-            .map_err(|e| StorageError::BackendError(e.to_string()))?;
-        Ok(())
+            .map_err(backend)?;
+        tx.commit().await.map_err(backend)
     }
 
     fn atomic_batches(&self) -> bool {
@@ -210,8 +216,8 @@ impl StorageAdapter for SqliteAdapter {
         Ok(WriteAck::Done)
     }
 
-    /// Takes the write lock and gives it back: every earlier `submit_batch` has committed or
-    /// rolled back by then. Bounded by the pool's acquire timeout and SQLite's busy timeout.
+    /// Takes the write lock and gives it back: every earlier write has committed or rolled
+    /// back by then. Bounded by the pool's acquire timeout and SQLite's busy timeout.
     async fn barrier(&self) -> Result<(), StorageError> {
         let unsettled = |e: sqlx::Error| {
             StorageError::WriteNotConfirmed(format!(
@@ -449,6 +455,41 @@ mod tests {
         tx.rollback().await.unwrap();
         db.barrier().await.unwrap();
         assert_eq!(db.get(b"kept").await.unwrap(), Some(b"1".to_vec()));
+    }
+
+    /// A single put or delete dropped while it waits for the write lock has landed or
+    /// never will once the barrier returns.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_abandoned_single_write_lands_after_the_barrier() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("kv.db").display());
+        let db = SqliteAdapter::connect(&url).await.unwrap();
+        for round in 0..8u8 {
+            db.put(b"deleted", b"1").await.unwrap();
+            let mut lock = db.pool.begin().await.unwrap();
+            sqlx::query("DELETE FROM kv WHERE k = x'00'")
+                .execute(&mut *lock)
+                .await
+                .unwrap();
+            let put_key = [b'p', round];
+            for write in [db.put(&put_key, b"1"), db.delete(b"deleted")] {
+                tokio::time::timeout(Duration::from_millis(100), write)
+                    .await
+                    .expect_err("the write lock is held");
+            }
+            let barrier = tokio::spawn({
+                let db = db.clone();
+                async move { db.barrier().await }
+            });
+            tokio::time::sleep(Duration::from_millis(u64::from(round) * 10)).await;
+            lock.rollback().await.unwrap();
+            barrier.await.unwrap().unwrap();
+            let settled = db.scan_prefix(b"").await.unwrap();
+            // Longer than SQLite's longest pause between two tries for the lock (100 ms).
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(db.scan_prefix(b"").await.unwrap(), settled, "round {round}");
+        }
     }
 
     /// A batch or barrier dropped at any of its await points gives the write lock back.
