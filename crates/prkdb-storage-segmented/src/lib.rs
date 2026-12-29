@@ -11,6 +11,7 @@ use std::fs;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use tokio::fs::{self as async_fs, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::Mutex;
@@ -31,6 +32,10 @@ struct SegmentHandle {
 /// Maintains an in-memory index (key -> optional value), rebuilt on startup or restored from checkpoint.
 pub struct SegmentedLogAdapter {
     inner: std::sync::Arc<Mutex<Inner>>,
+    /// Set when the adapter is dropped. A write whose caller was cancelled runs in a task of
+    /// its own, which takes this lock for every step: after the drop it changes nothing more
+    /// in a directory that may be open again.
+    closed: std::sync::Arc<std::sync::Mutex<bool>>,
     /// Collection-id allocation lock (`StorageAdapter::allocation_lock`), created at open.
     allocation: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
@@ -48,6 +53,18 @@ struct Inner {
     /// A write failed, or its runtime shut down, between starting its record and applying
     /// it: the segment and `index` may disagree. Set until the adapter is reopened.
     unsettled: bool,
+}
+
+impl Drop for SegmentedLogAdapter {
+    fn drop(&mut self) {
+        *lock_closed(&self.closed) = true;
+    }
+}
+
+fn lock_closed(closed: &std::sync::Mutex<bool>) -> std::sync::MutexGuard<'_, bool> {
+    closed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl SegmentedLogAdapter {
@@ -94,6 +111,7 @@ impl SegmentedLogAdapter {
 
         Ok(Self {
             allocation: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            closed: std::sync::Arc::default(),
             inner: std::sync::Arc::new(Mutex::new(Inner {
                 dir: dir_path,
                 segment_size,
@@ -133,8 +151,8 @@ impl SegmentedLogAdapter {
     }
 
     /// Appends a put (`Some`) or a delete (`None`) and applies it to the in-memory index.
-    /// Once it has the lock it completes even if the caller is cancelled: half a record would
-    /// make the log read-only until a reopen.
+    /// Once it has the lock it completes even if the caller is cancelled, unless the adapter
+    /// is dropped: half a record would make the log read-only until a reopen.
     async fn write(&self, key: &[u8], value: Option<&[u8]>) -> Result<(), StorageError> {
         let guard = self.inner.clone().lock_owned().await;
         let mut write = Box::pin(Self::write_locked(
@@ -142,10 +160,21 @@ impl SegmentedLogAdapter {
             key.to_vec(),
             value.map(<[u8]>::to_vec),
         ));
+        let closed = self.closed.clone();
+        let mut write = std::future::poll_fn(move |cx| {
+            let closed = lock_closed(&closed);
+            if *closed {
+                return std::task::Poll::Ready(Err(StorageError::WriteNotConfirmed(
+                    "the segmented log was closed during this write; it may or may not have \
+                     been written"
+                        .into(),
+                )));
+            }
+            write.as_mut().poll(cx)
+        });
         // Most appends only fill the write buffer; one that has to wait gets a task.
         let polled =
-            std::future::poll_fn(|cx| std::task::Poll::Ready(Future::poll(write.as_mut(), cx)))
-                .await;
+            std::future::poll_fn(|cx| std::task::Poll::Ready(Pin::new(&mut write).poll(cx))).await;
         match polled {
             std::task::Poll::Ready(written) => written,
             std::task::Poll::Pending => tokio::spawn(write).await.map_err(|e| {
@@ -548,11 +577,12 @@ mod tests {
         }
     }
 
-    /// Starts puts of a value over the write buffer, so the append goes to the file, until
-    /// one suspends there, and drops that one's future.
-    async fn cancel_a_put(db: &SegmentedLogAdapter) {
-        let big = vec![7u8; 1 << 16];
-        for _ in 0..1_000 {
+    /// Puts values over the write buffer, so each append goes to the file, until one suspends
+    /// there, and drops that one's future. Returns its value, which no other put had.
+    async fn cancel_a_put(db: &SegmentedLogAdapter) -> Vec<u8> {
+        for attempt in 0..1_000u32 {
+            let mut big = vec![7u8; 1 << 16];
+            big[..4].copy_from_slice(&attempt.to_le_bytes());
             let mut write = db.put(b"b", &big);
             let suspended = std::future::poll_fn(|cx| {
                 std::task::Poll::Ready(write.as_mut().poll(cx).is_pending())
@@ -560,7 +590,7 @@ mod tests {
             .await;
             drop(write);
             if suspended {
-                return;
+                return big;
             }
         }
         panic!("the append never suspended");
@@ -570,17 +600,52 @@ mod tests {
     async fn a_write_completes_although_its_caller_is_cancelled() {
         let dir = tempdir().unwrap();
         let open = || SegmentedLogAdapter::new(dir.path(), 1 << 20, None, 100);
-        {
+        let cancelled = {
             let db = open().await.unwrap();
-            cancel_a_put(&db).await;
+            let cancelled = cancel_a_put(&db).await;
             db.barrier().await.unwrap();
-            assert_eq!(db.get(b"b").await.unwrap(), Some(vec![7u8; 1 << 16]));
+            assert!(db.get(b"b").await.unwrap().as_ref() == Some(&cancelled));
             db.put(b"c", b"3").await.unwrap();
             db.flush().await.unwrap();
-        }
+            cancelled
+        };
         let db = open().await.unwrap();
-        assert_eq!(db.get(b"b").await.unwrap(), Some(vec![7u8; 1 << 16]));
+        assert!(db.get(b"b").await.unwrap() == Some(cancelled));
         assert_eq!(db.get(b"c").await.unwrap(), Some(b"3".to_vec()));
+    }
+
+    /// The rest of a cancelled write would otherwise rotate or compact under whoever opened
+    /// the directory next.
+    #[tokio::test]
+    async fn a_cancelled_write_stops_when_the_adapter_is_dropped() {
+        let dir = tempdir().unwrap();
+        let segments = || fs::read_dir(dir.path()).unwrap().count();
+        // Too small for two records, so the second one starts a new segment.
+        let db = SegmentedLogAdapter::new(dir.path(), 16, None, 100)
+            .await
+            .unwrap();
+        db.put(b"a", b"1").await.unwrap();
+        let before = segments();
+        let inner = std::sync::Arc::downgrade(&db.inner);
+        let mut write = db.put(b"b", b"2");
+        let pending =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(write.as_mut().poll(cx).is_pending()))
+                .await;
+        assert!(pending, "a rotation syncs the segment");
+        drop(write);
+        drop(db);
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while inner.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the write's task never ended");
+        assert_eq!(
+            segments(),
+            before,
+            "it rotated after the adapter was dropped"
+        );
     }
 
     /// Only a runtime that shuts down mid-write interrupts it.
