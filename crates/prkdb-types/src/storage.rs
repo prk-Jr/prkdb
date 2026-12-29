@@ -78,36 +78,6 @@ impl WritePathHealth {
     }
 }
 
-/// Async storage adapter port for the hexagonal architecture.
-///
-/// Implement this trait to plug-in any storage backend (SQLite, Postgres, RocksDB, sled, in-memory, ...).
-///
-/// # Example
-/// ```ignore
-/// use prkdb_types::{StorageAdapter, StorageError};
-/// use async_trait::async_trait;
-///
-/// struct InMemoryAdapter {
-///     data: std::collections::HashMap<Vec<u8>, Vec<u8>>,
-/// }
-///
-/// #[async_trait]
-/// impl StorageAdapter for InMemoryAdapter {
-///     async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
-///         Ok(self.data.get(key).cloned())
-///     }
-///     
-///     async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
-///         // ... implementation
-///         Ok(())
-///     }
-///     
-///     async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
-///         // ... implementation
-///         Ok(())
-///     }
-/// }
-/// ```
 /// One operation of [`StorageAdapter::submit_batch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteOp {
@@ -150,6 +120,36 @@ impl std::future::Future for WriteAck {
     }
 }
 
+/// Async storage adapter port for the hexagonal architecture.
+///
+/// Implement this trait to plug-in any storage backend (SQLite, Postgres, RocksDB, sled, in-memory, ...).
+///
+/// # Example
+/// ```ignore
+/// use prkdb_types::{StorageAdapter, StorageError};
+/// use async_trait::async_trait;
+///
+/// struct InMemoryAdapter {
+///     data: std::collections::HashMap<Vec<u8>, Vec<u8>>,
+/// }
+///
+/// #[async_trait]
+/// impl StorageAdapter for InMemoryAdapter {
+///     async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+///         Ok(self.data.get(key).cloned())
+///     }
+///     
+///     async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+///         // ... implementation
+///         Ok(())
+///     }
+///     
+///     async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+///         // ... implementation
+///         Ok(())
+///     }
+/// }
+/// ```
 #[async_trait]
 pub trait StorageAdapter: Send + Sync + 'static {
     /// Retrieve bytes for a key.
@@ -326,6 +326,19 @@ pub trait StorageAdapter: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Returns once every write submitted before this call has either landed or can no
+    /// longer land, so a write whose acknowledgement failed ([`Self::submit_batch`]) is
+    /// settled one way or the other. An error means the outcome remains unknown; callers
+    /// must preserve unresolved state and fence dependent operations until reopen.
+    ///
+    /// The default returns at once, which is right for an adapter whose failed writes
+    /// never land later (every synchronous one). Asynchronous overrides must bound this
+    /// settlement attempt using their configured client deadline. `WalStorageAdapter`
+    /// waits for its writer to process everything queued before the call within that bound.
+    async fn barrier(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     /// Submits `ops` as one write, in two steps, so a caller can fix the write's order
     /// under its own lock and wait for durability outside it (`IndexedStorage`'s unique
     /// indexes, KEY-02).
@@ -343,19 +356,6 @@ pub trait StorageAdapter: Send + Sync + 'static {
     /// the puts). `IndexedStorage` always drives it from a task of its own, so it is never
     /// dropped there. `WalStorageAdapter` appends the ops as one frame and returns as soon
     /// as the frame is queued to its writer.
-    /// Returns once every write submitted before this call has either landed or can no
-    /// longer land, so a write whose acknowledgement failed ([`Self::submit_batch`]) is
-    /// settled one way or the other. An error means the outcome remains unknown; callers
-    /// must preserve unresolved state and fence dependent operations until reopen.
-    ///
-    /// The default returns at once, which is right for an adapter whose failed writes
-    /// never land later (every synchronous one). Asynchronous overrides must bound this
-    /// settlement attempt using their configured client deadline. `WalStorageAdapter`
-    /// waits for its writer to process everything queued before the call within that bound.
-    async fn barrier(&self) -> Result<(), StorageError> {
-        Ok(())
-    }
-
     async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
         // One op (the common case) straight through the single-key call.
         if ops.len() == 1 {
