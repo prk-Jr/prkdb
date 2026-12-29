@@ -3599,6 +3599,12 @@ mod adapter_boundary_tests {
         }
     }
 
+    /// A sealed segment with a dead record and a live one, so compaction rewrites it.
+    async fn partly_obsolete_segment(db: &WalStorageAdapter) {
+        db.put(b"live", b"kept").await.unwrap();
+        obsolete_segment(db).await;
+    }
+
     async fn obsolete_segment(db: &WalStorageAdapter) {
         db.put(b"k", b"old").await.unwrap();
         db.inner.wal.roll().await.unwrap();
@@ -3821,7 +3827,9 @@ mod adapter_boundary_tests {
     async fn compaction_starts_another_batch_at_the_segment_limit() {
         let dir = tempfile::tempdir().unwrap();
         let db = adapter(&dir);
-        // The final unsealed put supersedes every sealed value.
+        // The oldest segment keeps one live value, so none can go without a rewrite.
+        // The final unsealed put supersedes every other sealed value.
+        db.put(b"live", b"kept").await.unwrap();
         for i in 0..=compaction::BATCH_SEGMENTS {
             db.put(b"key", &i.to_le_bytes()).await.unwrap();
             db.inner.wal.roll().await.unwrap();
@@ -3885,7 +3893,7 @@ mod adapter_boundary_tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn compaction_syncs_only_when_the_replacement_needs_it() {
-        for flush in [false, true] {
+        for (flush, dead) in [(false, false), (true, false), (false, true), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
             let mut config = StorageConfig::new(dir.path().to_owned());
             config.wal.sync_mode = prkdb_core::wal::SyncMode::Fast;
@@ -3893,7 +3901,11 @@ mod adapter_boundary_tests {
             // whether the replacement is durable when compaction starts.
             config.wal.sync_interval_ms = 60_000;
             let db = WalStorageAdapter::new_with_config(config).unwrap();
-            obsolete_segment(&db).await;
+            if dead {
+                obsolete_segment(&db).await;
+            } else {
+                partly_obsolete_segment(&db).await;
+            }
             if flush {
                 db.flush().await.unwrap();
             }
@@ -3912,7 +3924,8 @@ mod adapter_boundary_tests {
                 )
                 .unwrap();
             assert_eq!(report.log_syncs, if flush { 0 } else { 1 });
-            assert_eq!(report.segments_rewritten, 1);
+            assert_eq!(report.segments_rewritten, usize::from(!dead));
+            assert_eq!(report.segments_removed, usize::from(dead));
         }
     }
 
@@ -3950,7 +3963,7 @@ mod adapter_boundary_tests {
         let db =
             WalStorageAdapter::open_with_vfs(StorageConfig::new(dir.path().to_owned()), fs.clone())
                 .unwrap();
-        obsolete_segment(&db).await;
+        partly_obsolete_segment(&db).await;
         let cancelled = || fs.1.payload_written.load(Ordering::Acquire);
         let report = db.compact_inner(&mut |_| Ok(()), &cancelled).unwrap();
         assert!(cancelled());

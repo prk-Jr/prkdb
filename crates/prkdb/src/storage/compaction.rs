@@ -27,8 +27,19 @@
 //!
 //! One run at a time. A run takes the sealed segments (never the active one) and walks
 //! them oldest first, always from the oldest: the prefix rule above is what makes dropping
-//! a delete safe, so it is not an optimisation to relax. It works in batches of up to
-//! [`BATCH_SEGMENTS`] rewritten segments or [`BATCH_BYTES`] of rewrite output:
+//! a delete safe, so it is not an optimisation to relax.
+//!
+//! First, the leading segments with nothing live are released without a rewrite (STO-34):
+//! the dry pass below stops at the first segment that keeps an op; the log sync, the floor
+//! and the checkpoints are handled for the segments before it exactly as in steps 2 to 4;
+//! [`Wal::record_release`] makes one record of the whole range durable; then
+//! `LOG_STATE.log_start` moves past them ([`Wal::set_log_start`]) and they are removed
+//! ([`Wal::finish_release`]). The log start moves past all of them at once, so no crash
+//! can keep a dropped delete's older put. This is durable before anything after it is
+//! renamed.
+//!
+//! The rest is rewritten in batches of up to [`BATCH_SEGMENTS`] rewritten segments or
+//! [`BATCH_BYTES`] of rewrite output:
 //!
 //! 1. Per segment, oldest first: liveness against the live index (a dry pass; a segment
 //!    with nothing to drop is left alone and counts as done), then
@@ -57,9 +68,9 @@
 //!    puts to their new offsets with a compare-and-set (only an entry whose LSN is still
 //!    the frame's moves; a key overwritten meanwhile keeps its newer location).
 //!
-//! Then the leading segments that are entirely elided are released: `LOG_STATE.log_start`
-//! is moved past them first ([`Wal::set_log_start`]), then they are removed oldest first
-//! under one `sync_dir`; `Wal::open` removes whichever of them a crash left. Finally,
+//! A leading segment whose last live op died between the two passes is entirely elided by
+//! its rewrite, and is then released in the same way, without a record. `Wal::open` removes
+//! whichever released segments a crash left. Finally,
 //! if anything changed, a fresh checkpoint is written from the post-swap index. Never the
 //! other way round: a fresh checkpoint written before the old ones are gone would leave a
 //! loadable stale one in the window.
@@ -69,10 +80,11 @@
 //! sealed ones, the floor at or above every dropped delete, and no checkpoint that
 //! predates a rewrite: recovery rebuilds exactly the pre-compaction state.
 //!
-//! A run polls its stop condition on every frame and before every rename (the background
-//! task's: the last handle to the adapter dropped), keeps the segments it has already
-//! renamed, deletes the rewrites it has not, and returns, so closing the adapter never
-//! waits for more than a frame's or a rename's work.
+//! A run polls its stop condition on every frame, before every rename and before the log
+//! start moves (the background task's: the last handle to the adapter dropped), keeps the
+//! segments it has already renamed, deletes the rewrites and the release record it has not
+//! used, and returns. Once the log start has moved it finishes the release: one unlink per
+//! segment and one directory sync.
 //!
 //! # What change-stream consumers see
 //!
@@ -115,7 +127,8 @@ use tracing::{info, warn};
 pub struct CompactionReport {
     /// Sealed segments replaced by a rewrite.
     pub segments_rewritten: usize,
-    /// Fully elided segments removed from the front of the log.
+    /// Segments with nothing live removed from the front of the log. A dead segment is
+    /// removed as it is, so it does not count as rewritten.
     pub segments_removed: usize,
     /// Bytes of the sealed segments the run considered, before it.
     pub bytes_before: u64,
@@ -151,8 +164,10 @@ pub enum CompactionStep {
     /// The rewrite is renamed over `{segment:020}.wal`, the directory synced, the read
     /// handle swapped and the index moved to the new offsets.
     SegmentReplaced { segment: Lsn },
-    /// `LOG_STATE.log_start` is moved past the fully elided leading segments, which still
-    /// exist.
+    /// The record that the dead leading segments are released is durable. They are not
+    /// released yet.
+    ReleaseRecorded { log_start: Lsn },
+    /// `LOG_STATE.log_start` is moved past the dead leading segments, which still exist.
     LogStartRaised { log_start: Lsn },
     /// Those segments are removed and the directory synced.
     SegmentsRemoved,
@@ -606,6 +621,63 @@ fn relocate(ctx: &Ctx<'_>, relocations: Vec<Relocation>) {
     }
 }
 
+/// What dropping the dead ops of some segments relies on.
+#[derive(Debug, Clone, Copy, Default)]
+struct Drops {
+    /// The log must be durable to this LSN first (0 = nothing).
+    durable_needed: Lsn,
+    /// Highest LSN of a dropped `Delete` (0 = none).
+    max_delete: Lsn,
+}
+
+impl Drops {
+    fn and(self, plan: &Plan) -> Drops {
+        Drops {
+            durable_needed: self.durable_needed.max(plan.durable_needed),
+            max_delete: self.max_delete.max(plan.max_dropped_delete),
+        }
+    }
+}
+
+/// Steps 2 to 4 of the module docs: everything that must be durable before ops disappear
+/// from the log, whether by a rename or by moving the log start.
+fn make_safe_to_drop(
+    ctx: &Ctx<'_>,
+    hook: &mut StepHook<'_>,
+    drops: Drops,
+    checkpoints_deleted: &mut bool,
+    report: &mut CompactionReport,
+) -> Result<(), StorageError> {
+    // 2. One log sync, only if something the drops rely on is not durable.
+    let needed = drops.durable_needed;
+    if ctx.wal.durable_lsn() < needed {
+        let durable = ctx.wal.sync_blocking().map_err(wal_storage_err)?;
+        report.log_syncs += 1;
+        if durable < needed {
+            return Err(StorageError::Internal(format!(
+                "compaction: the log synced to LSN {durable}, short of LSN {needed} \
+                 that the dropped ops rely on"
+            )));
+        }
+    }
+    step(hook, CompactionStep::LogSynced)?;
+
+    // 3. The change-stream floor covers every dropped delete.
+    let floor = drops.max_delete;
+    ctx.wal
+        .raise_deletes_compacted_through(floor)
+        .map_err(wal_storage_err)?;
+    step(hook, CompactionStep::FloorRaised { floor })?;
+
+    // 4. No checkpoint may outlive the ops it points at.
+    if !*checkpoints_deleted {
+        delete_checkpoints(ctx)?;
+        *checkpoints_deleted = true;
+        step(hook, CompactionStep::CheckpointsDeleted)?;
+    }
+    Ok(())
+}
+
 /// Rewrites written but not yet renamed into place. Whatever is left when it drops (a
 /// stopped run, an error) is removed, best effort; the next run removes anything a crash
 /// left.
@@ -624,6 +696,26 @@ impl Drop for Pending<'_> {
     }
 }
 
+/// Moves the log start past `leading`, whose segments are fully elided or covered by a
+/// release record, and removes them.
+fn release(
+    ctx: &Ctx<'_>,
+    hook: &mut StepHook<'_>,
+    leading: &[SealedSegment],
+    lengths: &mut [u64],
+    report: &mut CompactionReport,
+) -> Result<(), StorageError> {
+    let Some(last) = leading.last() else {
+        return Ok(());
+    };
+    let log_start = last.next_lsn;
+    ctx.wal.set_log_start(log_start).map_err(wal_storage_err)?;
+    step(hook, CompactionStep::LogStartRaised { log_start })?;
+    report.segments_removed += ctx.wal.finish_release().map_err(wal_storage_err)?;
+    lengths[..leading.len()].fill(0);
+    step(hook, CompactionStep::SegmentsRemoved)
+}
+
 /// One compaction run (see the module docs). The caller holds the adapter's compaction
 /// lock and its checkpoint lock for the whole call. `write_checkpoint` writes a
 /// checkpoint without taking that lock again.
@@ -632,11 +724,15 @@ pub(crate) fn run(
     hook: &mut StepHook<'_>,
     write_checkpoint: &dyn Fn() -> Result<(), StorageError>,
 ) -> Result<CompactionReport, StorageError> {
+    // A release that an error interrupted keeps its record until it is finished, so this
+    // comes before stale files are cleaned up.
+    let finished = ctx.wal.finish_release().map_err(wal_storage_err)?;
     remove_stale_rewrites(ctx)?;
     let sealed = ctx.wal.sealed_segments().map_err(wal_storage_err)?;
     let horizon = tombstone_horizon(ctx);
     let mut throttle = Throttle::new(ctx.max_bytes_per_sec);
     let mut report = CompactionReport {
+        segments_removed: finished,
         bytes_before: sealed.iter().map(|s| s.len).sum(),
         ..CompactionReport::default()
     };
@@ -652,6 +748,49 @@ pub(crate) fn run(
         Ok(report)
     };
 
+    // Release the leading segments with nothing live, as they are.
+    let mut drops = Drops::default();
+    let mut first_kept = None;
+    let mut unrewritten = false;
+    for (i, seg) in sealed.iter().enumerate() {
+        let dry = match plan_segment(ctx, seg, None, horizon, &mut throttle) {
+            Ok(plan) => plan,
+            Err(e) if is_stop(&e) => return stopped(report, &lengths),
+            Err(e) => return Err(wal_storage_err(e)),
+        };
+        if !dry.all_elided {
+            first_kept = Some(dry);
+            break;
+        }
+        elided[i] = true;
+        unrewritten |= dry.changed;
+        drops = drops.and(&dry);
+        next = i + 1;
+    }
+    let dead = next;
+    if dead > 0 && (ctx.stop)() {
+        return stopped(report, &lengths);
+    }
+    if unrewritten {
+        make_safe_to_drop(ctx, hook, drops, &mut checkpoints_deleted, &mut report)?;
+        let (first, end) = (sealed[0].first_lsn, sealed[dead - 1].next_lsn);
+        let record_bytes = SEGMENT_HEADER_LEN + (end - first) * FRAME_HEADER_LEN as u64;
+        match throttle.charge(record_bytes, ctx.stop) {
+            Err(e) if is_stop(&e) => return stopped(report, &lengths),
+            charged => charged.map_err(wal_storage_err)?,
+        }
+        let upto = ctx
+            .wal
+            .record_release(&sealed[..dead])
+            .map_err(wal_storage_err)?;
+        step(hook, CompactionStep::ReleaseRecorded { log_start: upto })?;
+        if (ctx.stop)() {
+            ctx.wal.discard_release(upto).map_err(wal_storage_err)?;
+            return stopped(report, &lengths);
+        }
+    }
+    release(ctx, hook, &sealed[..dead], &mut lengths, &mut report)?;
+
     while next < sealed.len() {
         #[cfg(any(test, debug_assertions))]
         let batch_start = next;
@@ -666,7 +805,12 @@ pub(crate) fn run(
             next += 1;
             #[cfg(any(test, debug_assertions))]
             assert!(next > i, "compaction segment scan made no progress");
-            let dry = match plan_segment(ctx, seg, None, horizon, &mut throttle) {
+            // The first of them was already planned, by the pass that found it live.
+            let planned = match first_kept.take() {
+                Some(plan) => Ok(plan),
+                None => plan_segment(ctx, seg, None, horizon, &mut throttle),
+            };
+            let dry = match planned {
                 Ok(plan) => plan,
                 Err(e) if is_stop(&e) => return stopped(report, &lengths),
                 Err(e) => return Err(wal_storage_err(e)),
@@ -718,43 +862,10 @@ pub(crate) fn run(
             return stopped(report, &lengths);
         }
 
-        // 2. One log sync for the batch, only if something it relies on is not durable.
-        let needed = pending
-            .rewrites
-            .iter()
-            .map(|(_, plan, _)| plan.durable_needed)
-            .max()
-            .unwrap_or(0);
-        if ctx.wal.durable_lsn() < needed {
-            let durable = ctx.wal.sync_blocking().map_err(wal_storage_err)?;
-            report.log_syncs += 1;
-            if durable < needed {
-                return Err(StorageError::Internal(format!(
-                    "compaction: the log synced to LSN {durable}, short of LSN {needed} \
-                     that the rewrites rely on"
-                )));
-            }
-        }
-        step(hook, CompactionStep::LogSynced)?;
-
-        // 3. The change-stream floor covers every delete the batch drops, before any rename.
-        let floor = pending
-            .rewrites
-            .iter()
-            .map(|(_, plan, _)| plan.max_dropped_delete)
-            .max()
-            .unwrap_or(0);
-        ctx.wal
-            .raise_deletes_compacted_through(floor)
-            .map_err(wal_storage_err)?;
-        step(hook, CompactionStep::FloorRaised { floor })?;
-
-        // 4. No checkpoint may outlive the first rename.
-        if !checkpoints_deleted {
-            delete_checkpoints(ctx)?;
-            checkpoints_deleted = true;
-            step(hook, CompactionStep::CheckpointsDeleted)?;
-        }
+        // 2 to 4. Durable supersession, the change-stream floor, no stale checkpoint.
+        let plans = pending.rewrites.iter().map(|(_, plan, _)| plan);
+        let drops = plans.fold(Drops::default(), Drops::and);
+        make_safe_to_drop(ctx, hook, drops, &mut checkpoints_deleted, &mut report)?;
 
         // 5. Renames, oldest first.
         let rewrites = std::mem::take(&mut pending.rewrites);
@@ -801,20 +912,10 @@ pub(crate) fn run(
         }
     }
 
-    // Release the fully elided leading segments: log start first, then the files.
+    // Leading segments whose rewrite turned out to hold nothing live.
     let leading = elided.iter().take_while(|e| **e).count();
-    if leading > 0 && !(ctx.stop)() {
-        let upto = sealed[leading - 1].next_lsn;
-        ctx.wal.set_log_start(upto).map_err(wal_storage_err)?;
-        step(hook, CompactionStep::LogStartRaised { log_start: upto })?;
-        report.segments_removed = ctx
-            .wal
-            .remove_leading_segments(upto)
-            .map_err(wal_storage_err)?;
-        for len in &mut lengths[..leading] {
-            *len = 0;
-        }
-        step(hook, CompactionStep::SegmentsRemoved)?;
+    if leading > dead && !(ctx.stop)() {
+        release(ctx, hook, &sealed[..leading], &mut lengths, &mut report)?;
     }
     report.bytes_after = lengths.iter().sum();
 

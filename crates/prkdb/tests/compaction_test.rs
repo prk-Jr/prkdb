@@ -145,7 +145,7 @@ async fn compaction_keeps_only_live_values_and_removes_old_segments() {
     let report = db.compact().await.unwrap();
     let after = wal_bytes();
     println!("compaction: {before} -> {after} bytes on disk; {report:?}");
-    assert!(report.segments_rewritten > 0, "{report:?}");
+    assert!(report.segments_removed > 0, "{report:?}");
     assert!(
         after * 4 < before,
         "compaction must reclaim most of 50 overwrites: {before} -> {after}"
@@ -311,10 +311,10 @@ fn segment_files(dir: &std::path::Path) -> usize {
         .count()
 }
 
-/// A fully obsolete prefix can have one removal per rewrite. Equal counts
-/// still invalidate the old checkpoint and require a replacement.
+/// A fully obsolete log is removed without a rewrite. Removals alone still
+/// invalidate the old checkpoint and require a replacement.
 #[tokio::test(flavor = "multi_thread")]
-async fn removing_every_rewritten_segment_still_publishes_a_checkpoint() {
+async fn removing_every_sealed_segment_still_publishes_a_checkpoint() {
     use prkdb::storage::compaction::CompactionStep;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -337,10 +337,7 @@ async fn removing_every_rewritten_segment_still_publishes_a_checkpoint() {
         .await
         .unwrap();
     assert!(report.segments_removed > 0, "{report:?}");
-    assert_eq!(
-        report.segments_rewritten, report.segments_removed,
-        "{report:?}"
-    );
+    assert_eq!(report.segments_rewritten, 0, "{report:?}");
     assert_eq!(
         published.load(Ordering::SeqCst),
         1,
@@ -559,10 +556,21 @@ fn change_version(c: &prkdb_types::replication::Change) -> u64 {
 /// The floor survives reopen, and LSNs are never reused.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_change_stream_refuses_only_cursors_behind_a_dropped_delete() {
+    // With a live record in the oldest segment, compaction rewrites the segment holding the
+    // delete. Without one, it removes that segment as it is.
+    for rewritten in [true, false] {
+        a_dropped_delete_refuses_only_cursors_behind_it(rewritten).await;
+    }
+}
+
+async fn a_dropped_delete_refuses_only_cursors_behind_it(rewritten: bool) {
     use prkdb_types::error::StorageError;
     let dir = tempfile::tempdir().unwrap();
     let cfg = || no_retention(compaction_cfg(dir.path(), 4 * 1024));
     let db = WalStorageAdapter::new_with_config(cfg()).unwrap();
+    if rewritten {
+        db.put(b"live", b"kept").await.unwrap();
+    }
     for round in 0..5u32 {
         for k in 0..10u32 {
             db.put(format!("k{k}").as_bytes(), &[round as u8; 200])
@@ -603,7 +611,12 @@ async fn the_change_stream_refuses_only_cursors_behind_a_dropped_delete() {
     };
     assert_eq!(db.compaction_floor(), 0);
     let report = db.compact().await.unwrap();
-    assert!(report.segments_rewritten > 3, "{report:?}");
+    let (through, other) = if rewritten {
+        (report.segments_rewritten, report.segments_removed)
+    } else {
+        (report.segments_removed, report.segments_rewritten)
+    };
+    assert!(through > 3 && other <= 1, "{report:?}");
     assert_eq!(
         db.compaction_floor(),
         delete_lsn,
@@ -869,7 +882,7 @@ async fn a_second_compaction_with_nothing_dead_changes_nothing() {
         }
     }
     let first = db.compact().await.unwrap();
-    assert!(first.segments_rewritten > 0, "{first:?}");
+    assert!(first.segments_removed > 0, "{first:?}");
     let second = db.compact().await.unwrap();
     assert_eq!(second.segments_rewritten, 0, "{second:?}");
     assert_eq!(second.segments_removed, 0, "{second:?}");
@@ -1134,6 +1147,8 @@ async fn a_stop_during_the_renames_keeps_the_renamed_prefix() {
         ..Default::default()
     };
     let db = WalStorageAdapter::open_with_vfs(config, trace.clone()).unwrap();
+    // One live record in the oldest segment, so that every segment needs a rewrite.
+    db.put(b"live", b"kept").await.unwrap();
     for round in 0..20u32 {
         for k in 0..20u32 {
             db.put(format!("k{k}").as_bytes(), &[round as u8; 150])
