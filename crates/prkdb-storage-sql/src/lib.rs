@@ -170,20 +170,20 @@ impl StorageAdapter for SqliteAdapter {
         true
     }
 
-    /// One transaction, for a single operation too: it takes the write lock before the first
-    /// operation and keeps it to the end, so a batch whose future was dropped either rolls
+    /// One transaction, for a single operation too. Its first statement takes the write lock
+    /// and it keeps the lock to the end, so a batch whose future was dropped either rolls
     /// back or commits before [`Self::barrier`] gets that lock. (A bare statement still
     /// waiting for the lock could run after it.)
+    ///
+    /// A plain `BEGIN`, not `begin_with("BEGIN IMMEDIATE")`: sqlx 0.8 has an await between
+    /// starting a custom transaction and creating its rollback guard. A future dropped there
+    /// returns the connection to the pool with the write lock held.
     async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
         let backend = |e: sqlx::Error| StorageError::BackendError(e.to_string());
         if ops.is_empty() {
             return Ok(WriteAck::Done);
         }
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(backend)?;
+        let mut tx = self.pool.begin().await.map_err(backend)?;
         // Deletes first, then puts, as the trait's default orders them.
         for op in &ops {
             if let WriteOp::Delete { key } = op {
@@ -218,9 +218,11 @@ impl StorageAdapter for SqliteAdapter {
                 "SQLite settlement was not confirmed ({e}); earlier writes may still land"
             ))
         };
-        let tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
+        // A delete takes the write lock even if it matches nothing. A plain `BEGIN` for the
+        // reason `submit_batch` gives.
+        let mut tx = self.pool.begin().await.map_err(unsettled)?;
+        sqlx::query("DELETE FROM kv WHERE k IS NULL AND k IS NOT NULL")
+            .execute(&mut *tx)
             .await
             .map_err(unsettled)?;
         tx.rollback().await.map_err(unsettled)
@@ -417,6 +419,7 @@ impl StorageAdapter for SqliteAdapter {
 #[cfg(test)]
 mod tests {
     use super::SqliteAdapter;
+    use prkdb_types::error::StorageError;
     use prkdb_types::storage::StorageAdapter;
     use sqlx::Row;
 
@@ -425,6 +428,79 @@ mod tests {
         let db = SqliteAdapter::connect("sqlite::memory:").await.unwrap();
         db.put_with_event(b"k", b"v", "s", b"put").await.unwrap();
         assert_eq!(db.get(b"k").await.unwrap(), Some(b"v".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn the_barrier_waits_for_the_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("kv.db").display());
+        let db = SqliteAdapter::connect(&url).await.unwrap();
+        db.put(b"kept", b"1").await.unwrap();
+        let mut tx = db.pool.begin().await.unwrap();
+        sqlx::query("DELETE FROM kv WHERE k = x'00'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        // Refused after the busy timeout, not passed, while another writer has the lock.
+        assert!(matches!(
+            db.barrier().await,
+            Err(StorageError::WriteNotConfirmed(_))
+        ));
+        tx.rollback().await.unwrap();
+        db.barrier().await.unwrap();
+        assert_eq!(db.get(b"kept").await.unwrap(), Some(b"1".to_vec()));
+    }
+
+    /// A batch or barrier dropped at any of its await points gives the write lock back.
+    #[tokio::test]
+    async fn a_cancelled_batch_never_keeps_the_write_lock() {
+        use prkdb_types::storage::WriteOp;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("kv.db").display());
+        let db = SqliteAdapter::connect(&url).await.unwrap();
+        let batch = || {
+            db.submit_batch(vec![
+                WriteOp::Put {
+                    key: b"a".to_vec().into(),
+                    value: b"1".to_vec().into(),
+                },
+                WriteOp::Delete {
+                    key: b"b".to_vec().into(),
+                },
+            ])
+        };
+        for barrier in [false, true] {
+            let mut stop_at = 0;
+            loop {
+                let mut call: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+                    if barrier {
+                        Box::pin(async { db.barrier().await.unwrap() })
+                    } else {
+                        Box::pin(async { drop(batch().await.unwrap()) })
+                    };
+                let mut suspended = 0;
+                let done = std::future::poll_fn(|cx| match call.as_mut().poll(cx) {
+                    std::task::Poll::Ready(()) => std::task::Poll::Ready(true),
+                    std::task::Poll::Pending if suspended == stop_at => {
+                        std::task::Poll::Ready(false)
+                    }
+                    std::task::Poll::Pending => {
+                        suspended += 1;
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                drop(call);
+                db.barrier()
+                    .await
+                    .unwrap_or_else(|e| panic!("dropped at await {stop_at}: {e}"));
+                if done {
+                    break;
+                }
+                stop_at += 1;
+            }
+            assert!(stop_at > 1, "never suspended");
+        }
     }
 
     #[tokio::test]
