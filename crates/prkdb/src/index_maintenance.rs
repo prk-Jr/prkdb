@@ -1898,6 +1898,9 @@ where
     F: std::future::Future<Output = Result<(), StorageError>>,
 {
     let _write = index.healthy_wait(index.write.lock()).await?;
+    if index.is_marked() {
+        return Ok(()); // adopted while this waited for `write`
+    }
     // Loaded indexes may still miss a name-based write in flight; it drops them when done.
     index.drain().await?;
     load_locked(storage, coll, spec, index).await?;
@@ -3434,6 +3437,30 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(index.values.iter().count(), 1, "a lookup allocates none");
+    }
+
+    /// First writers queued behind an adoption go on once it is done. Adopting again, each
+    /// would wait for the acknowledgement of the one before it.
+    #[tokio::test]
+    async fn a_writer_queued_behind_an_adoption_does_not_drain_again() {
+        let storage = InputReadCounter::default();
+        let index = CollectionIndex::new("queued");
+        let spec = IndexSpec {
+            defs: &[],
+            values_of: |_| Ok(Vec::new()),
+        };
+        let adopting = index.write.lock().await;
+        let mut queued = Box::pin(adopt(&storage, &index, CollectionId(1), spec, async {
+            panic!("marked twice")
+        }));
+        assert!(futures::poll!(&mut queued).is_pending());
+        index.set_marked();
+        index.in_flight.fetch_add(1, Ordering::SeqCst); // the first writer's, unacknowledged
+        drop(adopting);
+        assert!(matches!(
+            futures::poll!(&mut queued),
+            std::task::Poll::Ready(Ok(()))
+        ));
     }
 
     #[test]
