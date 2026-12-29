@@ -1915,8 +1915,9 @@ where
 /// [`adopt`] for a collection the caller has just allocated as typed JSON: its indexes are
 /// empty and need no scan, which would walk every key in the database.
 ///
-/// The allocation itself is the mark, so no name-based write was ever admitted, and a
-/// typed write needs the indexes loaded. If they are, another handle got here first and
+/// The allocation itself is the mark, so the name-based record API never wrote to it, and
+/// a typed write needs the indexes loaded. (`CollectionPartitionedAdapter`'s own by-name
+/// writers check no mark and bypass the indexes at any time.) If they are, another handle got here first and
 /// they are left alone. `write` keeps its scan and this from overlapping.
 pub(crate) async fn adopt_new(
     index: &CollectionIndex,

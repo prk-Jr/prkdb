@@ -59,6 +59,15 @@ impl<C: Collection> CollectionHandle<C> {
     async fn existing_collection(&self) -> Result<Option<CollectionId>, StorageError> {
         self.db.catalog().lookup_for::<C>().await
     }
+
+    /// [`Self::existing_collection`] for a delete, refused like a put if the collection
+    /// stores another encoding: `IndexedStorage` would keep the record's index entries.
+    async fn deletable_collection(&self) -> Result<Option<CollectionId>, StorageError> {
+        self.db
+            .catalog()
+            .lookup_for_encoded::<C>(crate::catalog::ValueEncoding::Bincode)
+            .await
+    }
 }
 
 /// The storage error inside `err`, or `Internal` with its text for the other kinds.
@@ -516,7 +525,7 @@ where
 
         let mut results = Vec::with_capacity(ids.len());
         let mut delete_ops = Vec::new();
-        let Some(coll) = self.existing_collection().await? else {
+        let Some(coll) = self.deletable_collection().await? else {
             // Never written: every id is already absent.
             return Ok(ids.iter().map(|_| Ok(())).collect());
         };
@@ -606,7 +615,7 @@ where
     /// Delete an item by the collection's Id type.
     pub async fn delete(&self, id: &C::Id) -> Result<(), DbError> {
         let partition = self.get_partition(id);
-        let Some(coll) = self.existing_collection().await? else {
+        let Some(coll) = self.deletable_collection().await? else {
             return Ok(());
         };
         let key = encode_record_key(self.namespace(), coll, id)?;

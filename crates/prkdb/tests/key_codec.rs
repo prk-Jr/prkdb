@@ -1615,6 +1615,15 @@ mod one_encoding_per_collection {
             refused(db.collection::<Item>().put(item(2)).await.unwrap_err());
             refused(db.collection::<Item>().put(item(2)).await.unwrap_err());
             indexed.insert(&item(3)).await.unwrap();
+            // A delete would leave the index entries of the record behind.
+            refused(db.collection::<Item>().delete(&1).await.unwrap_err());
+            refused(
+                db.collection::<Item>()
+                    .delete_batch(vec![1])
+                    .await
+                    .unwrap_err(),
+            );
+            assert_eq!(indexed.get::<Item>(&1).await.unwrap(), Some(item(1)));
             indexed.inner().flush().await.unwrap();
         }
         let adapter = Arc::new(
