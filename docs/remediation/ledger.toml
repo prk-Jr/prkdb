@@ -1435,6 +1435,7 @@ regression_tests = [
     "test:crates/prkdb-core/tests/wal_release.rs::a_release_syncs_the_same_few_times_however_many_segments_it_removes",
     "test:crates/prkdb-core/tests/wal_release.rs::every_subset_of_recorded_segments_is_recovered",
     "test:crates/prkdb-core/tests/wal_release.rs::a_release_that_fails_at_any_step_is_recovered",
+    "test:crates/prkdb-core/tests/wal_release.rs::a_record_that_cannot_be_written_is_not_left_behind",
     "test:crates/prkdb-core/tests/wal_release.rs::recovery_refuses_live_segments_without_a_valid_record",
     "test:crates/prkdb-verify/tests/compaction_release_faults.rs::a_fast_compaction_interrupted_at_any_operation_is_recovered",
     "test:crates/prkdb-verify/tests/compaction_release_faults.rs::a_durable_compaction_interrupted_at_any_operation_is_recovered",
@@ -1442,6 +1443,7 @@ regression_tests = [
 changes = [
     "d965a0f7d9841f12e68e167b4b4abfc30b526e60",
     "b49b5af09d8179001492119bba866efe0ff4934e",
+    "c7b40440c26a942c31be7c909d1c971d1a4d011a",
 ]
 
 [[finding]]
@@ -1453,5 +1455,11 @@ phase = 2
 status = "fixed"
 sources = ["pr-107-storage-review-2026-12-29"]
 evidence = ["crates/prkdb/src/storage/compaction.rs:658"]
-regression_tests = ["test:crates/prkdb/tests/shutdown_work.rs::a_stopped_compaction_starts_no_new_sync"]
-changes = ["b36e46a56ff1dd292ca43078596a82884b762e14"]
+regression_tests = [
+    "test:crates/prkdb/tests/shutdown_work.rs::a_stopped_compaction_starts_no_new_step",
+    "test:crates/prkdb/tests/shutdown_work.rs::a_stop_during_a_sync_only_finishes_the_step_in_progress",
+]
+changes = [
+    "b36e46a56ff1dd292ca43078596a82884b762e14",
+    "c7b40440c26a942c31be7c909d1c971d1a4d011a",
+]

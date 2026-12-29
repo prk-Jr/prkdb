@@ -19,7 +19,7 @@ A shutdown spends time on two things: work prkdb chooses to do, and syncs it mus
 
 | Part | Limit | State |
 | --- | --- | --- |
-| Operations | A Fast close does one log sync, one state create, write, sync and rename, and one directory sync, however long the log is. A Durable close does none. A compaction told to stop starts no new sync. If its log start has already moved, it finishes the removals with one directory sync. | In force: `crates/prkdb/tests/shutdown_work.rs` |
+| Operations | A Fast close does one log sync, one state create, write, sync and rename, and one directory sync, however long the log is. A Durable close does none. A compaction told to stop finishes the step in progress and starts no other. That is at most two more syncs after the one already running. | In force: `crates/prkdb/tests/shutdown_work.rs` |
 | Time outside those operations | Under 200 ms | Proposed, not implemented |
 | Total time | Always measured and logged | In force: the `WAL closed` log line gives `drain`, `log_sync`, `state_write` and `total` |
 
@@ -27,7 +27,11 @@ The second part would replace the 200 ms limit on the total. On shard 25 about 1
 
 Fewer syncs at close would need the clean-close marker inside the log itself. That is a format change, to be decided before the Task 2.24 freeze.
 
-Three things a close still waits for are not limited by the first part: a sync already in progress when the stop arrives, the unlinks of a release, and a fresh checkpoint that a finishing run has started to write. The checkpoint copies the index, so it grows with the number of keys.
+A close may also have to wait for work whose size varies:
+
+- **A release record being written.** At most 16 MiB, unless one segment needs more.
+- **The unlinks of a release.**
+- **A fresh checkpoint that a finishing run has started.** It copies the index, so it grows with the number of keys. This is the largest remaining delay that is not a required sync.
 
 ### Preparing the state file early is rejected
 
@@ -45,20 +49,22 @@ This is a model of the system calls, not of prkdb, on a shared laptop.
 
 ## Dead segments are released without a rewrite (STO-29, STO-34)
 
-Compaction used to write, sync and rename an empty copy of each dead leading segment, then unlink it and sync the directory again. It now does the following once for the whole range:
+Compaction used to write, sync and rename an empty copy of each dead leading segment, then unlink it and sync the directory again. It now does step 1 once, then steps 2 to 4 for each part of the range. A part covers about a million records, so most runs have one. This keeps the space and time a release needs small, whatever the size of the log.
 
 1. Make everything the drop relies on durable, as before: the writes that superseded the dead records, the change-stream floor, and the removal of old checkpoints.
 2. Write and sync a **release record**, `{log_start}.released.wal.compact`, then sync the directory.
 3. Move the log start past the range, durably.
 4. Unlink the segments, sync the directory, and unlink the record.
 
-The number of syncs no longer depends on how many segments are released. The scan still stops at the first segment holding any live record, retained delete or pending outbox event, so such a segment is never released this way.
+The number of syncs no longer depends on how many segments a part releases. The scan still stops at the first segment holding any live record, retained delete or pending outbox event, so such a segment is never released this way.
 
-**The recovery check is kept.** A segment left below the log start must be fully empty, or be covered by a valid release record. Without one, recovery still refuses it as damage. Tests cover missing, truncated, corrupt, misnamed and short records, and damaged segments. `crates/prkdb-verify/tests/compaction_release_faults.rs` fails and cuts power at every file system operation of a run, in both sync modes.
+**The recovery check is kept.** A segment left below the log start must be fully empty, or be covered by a valid release record. Without one, recovery still refuses it as damage. Tests cover missing, truncated, corrupt, misnamed and short records, and damaged segments. `crates/prkdb-verify/tests/compaction_release_faults.rs` interrupts a run at every file system operation, in both sync modes: by power loss, by the death of the process, and by a single error after which the process carries on.
 
 **No existing file format changes.** The record is an ordinary segment file of empty frames. Its name ends in `.wal.compact`, which every build already treats as an unused rewrite.
 
-**Downgrade restriction.** If a run is killed between steps 3 and 4, a build without this change refuses to open the directory. It sees released segments that still hold data. Nothing is lost: opening the directory once with the newer build finishes the release, and older builds can then open it. STO-29 already had the same restriction for gaps between released segments.
+**Downgrade restriction.** If a run is killed, loses power or returns an error between steps 3 and 4, a build without this change refuses to open the directory. It sees released segments that still hold data. Nothing is lost: opening the directory once with the newer build finishes the release, and older builds can then open it. STO-29 already had the same restriction for gaps between released segments.
+
+**File system assumption.** If the directory sync after the unlinks fails, the next run repeats it and then removes the record. On a file system where a repeated sync can succeed without having persisted the earlier unlinks, a power cut could bring back a segment without its record. The next open would then refuse the directory. It would not lose data silently.
 
 Recovery also syncs the directory before it removes any leftover, so the log start is durable first (STO-33). Only an open that finds leftovers pays for that sync.
 
@@ -70,7 +76,7 @@ The directory sync after each rename of a rewritten segment must stay. It keeps 
 | --- | --- | --- |
 | Shards 36, 38, 40, 47: unrelated mutants credited to the shutdown deadline | One mutation worker (`93eec5e`) means no parallel build shares the runner with a timed test. | Fewer false catches. A slow disk alone can still cause one while the limit is on total time. |
 | Shard 25: 914 ms in the state sync | That sync is required, and no code change here shortens it. | Nothing. It would fail again on the same disk. |
-| Shard 68: Durable p99 from 726 µs to 69 ms during compaction | A run now issues fewer syncs: a fixed number for all dead segments, instead of several for each. | A lower p99, because fewer syncs compete with the writer's. Not measured on Linux. |
+| Shard 68: Durable p99 from 726 µs to 69 ms during compaction | A run now issues fewer syncs: a fixed number for up to about a million dead records, instead of several for each segment. | A lower p99, because fewer syncs compete with the writer's. Not measured on Linux. |
 
 In the ext4 model above, STO-29 alone cut the release phase from between 191 and 214 ms to between 2.5 and 4.6 ms on an idle disk. Writer p99 over a whole run did not improve consistently, so no p99 gain is claimed.
 
@@ -80,4 +86,4 @@ In run 52454236549, shard 8, unrelated tests in separate processes and directori
 
 The review did find two defects nearby. They do not explain that failure. The detector read the system clock, so setting the clock could cause a false report or hide a real one (STO-31). And a Fast put waited for the periodic sync that its batch triggered, although Fast acknowledges after the write (STO-30). Both are fixed.
 
-Reads of the session and cursor state also waited for `LOG_STATE` syncs. They no longer do, and they never see a log start or floor before it is durable (STO-32).
+Reads of the session and cursor state also waited for `LOG_STATE` syncs. They no longer do, and they never see state that is not yet durable (STO-32).
