@@ -8,6 +8,7 @@ use prkdb_types::error::StorageError;
 use prkdb_types::storage::StorageAdapter;
 use std::collections::HashMap;
 use std::fs;
+use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use tokio::fs::{self as async_fs, OpenOptions};
@@ -29,7 +30,7 @@ struct SegmentHandle {
 /// Simple segmented log keyed KV store.
 /// Maintains an in-memory index (key -> optional value), rebuilt on startup or restored from checkpoint.
 pub struct SegmentedLogAdapter {
-    inner: Mutex<Inner>,
+    inner: std::sync::Arc<Mutex<Inner>>,
     /// Collection-id allocation lock (`StorageAdapter::allocation_lock`), created at open.
     allocation: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
@@ -44,8 +45,8 @@ struct Inner {
     current: SegmentHandle,
     next_id: usize,
     index: HashMap<Vec<u8>, Option<Vec<u8>>>,
-    /// A write failed or was dropped between starting its record and applying it: the
-    /// segment and `index` may disagree. Set until the adapter is reopened.
+    /// A write failed, or its runtime shut down, between starting its record and applying
+    /// it: the segment and `index` may disagree. Set until the adapter is reopened.
     unsettled: bool,
 }
 
@@ -93,7 +94,7 @@ impl SegmentedLogAdapter {
 
         Ok(Self {
             allocation: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            inner: Mutex::new(Inner {
+            inner: std::sync::Arc::new(Mutex::new(Inner {
                 dir: dir_path,
                 segment_size,
                 max_segments,
@@ -103,7 +104,7 @@ impl SegmentedLogAdapter {
                 next_id: current_id + 1,
                 index,
                 unsettled: false,
-            }),
+            })),
         })
     }
 
@@ -132,19 +133,46 @@ impl SegmentedLogAdapter {
     }
 
     /// Appends a put (`Some`) or a delete (`None`) and applies it to the in-memory index.
+    /// Once it has the lock it completes even if the caller is cancelled: half a record would
+    /// make the log read-only until a reopen.
     async fn write(&self, key: &[u8], value: Option<&[u8]>) -> Result<(), StorageError> {
-        let mut guard = self.inner.lock().await;
+        let guard = self.inner.clone().lock_owned().await;
+        let mut write = Box::pin(Self::write_locked(
+            guard,
+            key.to_vec(),
+            value.map(<[u8]>::to_vec),
+        ));
+        // Most appends only fill the write buffer; one that has to wait gets a task.
+        let polled =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(Future::poll(write.as_mut(), cx)))
+                .await;
+        match polled {
+            std::task::Poll::Ready(written) => written,
+            std::task::Poll::Pending => tokio::spawn(write).await.map_err(|e| {
+                StorageError::WriteNotConfirmed(format!(
+                    "the task writing this segmented log record stopped ({e}); it may or may \
+                     not have been written; reopen the database"
+                ))
+            })?,
+        }
+    }
+
+    async fn write_locked(
+        mut guard: tokio::sync::OwnedMutexGuard<Inner>,
+        key: Vec<u8>,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), StorageError> {
         // Replay stops at a partly written record, so nothing may be appended after one.
         Self::check_settled(&guard)?;
         guard.unsettled = true;
         Self::append_record(
             &mut guard,
             u8::from(value.is_none()),
-            key,
-            value.unwrap_or(&[]),
+            &key,
+            value.as_deref().unwrap_or(&[]),
         )
         .await?;
-        guard.index.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+        guard.index.insert(key, value);
         guard.unsettled = false;
         if guard.ops_since_checkpoint >= guard.checkpoint_every {
             Self::flush_current(&mut guard).await?;
@@ -520,44 +548,77 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn an_interrupted_write_stays_unsettled_until_reopen() {
-        let dir = tempdir().unwrap();
-        {
-            let db = SegmentedLogAdapter::new(dir.path(), 1 << 20, None, 100)
-                .await
-                .unwrap();
-            db.put(b"a", b"1").await.unwrap();
-            db.barrier().await.unwrap();
-            // Over the write buffer, so the append goes to the file and suspends there.
-            let big = vec![7u8; 1 << 16];
-            let mut polls = 0;
-            loop {
-                let mut write = db.put(b"b", &big);
-                let first = std::future::poll_fn(|cx| {
-                    std::task::Poll::Ready(write.as_mut().poll(cx).is_pending())
-                })
-                .await;
-                drop(write);
-                if first {
-                    break;
-                }
-                polls += 1;
-                assert!(polls < 1_000, "the append never suspended");
+    /// Starts puts of a value over the write buffer, so the append goes to the file, until
+    /// one suspends there, and drops that one's future.
+    async fn cancel_a_put(db: &SegmentedLogAdapter) {
+        let big = vec![7u8; 1 << 16];
+        for _ in 0..1_000 {
+            let mut write = db.put(b"b", &big);
+            let suspended = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(write.as_mut().poll(cx).is_pending())
+            })
+            .await;
+            drop(write);
+            if suspended {
+                return;
             }
-            assert!(matches!(
-                db.barrier().await,
-                Err(StorageError::WriteNotConfirmed(_))
-            ));
-            assert!(db.put(b"c", b"3").await.is_err());
-            assert!(db.delete(b"a").await.is_err());
-            assert_eq!(db.get(b"a").await.unwrap(), Some(b"1".to_vec()));
         }
-        let db = SegmentedLogAdapter::new(dir.path(), 1 << 20, None, 100)
-            .await
-            .unwrap();
-        db.barrier().await.unwrap();
-        db.put(b"c", b"3").await.unwrap();
+        panic!("the append never suspended");
+    }
+
+    #[tokio::test]
+    async fn a_write_completes_although_its_caller_is_cancelled() {
+        let dir = tempdir().unwrap();
+        let open = || SegmentedLogAdapter::new(dir.path(), 1 << 20, None, 100);
+        {
+            let db = open().await.unwrap();
+            cancel_a_put(&db).await;
+            db.barrier().await.unwrap();
+            assert_eq!(db.get(b"b").await.unwrap(), Some(vec![7u8; 1 << 16]));
+            db.put(b"c", b"3").await.unwrap();
+            db.flush().await.unwrap();
+        }
+        let db = open().await.unwrap();
+        assert_eq!(db.get(b"b").await.unwrap(), Some(vec![7u8; 1 << 16]));
+        assert_eq!(db.get(b"c").await.unwrap(), Some(b"3".to_vec()));
+    }
+
+    /// Only a runtime that shuts down mid-write interrupts it.
+    #[test]
+    fn an_interrupted_write_stays_unsettled_until_reopen() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let dir = tempdir().unwrap();
+        let open = || SegmentedLogAdapter::new(dir.path(), 1 << 20, None, 100);
+        let rt = runtime();
+        {
+            let db = rt.block_on(open()).unwrap();
+            rt.block_on(async {
+                db.put(b"a", b"1").await.unwrap();
+                db.barrier().await.unwrap();
+            });
+            let doomed = runtime();
+            doomed.block_on(cancel_a_put(&db));
+            drop(doomed);
+            rt.block_on(async {
+                assert!(matches!(
+                    db.barrier().await,
+                    Err(StorageError::WriteNotConfirmed(_))
+                ));
+                assert!(db.put(b"c", b"3").await.is_err());
+                assert!(db.delete(b"a").await.is_err());
+                assert_eq!(db.get(b"a").await.unwrap(), Some(b"1".to_vec()));
+            });
+        }
+        rt.block_on(async {
+            let db = open().await.unwrap();
+            db.barrier().await.unwrap();
+            db.put(b"c", b"3").await.unwrap();
+        });
     }
 
     /// RFT-11: an index snapshot declaring a 2^62-byte key is refused by the bounded
