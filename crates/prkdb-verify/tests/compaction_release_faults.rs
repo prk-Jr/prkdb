@@ -26,18 +26,22 @@ enum Fault {
     Kill,
     /// The same, then the power goes once the next open has finished.
     KillThenPowerLoss,
+    /// One operation fails and the process carries on.
+    Once,
 }
 
-const FAULTS: [Fault; 6] = [
+const FAULTS: [Fault; 7] = [
     Fault::PowerLoss(Tear::None),
     Fault::PowerLoss(Tear::Prefix),
     Fault::PowerLoss(Tear::ZeroTail),
     Fault::PowerLoss(Tear::Garbage),
     Fault::Kill,
     Fault::KillThenPowerLoss,
+    Fault::Once,
 ];
 
-/// Counts every change to the file system once armed, and fails at the nth and after.
+/// Counts every change to the file system once armed, and fails at the nth and after
+/// (only the nth for [`Fault::Once`]).
 #[derive(Clone)]
 struct Interrupted {
     fs: FaultFs,
@@ -59,7 +63,7 @@ impl Interrupted {
                     .power_loss(&mut ChaCha8Rng::seed_from_u64(op as u64), tear);
             }
         }
-        if op >= self.at {
+        if op == self.at || (op > self.at && self.fault != Fault::Once) {
             return Err(io::Error::other("interrupted"));
         }
         Ok(())
@@ -235,6 +239,17 @@ async fn interrupt(mode: SyncMode, at: usize, fault: Fault) -> bool {
             report.segments_removed > 2 && report.segments_rewritten > 1,
             "the workload must release and rewrite: {report:?}"
         );
+    }
+    if fault == Fault::Once {
+        vfs.armed.store(false, Ordering::SeqCst);
+        assert_eq!(&state(&db).await, states.last().unwrap(), "{what}, live");
+        // A failed sync of the log stops the writer until the next open. After any other
+        // failure the same process writes on and finishes the compaction.
+        if db.put(b"live", &[7; 100]).await.is_ok() {
+            db.compact().await.unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(&state(&db).await, states.last().unwrap(), "{what}, retried");
+            assert_eq!(leftovers(&fs), Vec::<PathBuf>::new(), "{what}, retried");
+        }
     }
     drop(db);
 

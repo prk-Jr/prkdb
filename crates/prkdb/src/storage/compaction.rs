@@ -32,10 +32,10 @@
 //! First, the leading segments with nothing live are released without a rewrite (STO-34):
 //! the dry pass below stops at the first segment that keeps an op; the log sync, the floor
 //! and the checkpoints are handled for the segments before it exactly as in steps 2 to 4;
-//! [`Wal::record_release`] makes one record of the whole range durable; then
+//! [`Wal::record_release`] makes a record of the range durable; then
 //! `LOG_STATE.log_start` moves past them ([`Wal::set_log_start`]) and they are removed
-//! ([`Wal::finish_release`]). The log start moves past all of them at once, so no crash
-//! can keep a dropped delete's older put. This is durable before anything after it is
+//! ([`Wal::finish_release`]). A long run goes in parts of [`RELEASE_RECORD_BYTES`], oldest
+//! first, so no crash can keep a dropped delete's older put. This is durable before anything after it is
 //! renamed.
 //!
 //! The rest is rewritten in batches of up to [`BATCH_SEGMENTS`] rewritten segments or
@@ -84,7 +84,7 @@
 //! dropped) on every frame, between the syncs of steps 2 to 4, before every rename, before
 //! the log start moves and before the fresh checkpoint. It keeps the segments it has
 //! already renamed, deletes the rewrites and the release record it has not used, and
-//! returns, so a closing adapter waits for at most the sync already in progress. Once the log start has moved it finishes the release: one unlink per
+//! returns, so a closing adapter waits only for the step in progress. Once the log start has moved it finishes the release: one unlink per
 //! segment and one directory sync.
 //!
 //! # What change-stream consumers see
@@ -196,6 +196,9 @@ pub(crate) struct Ctx<'a> {
     pub tombstone_retention_lsns: u64,
     /// Upper bound on the bytes a run reads and writes per second; `None` = unlimited.
     pub max_bytes_per_sec: Option<u64>,
+    /// Dead segments are released in parts whose record is at most this long
+    /// ([`RELEASE_RECORD_BYTES`]).
+    pub release_record_bytes: u64,
     /// Polled on every frame; `true` ends the run early.
     pub stop: &'a dyn Fn() -> bool,
 }
@@ -213,6 +216,11 @@ pub const BATCH_SEGMENTS: usize = 64;
 /// ...or this many bytes of rewrites waiting to be renamed (the extra disk space a run
 /// needs at most, beyond one segment).
 pub const BATCH_BYTES: u64 = 256 << 20;
+
+/// The most a release record may hold, unless a single segment needs more: about a million
+/// LSNs. It bounds the space a release needs before it frees any, and the write a closing
+/// adapter may have to wait for.
+pub(crate) const RELEASE_RECORD_BYTES: u64 = 16 << 20;
 
 /// The marker error a stopped pass returns; never escapes this module.
 const STOPPED: &str = "compaction stopped: the adapter is closing";
@@ -705,6 +713,14 @@ impl Drop for Pending<'_> {
     }
 }
 
+/// How many of the `dead` segments (at least one) to release under one record of at most
+/// `limit` bytes.
+fn release_part(dead: &[SealedSegment], limit: u64) -> usize {
+    let first = dead[0].first_lsn;
+    let fits = |seg: &&SealedSegment| (seg.next_lsn - first) * FRAME_HEADER_LEN as u64 <= limit;
+    dead.iter().take_while(fits).count().max(1)
+}
+
 /// Moves the log start past `leading`, whose segments are fully elided or covered by a
 /// release record, and removes them.
 fn release(
@@ -733,6 +749,12 @@ pub(crate) fn run(
     hook: &mut StepHook<'_>,
     write_checkpoint: &dyn Fn() -> Result<(), StorageError>,
 ) -> Result<CompactionReport, StorageError> {
+    if (ctx.stop)() {
+        return Ok(CompactionReport {
+            stopped_early: true,
+            ..CompactionReport::default()
+        });
+    }
     // A release that an error interrupted keeps its record until it is finished, so this
     // comes before stale files are cleaned up.
     let finished = ctx.wal.finish_release().map_err(wal_storage_err)?;
@@ -784,23 +806,32 @@ pub(crate) fn run(
         if !make_safe_to_drop(ctx, hook, drops, &mut checkpoints_deleted, &mut report)? {
             return stopped(report, &lengths);
         }
-        let (first, end) = (sealed[0].first_lsn, sealed[dead - 1].next_lsn);
-        let record_bytes = SEGMENT_HEADER_LEN + (end - first) * FRAME_HEADER_LEN as u64;
-        match throttle.charge(record_bytes, ctx.stop) {
-            Err(e) if is_stop(&e) => return stopped(report, &lengths),
-            charged => charged.map_err(wal_storage_err)?,
+        // Oldest part first, so a dropped delete never goes before an older put of its key.
+        let mut from = 0;
+        while from < dead {
+            if (ctx.stop)() {
+                return stopped(report, &lengths);
+            }
+            let to = from + release_part(&sealed[from..dead], ctx.release_record_bytes);
+            let part = &sealed[from..to];
+            let lsns = part[part.len() - 1].next_lsn - part[0].first_lsn;
+            let record_bytes = SEGMENT_HEADER_LEN + lsns * FRAME_HEADER_LEN as u64;
+            match throttle.charge(record_bytes, ctx.stop) {
+                Err(e) if is_stop(&e) => return stopped(report, &lengths),
+                charged => charged.map_err(wal_storage_err)?,
+            }
+            let upto = ctx.wal.record_release(part).map_err(wal_storage_err)?;
+            step(hook, CompactionStep::ReleaseRecorded { log_start: upto })?;
+            if (ctx.stop)() {
+                ctx.wal.discard_release(upto).map_err(wal_storage_err)?;
+                return stopped(report, &lengths);
+            }
+            release(ctx, hook, &sealed[..to], &mut lengths, &mut report)?;
+            from = to;
         }
-        let upto = ctx
-            .wal
-            .record_release(&sealed[..dead])
-            .map_err(wal_storage_err)?;
-        step(hook, CompactionStep::ReleaseRecorded { log_start: upto })?;
-        if (ctx.stop)() {
-            ctx.wal.discard_release(upto).map_err(wal_storage_err)?;
-            return stopped(report, &lengths);
-        }
+    } else {
+        release(ctx, hook, &sealed[..dead], &mut lengths, &mut report)?;
     }
-    release(ctx, hook, &sealed[..dead], &mut lengths, &mut report)?;
 
     while next < sealed.len() {
         #[cfg(any(test, debug_assertions))]
@@ -1057,6 +1088,7 @@ mod rewrite_contract_tests {
             compression: &compression,
             tombstone_retention_lsns: 0,
             max_bytes_per_sec: Some(1),
+            release_record_bytes: RELEASE_RECORD_BYTES,
             stop: &|| started.replace(true),
         };
         let result = plan_segment(
@@ -1072,6 +1104,88 @@ mod rewrite_contract_tests {
             "wrote a cancelled frame"
         );
         assert!(matches!(result, Err(ref e) if is_stop(e)));
+    }
+
+    /// A long dead run is released in parts, so that one record stays small and a stop is
+    /// noticed between them.
+    #[test]
+    fn dead_segments_are_released_in_parts_of_bounded_record_size() {
+        let seg = |first_lsn, next_lsn| SealedSegment {
+            first_lsn,
+            next_lsn,
+            len: 1,
+        };
+        let frames = |n: u64| n * FRAME_HEADER_LEN as u64;
+        let dead = [seg(1, 11), seg(11, 21), seg(21, 31), seg(31, 100)];
+        assert_eq!(release_part(&dead, frames(20)), 2);
+        assert_eq!(release_part(&dead, frames(20) - 1), 1);
+        assert_eq!(release_part(&dead, frames(99)), 4);
+        // A segment is released whole, however many frames it has.
+        assert_eq!(release_part(&dead[3..], frames(1)), 1);
+        assert_eq!(RELEASE_RECORD_BYTES, 16_777_216);
+    }
+
+    #[tokio::test]
+    async fn every_part_of_a_dead_run_is_released_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wal, _) = Wal::open(
+            std::sync::Arc::new(StdVfs),
+            dir.path(),
+            WalOptions::from_config(&WalConfig::default()),
+            1,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap();
+        let compression = CompressionConfig::default();
+        let put = Batch {
+            ops: vec![BatchOp::Put {
+                key: b"k".to_vec(),
+                value: vec![1; 10],
+            }],
+        }
+        .encode(&compression)
+        .unwrap();
+        for _ in 0..5 {
+            wal.append(put.clone(), None).await.unwrap();
+            wal.append(put.clone(), None).await.unwrap();
+            wal.roll().await.unwrap();
+        }
+        // Stops after `stop_after` parts.
+        for (stop_after, starts) in [(1, vec![5]), (9, vec![9, 11])] {
+            let stop = std::cell::Cell::new(false);
+            let ctx = Ctx {
+                wal: &wal,
+                index: &Index::new(),
+                outbox: &LockFreeHashMap::new(),
+                vfs: &StdVfs,
+                log_dir: dir.path(),
+                compression: &compression,
+                tombstone_retention_lsns: 0,
+                max_bytes_per_sec: None,
+                release_record_bytes: 4 * FRAME_HEADER_LEN as u64,
+                stop: &|| stop.get(),
+            };
+            let mut seen = Vec::new();
+            let report = run(
+                &ctx,
+                &mut |step| {
+                    if let CompactionStep::LogStartRaised { log_start } = step {
+                        seen.push(log_start);
+                        stop.set(seen.len() == stop_after);
+                    }
+                    Ok(())
+                },
+                &|| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(seen, starts);
+            assert_eq!(report.stopped_early, stop.get());
+            assert_eq!(wal.log_state().log_start, *starts.last().unwrap());
+            let left = wal.sealed_segments().unwrap();
+            assert!(left.iter().all(|s| s.first_lsn >= *starts.last().unwrap()));
+            let bytes: u64 = left.iter().map(|s| s.len).sum();
+            assert_eq!(report.bytes_after, bytes);
+        }
     }
 
     #[tokio::test]
@@ -1111,6 +1225,7 @@ mod rewrite_contract_tests {
             compression: &compression,
             tombstone_retention_lsns: 0,
             max_bytes_per_sec: None,
+            release_record_bytes: RELEASE_RECORD_BYTES,
             // This segment contains one frame. At u64::MAX bytes per second
             // both charges round to zero. Only the frame's entry check may
             // poll for cancellation. Fail before a broken throttle can sleep.

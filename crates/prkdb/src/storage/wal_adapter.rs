@@ -1503,6 +1503,7 @@ impl WalStorageAdapter {
             compression: &inner.config.wal.compression,
             tombstone_retention_lsns: inner.config.compaction.tombstone_retention_lsns,
             max_bytes_per_sec: inner.config.compaction.max_bytes_per_sec,
+            release_record_bytes: compaction::RELEASE_RECORD_BYTES,
             stop,
         }
     }

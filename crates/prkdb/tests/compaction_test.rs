@@ -1029,6 +1029,11 @@ async fn compaction_does_not_stall_writers() {
         );
         // Mostly dead data across many sealed segments: 40 overwrites of 500 keys.
         for round in 0..40u32 {
+            if round == 20 {
+                // Never overwritten, so the first run always has both kinds of work:
+                // dead segments to release before it, and segments to rewrite from it on.
+                db.put(b"live", b"kept").await.unwrap();
+            }
             db.put_batch(
                 (0..500u32)
                     .map(|k| (format!("w{k}").into_bytes(), vec![round as u8; 256]))
@@ -1075,6 +1080,7 @@ async fn compaction_does_not_stall_writers() {
             runs.iter().map(|r| r.longest_index_update).max().unwrap(),
         );
         assert!(first.segments_rewritten > 0, "{first:?}");
+        assert!(first.segments_removed > 0, "{first:?}");
         assert!(
             first.bytes_after * 4 < first.bytes_before,
             "most of 40 overwrites is reclaimable: {first:?}"

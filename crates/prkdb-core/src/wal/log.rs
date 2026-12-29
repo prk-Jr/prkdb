@@ -154,7 +154,14 @@ fn remove_leftovers_before(
         .iter()
         .take_while(|first| **first < state.log_start)
         .count();
-    let released = release::read(vfs, dir, state.log_start);
+    let released = if leftovers == 0 || front_release == FrontRelease::Retention {
+        Ok(None)
+    } else {
+        match release::read(vfs, dir, state.log_start) {
+            Err(e @ WalError::Io(_)) => return Err(e),
+            read => read,
+        }
+    };
     for i in 0..leftovers {
         let first = segment_lsns[i];
         let path = dir.join(segment_file_name(first));
@@ -1512,7 +1519,16 @@ impl Wal {
             return refuse("only the oldest sealed segments, without a gap, can be released");
         }
         let upto = last.next_lsn;
-        release::write(&*self.shared.vfs, &self.shared.dir, first.first_lsn, upto)?;
+        let vfs = &*self.shared.vfs;
+        if let Err(e) = release::write(vfs, &self.shared.dir, first.first_lsn, upto) {
+            // Do not keep a partial record: a full disk needs its space back, and nothing
+            // relies on it, because the log start has not moved.
+            let record = release::record_path(&self.shared.dir, upto);
+            if let Err(kept) = vfs.remove(&record) {
+                tracing::warn!(path = %record.display(), error = %kept, "could not remove an unfinished release record");
+            }
+            return Err(e);
+        }
         Ok(upto)
     }
 
@@ -1594,7 +1610,8 @@ impl Wal {
     /// Removes, oldest first, every segment that starts before `upto`. `upto` must not be
     /// past the durable log start ([`Wal::set_log_start`] first; `CompactionRefused`
     /// otherwise), each segment must be sealed, and under [`FrontRelease::ElidedOnly`]
-    /// each is checked again: fully elided, or covered by the release record. Returns how many segments were removed.
+    /// each is checked again: fully elided, or covered by the release record. Returns
+    /// how many segments were removed.
     ///
     /// One `sync_dir` covers every removal. The durable log start already excludes these
     /// segments, so their removal only reclaims space, and `open` finishes it whichever

@@ -10,6 +10,7 @@ use prkdb_core::wal::segment::{
 use prkdb_core::wal::{FrontRelease, LogState, SealedSegment, SyncMode, Wal, WalError, WalOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,9 +39,13 @@ enum Step {
     SyncDir,
 }
 
-/// StdVfs that records the steps of a release once armed, and can fail the nth.
+/// StdVfs that records the steps of a release once armed, and can fail the nth. While the
+/// flag is set the disk is full: records and `LOG_STATE.tmp` cannot be written.
 #[derive(Clone, Default)]
-struct StepVfs(Arc<Mutex<Option<(Vec<Step>, Option<usize>)>>>);
+struct StepVfs(
+    Arc<Mutex<Option<(Vec<Step>, Option<usize>)>>>,
+    Arc<AtomicBool>,
+);
 
 impl StepVfs {
     fn arm(&self, fail_at: Option<usize>) {
@@ -68,6 +73,9 @@ struct StepFile(Arc<dyn VfsFile>, StepVfs, Step);
 
 impl VfsFile for StepFile {
     fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        if self.1 .1.load(Ordering::SeqCst) {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
         self.0.write_at(offset, buf)
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -336,6 +344,38 @@ fn a_release_that_fails_at_any_step_is_recovered() {
             assert_eq!(seen, (start..=last).collect::<Vec<_>>(), "{at}");
         }
     }
+}
+
+/// A disk too full for the record is left as it was. Were the partial record kept, the
+/// next compaction would have to write LOG_STATE before removing it, which needs space.
+#[test]
+fn a_record_that_cannot_be_written_is_not_left_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = StepVfs::default();
+    let (wal, sealed) = filled(dir.path(), &vfs);
+    vfs.1.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        wal.record_release(&sealed[..DEAD]),
+        Err(WalError::Io(e)) if e.kind() == io::ErrorKind::StorageFull
+    ));
+    let upto = sealed[DEAD].first_lsn;
+    assert!(!record(dir.path(), upto).exists());
+    assert_eq!(wal.finish_release().unwrap(), 0, "nothing to clean up");
+    vfs.1.store(false, Ordering::SeqCst);
+    assert_eq!(wal.record_release(&sealed[..DEAD]).unwrap(), upto);
+}
+
+/// Failing to read the record is not damage: the open fails with the I/O error.
+#[test]
+fn an_unreadable_record_is_an_io_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, upto) = released(dir.path());
+    let path = record(dir.path(), upto);
+    std::fs::remove_file(&path).unwrap();
+    // Opens, but every read fails.
+    std::fs::create_dir(&path).unwrap();
+    let result = reopen(&StepVfs::default(), dir.path());
+    assert!(matches!(result, Err(WalError::Io(_))), "{:?}", result.err());
 }
 
 /// LOG_STATE's rename succeeded but its sync did not, so the disk may name either log

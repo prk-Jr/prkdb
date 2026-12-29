@@ -15,13 +15,32 @@ use std::sync::{Arc, Mutex};
 
 /// StdVfs that lists every operation that changes or syncs something, as `verb file`.
 #[derive(Clone, Default)]
-struct Recorder(Arc<Mutex<Vec<String>>>);
+struct Recorder(Arc<Mutex<Vec<String>>>, Arc<Mutex<Option<StopAtSync>>>);
+
+/// Sets `stop` as the `after`th next sync starts, and forgets the operations before it.
+struct StopAtSync {
+    after: usize,
+    stop: Arc<AtomicBool>,
+}
 
 impl Recorder {
     fn note(&self, verb: &str, path: &Path) {
         // Creating the directory syncs its ancestors up to the root, which has no name.
         let name = path.file_name().map_or("/", |n| n.to_str().unwrap());
-        self.0.lock().unwrap().push(format!("{verb} {name}"));
+        let mut ops = self.0.lock().unwrap();
+        if verb.starts_with("sync") {
+            let mut armed = self.1.lock().unwrap();
+            if let Some(at) = &mut *armed {
+                if at.after == 0 {
+                    at.stop.store(true, Ordering::Release);
+                    *armed = None;
+                    ops.clear();
+                } else {
+                    at.after -= 1;
+                }
+            }
+        }
+        ops.push(format!("{verb} {name}"));
     }
     fn take(&self) -> Vec<String> {
         std::mem::take(&mut *self.0.lock().unwrap())
@@ -150,11 +169,76 @@ async fn a_close_does_the_same_required_operations_however_long_the_log_is() {
     }
 }
 
-/// Stops a compaction at every step in turn. Before the log start moves, the only thing
-/// left to do is to unlink scratch files. After it, the release in progress is finished:
-/// the unlinks and the directory sync that lets its record go.
+/// Dead segments at the front, including a dropped delete, then segments that keep a
+/// record and need a rewrite, a checkpoint, and an unsynced write that the run has to sync
+/// before it drops what that write supersedes.
+async fn fill(db: &WalStorageAdapter) {
+    db.put(b"gone", b"x").await.unwrap();
+    db.delete(b"gone").await.unwrap();
+    for i in 0..60u32 {
+        if i == 30 {
+            // Deletes in both halves, so that both raise the floor.
+            db.put(b"live", b"kept").await.unwrap();
+            db.put(b"gone", b"y").await.unwrap();
+            db.delete(b"gone").await.unwrap();
+        }
+        db.put(b"k", &[i as u8; 350]).await.unwrap();
+    }
+    db.save_checkpoint_async().await.unwrap();
+    db.put(b"k", b"last").await.unwrap();
+}
+
+async fn check_contents(db: &WalStorageAdapter) {
+    let get = |key: &'static [u8]| async move { db.get(key).await.unwrap() };
+    assert_eq!(get(b"k").await.as_deref(), Some(&b"last"[..]));
+    assert_eq!(get(b"live").await.as_deref(), Some(&b"kept"[..]));
+    assert_eq!(get(b"gone").await, None);
+}
+
+/// A stop that arrives while a sync is running lets the step it belongs to finish, and
+/// nothing more. The longest step moves the log start and removes the segments before it:
+/// two directory syncs follow its first sync.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stopped_compaction_starts_no_new_sync() {
+async fn a_stop_during_a_sync_only_finishes_the_step_in_progress() {
+    let mut most = 0;
+    for after in 0.. {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("log");
+        let fs = Recorder::default();
+        let cfg = config(&dir, SyncMode::Fast);
+        let db = WalStorageAdapter::open_with_vfs(cfg, Arc::new(fs.clone())).unwrap();
+        fill(&db).await;
+        let stop = Arc::new(AtomicBool::new(false));
+        *fs.1.lock().unwrap() = Some(StopAtSync {
+            after,
+            stop: stop.clone(),
+        });
+        db.compact_with_hook_until(|_| Ok(()), stop.clone())
+            .await
+            .unwrap();
+        let ops = fs.take();
+        let stopped = fs.1.lock().unwrap().take().is_none();
+        check_contents(&db).await;
+        if !stopped {
+            assert!(after > 15, "only {after} syncs to stop at");
+            break;
+        }
+        // The first is the one in progress.
+        let later = ops.iter().filter(|op| op.starts_with("sync")).count() - 1;
+        assert!(later <= 2, "sync {after}: {ops:?}");
+        most = most.max(later);
+        drop(db);
+        let db = WalStorageAdapter::new_with_config(config(&dir, SyncMode::Fast)).unwrap();
+        check_contents(&db).await;
+    }
+    assert_eq!(most, 2);
+}
+
+/// Stops a compaction between steps, at each in turn. Before the log start moves, the only
+/// thing left to do is to unlink scratch files. After it, the release in progress is
+/// finished: the unlinks and the directory sync that lets its record go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_compaction_starts_no_new_step() {
     let mut steps = Vec::new();
     for stop_at in 0.. {
         let parent = tempfile::tempdir().unwrap();
@@ -162,22 +246,7 @@ async fn a_stopped_compaction_starts_no_new_sync() {
         let fs = Recorder::default();
         let cfg = config(&dir, SyncMode::Fast);
         let db = WalStorageAdapter::open_with_vfs(cfg, Arc::new(fs.clone())).unwrap();
-        // Dead segments at the front, including a dropped delete, then segments that keep
-        // a record and need a rewrite.
-        db.put(b"gone", b"x").await.unwrap();
-        db.delete(b"gone").await.unwrap();
-        for i in 0..60u32 {
-            if i == 30 {
-                // Deletes in both halves, so that both raise the floor.
-                db.put(b"live", b"kept").await.unwrap();
-                db.put(b"gone", b"y").await.unwrap();
-                db.delete(b"gone").await.unwrap();
-            }
-            db.put(b"k", &[i as u8; 350]).await.unwrap();
-        }
-        db.save_checkpoint_async().await.unwrap();
-        // Not synced, so the run has to sync the log before it drops what this supersedes.
-        db.put(b"k", b"last").await.unwrap();
+        fill(&db).await;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stopped_at = Arc::new(Mutex::new(None));
@@ -220,12 +289,7 @@ async fn a_stopped_compaction_starts_no_new_sync() {
         }
         drop(db);
         let db = WalStorageAdapter::new_with_config(config(&dir, SyncMode::Fast)).unwrap();
-        assert_eq!(db.get(b"k").await.unwrap().as_deref(), Some(&b"last"[..]));
-        assert_eq!(
-            db.get(b"live").await.unwrap().as_deref(),
-            Some(&b"kept"[..])
-        );
-        assert_eq!(db.get(b"gone").await.unwrap(), None);
+        check_contents(&db).await;
         let name = format!("{step:?}");
         steps.push(name.split_whitespace().next().unwrap().to_string());
     }
