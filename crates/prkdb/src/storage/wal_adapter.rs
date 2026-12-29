@@ -1234,9 +1234,12 @@ impl WalStorageAdapter {
     /// [`Self::read_value`] once the cache has missed at `loc`.
     #[inline(never)]
     fn read_missed(&self, key: &[u8], mut loc: RecordLoc) -> Result<Option<Vec<u8>>, StorageError> {
-        for _ in 0..=STALE_READ_RETRIES {
-            // A retry goes straight to the file too: the frame it names was just moved or
-            // just written, so the lookup it skips would rarely hit.
+        for attempt in 0..=STALE_READ_RETRIES {
+            if attempt > 0 {
+                if let Some(value) = self.cached(key, loc.lsn) {
+                    return Ok(Some(value));
+                }
+            }
             if let ReadAt::Value(value) = self.read_uncached(key, loc)? {
                 return Ok(value);
             }
@@ -2453,18 +2456,56 @@ mod tests {
                 );
             }
         };
+        let scans = async {
+            for _ in 0..1_000 {
+                db.inner.cache.clear().await;
+                assert_eq!(
+                    db.scan_prefix(b"k").await.unwrap(),
+                    [(b"k".to_vec(), b"v".to_vec())]
+                );
+            }
+        };
         let gets = async {
             for _ in 0..1_000 {
                 db.inner.cache.clear().await;
                 assert_eq!(db.get(b"k").await.unwrap(), Some(b"v".to_vec()));
             }
         };
-        tokio::pin!(snapshots, gets);
+        tokio::pin!(snapshots, scans, gets);
         assert!(futures::poll!(&mut snapshots).is_pending());
+        tokio::task::yield_now().await;
+        assert!(futures::poll!(&mut scans).is_pending());
         tokio::task::yield_now().await;
         assert!(futures::poll!(&mut gets).is_pending());
         snapshots.await;
+        scans.await;
         gets.await;
+    }
+
+    /// A retry re-resolves the key and looks in the cache again, and every lookup counts.
+    #[tokio::test]
+    async fn a_stale_read_counts_the_cache_lookup_of_each_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WalStorageAdapter::new(WalConfig {
+            log_dir: dir.path().to_path_buf(),
+            ..WalConfig::test_config()
+        })
+        .unwrap();
+        db.put(b"k", b"v").await.unwrap();
+        db.put(b"other", b"w").await.unwrap();
+        // A frame without the key, which the index does not name for it either.
+        let stale = db.inner.index.pin().get(&b"other"[..]).copied().unwrap();
+        for (cached, hits, misses) in [(true, 1, 1), (false, 0, 2)] {
+            if !cached {
+                db.inner.cache.clear().await;
+            }
+            let before = db.metrics();
+            let value = db.read_value(b"k", stale).await.unwrap();
+            assert_eq!(value.unwrap(), b"v");
+            let after = db.metrics();
+            assert_eq!(after.cache_hits - before.cache_hits, hits, "{cached}");
+            assert_eq!(after.cache_misses - before.cache_misses, misses, "{cached}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

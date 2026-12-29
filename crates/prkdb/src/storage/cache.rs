@@ -552,8 +552,10 @@ mod tests {
                     .unwrap();
             });
             assert_eq!(received.recv().unwrap(), None);
-            // The reader is running and cannot answer while the shard is held.
-            assert!(received.try_recv().is_err());
+            // The reader is running and cannot answer while the shard is held. The wait
+            // gives one that does not block time to be caught; it never fails a sound one.
+            let early = received.recv_timeout(std::time::Duration::from_millis(100));
+            assert!(early.is_err(), "answered while the shard was held");
             drop(guard);
             assert_eq!(received.recv().unwrap(), Some(Some(1)));
         });
