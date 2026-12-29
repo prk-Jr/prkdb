@@ -36,7 +36,8 @@ anyhow = "1.0"
 async-trait = "0.1.88"
 bincode = { version = "2.0.1", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0" }
+# Without float_roundtrip a stored f64 can read back as its neighbour.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 thiserror = "2.0"
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
