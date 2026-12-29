@@ -1444,10 +1444,10 @@ changes = [
     "d965a0f7d9841f12e68e167b4b4abfc30b526e60",
     "b49b5af09d8179001492119bba866efe0ff4934e",
     "c7b40440c26a942c31be7c909d1c971d1a4d011a",
+    "3df8cdbaf3c9c6447c44cc1e8c8afe751b25ec40",
 ]
 
-[[finding]    "3df8cdbaf3c9c6447c44cc1e8c8afe751b25ec40",
-]
+[[finding]]
 id = "STO-35"
 title = "A compaction told to stop starts up to five more syncs before it notices"
 area = "storage"
