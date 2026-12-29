@@ -154,13 +154,9 @@ fn remove_leftovers_before(
         .iter()
         .take_while(|first| **first < state.log_start)
         .count();
-    let released = if leftovers == 0 || front_release == FrontRelease::Retention {
-        Ok(None)
-    } else {
-        match release::read(vfs, dir, state.log_start) {
-            Err(e @ WalError::Io(_)) => return Err(e),
-            read => read,
-        }
+    let released = match release::read(vfs, dir, state.log_start) {
+        Err(e @ WalError::Io(_)) => return Err(e),
+        read => read,
     };
     for i in 0..leftovers {
         let first = segment_lsns[i];
