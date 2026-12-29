@@ -2651,8 +2651,9 @@ mod tests {
         .unwrap();
         for (len, shared) in [
             (0, false),
-            (COPY_UNDER_LOCK_MAX, false),
-            (COPY_UNDER_LOCK_MAX + 1, true),
+            // Literal sizes, so that a change of the limit has to be made here too.
+            (16_384, false),
+            (16_385, true),
         ] {
             let key = len.to_string().into_bytes();
             let value: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
