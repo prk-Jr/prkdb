@@ -37,6 +37,7 @@ pub mod pipeline;
 pub mod prometheus_metrics; // Prometheus metrics for Raft and system health
 pub mod raft;
 pub mod rate_limit; // Rate limiting for operations
+mod record_json;
 pub mod replication;
 pub mod scheduler;
 pub mod storage;

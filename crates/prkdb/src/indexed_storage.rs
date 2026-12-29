@@ -3152,7 +3152,7 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
     pub fn insert<T: Indexed + Collection>(&mut self, record: &T) -> Result<(), StorageError> {
         let collection_name = T::persisted_name();
         let id = encode_id(record.id())?;
-        let mut data = serde_json::to_vec(record).map_err(|e| {
+        let mut data = crate::record_json::to_vec(record).map_err(|e| {
             StorageError::Serialization(format!("Failed to serialize record: {}", e))
         })?;
         data.shrink_to_fit();
@@ -3668,7 +3668,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         coll: CollectionId,
         record: &T,
     ) -> Result<PendingWrite, StorageError> {
-        let mut data = serde_json::to_vec(record).map_err(|e| {
+        let mut data = crate::record_json::to_vec(record).map_err(|e| {
             StorageError::Serialization(format!("Failed to serialize record: {}", e))
         })?;
         // Normalize once before either Retain or Transfer owns serializer bytes.
