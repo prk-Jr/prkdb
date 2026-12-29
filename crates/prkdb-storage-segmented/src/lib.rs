@@ -44,6 +44,9 @@ struct Inner {
     current: SegmentHandle,
     next_id: usize,
     index: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    /// A write failed or was dropped between starting its record and applying it: the
+    /// segment and `index` may disagree. Set until the adapter is reopened.
+    unsettled: bool,
 }
 
 impl SegmentedLogAdapter {
@@ -99,6 +102,7 @@ impl SegmentedLogAdapter {
                 current: handle,
                 next_id: current_id + 1,
                 index,
+                unsettled: false,
             }),
         })
     }
@@ -114,6 +118,40 @@ impl SegmentedLogAdapter {
 
     fn segment_name(id: usize) -> String {
         format!("{SEGMENT_PREFIX}{id}.{SEGMENT_EXT}")
+    }
+
+    fn check_settled(inner: &Inner) -> Result<(), StorageError> {
+        if inner.unsettled {
+            return Err(StorageError::WriteNotConfirmed(
+                "an earlier write to this segmented log was interrupted, so its record may be \
+                 partly written; reopen the database"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Appends a put (`Some`) or a delete (`None`) and applies it to the in-memory index.
+    async fn write(&self, key: &[u8], value: Option<&[u8]>) -> Result<(), StorageError> {
+        let mut guard = self.inner.lock().await;
+        // Replay stops at a partly written record, so nothing may be appended after one.
+        Self::check_settled(&guard)?;
+        guard.unsettled = true;
+        Self::append_record(
+            &mut guard,
+            u8::from(value.is_none()),
+            key,
+            value.unwrap_or(&[]),
+        )
+        .await?;
+        guard.index.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+        guard.unsettled = false;
+        if guard.ops_since_checkpoint >= guard.checkpoint_every {
+            Self::flush_current(&mut guard).await?;
+            Self::persist_index(&guard)?;
+            guard.ops_since_checkpoint = 0;
+        }
+        Ok(())
     }
 
     async fn flush_current(inner: &mut Inner) -> Result<(), StorageError> {
@@ -409,51 +447,17 @@ impl StorageAdapter for SegmentedLogAdapter {
     }
 
     async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
-        let mut guard = self.inner.lock().await;
-        Self::append_record(&mut guard, 0, key, value).await?;
-        guard.index.insert(key.to_vec(), Some(value.to_vec()));
-        if guard.ops_since_checkpoint >= guard.checkpoint_every {
-            guard
-                .current
-                .file
-                .flush()
-                .await
-                .map_err(|e| StorageError::BackendError(format!("flush: {e}")))?;
-            guard
-                .current
-                .file
-                .get_ref()
-                .sync_data()
-                .await
-                .map_err(|e| StorageError::BackendError(format!("sync log: {e}")))?;
-            Self::persist_index(&guard)?;
-            guard.ops_since_checkpoint = 0;
-        }
-        Ok(())
+        self.write(key, Some(value)).await
     }
 
     async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
-        let mut guard = self.inner.lock().await;
-        Self::append_record(&mut guard, 1, key, &[]).await?;
-        guard.index.insert(key.to_vec(), None);
-        if guard.ops_since_checkpoint >= guard.checkpoint_every {
-            guard
-                .current
-                .file
-                .flush()
-                .await
-                .map_err(|e| StorageError::BackendError(format!("flush: {e}")))?;
-            guard
-                .current
-                .file
-                .get_ref()
-                .sync_data()
-                .await
-                .map_err(|e| StorageError::BackendError(format!("sync log: {e}")))?;
-            Self::persist_index(&guard)?;
-            guard.ops_since_checkpoint = 0;
-        }
-        Ok(())
+        self.write(key, None).await
+    }
+
+    /// Waits for the write in progress. An interrupted one stays unsettled: only a reopen
+    /// tells whether its record is in the segment.
+    async fn barrier(&self) -> Result<(), StorageError> {
+        Self::check_settled(&*self.inner.lock().await)
     }
 
     async fn count_prefix(&self, prefix: &[u8]) -> Result<usize, StorageError> {
@@ -509,6 +513,49 @@ mod tests {
     use super::*;
     use rand::Rng;
     use tempfile::tempdir;
+
+    /// A write dropped while its record is being appended leaves the segment and the index
+    /// possibly disagreeing, and replay stops at a partial record: nothing more is written,
+    /// and `barrier` does not call it settled, until a reopen reads what is there.
+    #[tokio::test]
+    async fn an_interrupted_write_stays_unsettled_until_reopen() {
+        let dir = tempdir().unwrap();
+        {
+            let db = SegmentedLogAdapter::new(dir.path(), 1 << 20, None, 100)
+                .await
+                .unwrap();
+            db.put(b"a", b"1").await.unwrap();
+            db.barrier().await.unwrap();
+            // Over the write buffer, so the append goes to the file and suspends there.
+            let big = vec![7u8; 1 << 16];
+            let mut polls = 0;
+            loop {
+                let mut write = db.put(b"b", &big);
+                let first = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(write.as_mut().poll(cx).is_pending())
+                })
+                .await;
+                drop(write);
+                if first {
+                    break;
+                }
+                polls += 1;
+                assert!(polls < 1_000, "the append never suspended");
+            }
+            assert!(matches!(
+                db.barrier().await,
+                Err(StorageError::WriteNotConfirmed(_))
+            ));
+            assert!(db.put(b"c", b"3").await.is_err());
+            assert!(db.delete(b"a").await.is_err());
+            assert_eq!(db.get(b"a").await.unwrap(), Some(b"1".to_vec()));
+        }
+        let db = SegmentedLogAdapter::new(dir.path(), 1 << 20, None, 100)
+            .await
+            .unwrap();
+        db.barrier().await.unwrap();
+        db.put(b"c", b"3").await.unwrap();
+    }
 
     /// RFT-11: an index snapshot declaring a 2^62-byte key is refused by the bounded
     /// decode, and the index is rebuilt from the segments instead.

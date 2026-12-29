@@ -339,6 +339,33 @@ pub trait StorageAdapter: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Whether [`Self::submit_batch`] applies a batch of any number of operations completely
+    /// or not at all, whatever happens: an error, a dropped future, a crash and reopen. Such
+    /// an adapter's `submit_batch` also returns `Validation` only if nothing was applied.
+    ///
+    /// `IndexedStorage` refuses a write of several records that touches a collection with a
+    /// `#[index(unique)]` field (`UnsupportedCapability`, before it changes anything) unless
+    /// this is `true`: half a batch can leave two records holding one unique value. Writes
+    /// of one record, and batches of collections without unique indexes, need no atomicity.
+    ///
+    /// The default is `false`, which is right for the default `submit_batch`.
+    fn atomic_batches(&self) -> bool {
+        false
+    }
+
+    /// Refuses with `Validation`, naming the limit, a batch this adapter could never accept
+    /// for its size: `puts` and `deletes` operations whose keys and values total `bytes`.
+    /// `IndexedStorage` asks before it claims the batch's unique values. The default has no
+    /// limit. Passing is no guarantee: `submit_batch` may still refuse the encoded batch.
+    fn check_batch_size(
+        &self,
+        _puts: usize,
+        _deletes: usize,
+        _bytes: usize,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     /// Submits `ops` as one write, in two steps, so a caller can fix the write's order
     /// under its own lock and wait for durability outside it (`IndexedStorage`'s unique
     /// indexes, KEY-02).
@@ -350,7 +377,7 @@ pub trait StorageAdapter: Send + Sync + 'static {
     /// either step means the write may or may not have happened, as for `put`; whether it
     /// can still land later is settled by [`Self::barrier`]. The exceptions, which must mean
     /// that nothing was or will be applied: `WriteBackpressure`, `WriteAbandoned`, and
-    /// `Validation` for a batch of one operation.
+    /// `Validation` for a batch of one operation, or of any size if [`Self::atomic_batches`].
     ///
     /// The default applies the deletes (`delete_many`) and then the puts (`put_batch`)
     /// before returning and resolves `ack` at once: ordered, but neither atomic nor
@@ -358,6 +385,9 @@ pub trait StorageAdapter: Send + Sync + 'static {
     /// the puts). `IndexedStorage` always drives it from a task of its own, so it is never
     /// dropped there. `WalStorageAdapter` appends the ops as one frame and returns as soon
     /// as the frame is queued to its writer.
+    ///
+    /// An adapter that overrides this with an all-or-nothing implementation should also
+    /// return `true` from [`Self::atomic_batches`].
     async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
         // One op (the common case) straight through the single-key call.
         if ops.len() == 1 {

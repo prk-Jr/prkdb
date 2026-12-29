@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use prkdb_types::error::StorageError;
 use prkdb_types::event::EventSeq;
-use prkdb_types::storage::StorageAdapter;
+use prkdb_types::storage::{StorageAdapter, WriteAck, WriteOp};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 use std::str::FromStr;
@@ -164,6 +164,66 @@ impl StorageAdapter for SqliteAdapter {
             .await
             .map_err(|e| StorageError::BackendError(e.to_string()))?;
         Ok(())
+    }
+
+    fn atomic_batches(&self) -> bool {
+        true
+    }
+
+    /// One transaction, for a single operation too: it takes the write lock before the first
+    /// operation and keeps it to the end, so a batch whose future was dropped either rolls
+    /// back or commits before [`Self::barrier`] gets that lock. (A bare statement still
+    /// waiting for the lock could run after it.)
+    async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
+        let backend = |e: sqlx::Error| StorageError::BackendError(e.to_string());
+        if ops.is_empty() {
+            return Ok(WriteAck::Done);
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(backend)?;
+        // Deletes first, then puts, as the trait's default orders them.
+        for op in &ops {
+            if let WriteOp::Delete { key } = op {
+                sqlx::query("DELETE FROM kv WHERE k = ?")
+                    .bind(key.as_ref())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(backend)?;
+            }
+        }
+        for op in &ops {
+            if let WriteOp::Put { key, value } = op {
+                sqlx::query(
+                    "INSERT INTO kv(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                )
+                .bind(key.as_ref())
+                .bind(value.as_ref())
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
+            }
+        }
+        tx.commit().await.map_err(backend)?;
+        Ok(WriteAck::Done)
+    }
+
+    /// Takes the write lock and gives it back: every earlier `submit_batch` has committed or
+    /// rolled back by then. Bounded by the pool's acquire timeout and SQLite's busy timeout.
+    async fn barrier(&self) -> Result<(), StorageError> {
+        let unsettled = |e: sqlx::Error| {
+            StorageError::WriteNotConfirmed(format!(
+                "SQLite settlement was not confirmed ({e}); earlier writes may still land"
+            ))
+        };
+        let tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(unsettled)?;
+        tx.rollback().await.map_err(unsettled)
     }
 
     async fn event_append(&self, stream: &str, payload: &[u8]) -> Result<EventSeq, StorageError> {

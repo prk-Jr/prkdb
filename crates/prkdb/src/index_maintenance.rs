@@ -1985,12 +1985,13 @@ pub(crate) fn registry_for(
 }
 
 /// Whether `e` says that none of the write's `ops` operations can land. An invalid single
-/// operation (a record over the frame limit) says so; an adapter that applies a batch one
-/// operation at a time may have applied some before the invalid one.
-fn definitely_refused(e: &StorageError, ops: usize) -> bool {
+/// operation (a record over the frame limit) says so, as does an invalid batch of an
+/// adapter whose batches are `atomic` ([`StorageAdapter::atomic_batches`]); an adapter that
+/// applies a batch one operation at a time may have applied some before the invalid one.
+fn definitely_refused(e: &StorageError, ops: usize, atomic: bool) -> bool {
     match e {
         StorageError::WriteBackpressure(_) | StorageError::WriteAbandoned(_) => true,
-        StorageError::Validation(_) => ops == 1,
+        StorageError::Validation(_) => ops == 1 || atomic,
         _ => false,
     }
 }
@@ -2054,11 +2055,6 @@ pub(crate) fn callback_not_run(error: StorageError) -> StorageError {
     }
 }
 
-/// One bounded settlement attempt; an error means the outcome remains unknown.
-async fn settle<S: StorageAdapter + ?Sized>(storage: &S) -> Result<(), StorageError> {
-    storage.barrier().await
-}
-
 /// A pre-registration dependency belongs to every target collection. Waiting on one
 /// collection must still refuse promptly if any other target becomes quarantined.
 async fn healthy_wait_all<F: std::future::Future>(
@@ -2117,48 +2113,185 @@ where
     index.in_flight.fetch_add(1, Ordering::SeqCst);
     drop(guard);
     let count = ops.len();
-    let completion_indexes = smallvec::smallvec![index.clone()];
-    StartedTail::start(
-        async move {
-            let acked = match storage.submit_batch(ops).await {
-                Ok(ack) => ack.await,
-                Err(e) => Err(e),
-            };
-            let refused = acked.as_ref().is_err_and(|e| definitely_refused(e, count));
-            if !refused && index.is_loaded() {
+    let registered = Registered {
+        storage,
+        writes: RegisteredWrites::Named(index),
+    };
+    StartedTail::start(async move {
+        let acked = match registered.storage.submit_batch(ops).await {
+            Ok(ack) => ack.await,
+            Err(e) => Err(e),
+        };
+        match &acked {
+            Err(e) if !definitely_refused(e, count, registered.storage.atomic_batches()) => {
+                registered.settle_detached()
+            }
+            Err(_) => drop(registered.end(false)),
+            Ok(()) => {
                 // A query loaded the indexes before this write: they do not have it. The
                 // next use rebuilds them, once `in_flight` says this write has settled.
-                index.unload();
+                registered.unload();
+                registered.end(true);
             }
-            if acked.is_err() && !refused {
-                let settlement_indexes = smallvec::smallvec![index.clone()];
-                tokio::spawn(guarded_tail(
-                    async move {
-                        match settle(&*storage).await {
-                            Ok(()) => index.end_in_flight(),
-                            Err(error) => index.quarantine(&error),
-                        }
-                        Ok(())
-                    },
-                    settlement_indexes,
-                ));
-            } else {
-                index.end_in_flight();
-            }
-            acked
-        },
-        completion_indexes,
-    )
+        }
+        acked
+    })
     .await
     .finish()
     .await
 }
 
-/// Applies the same panic-to-quarantine policy to acknowledgement and settlement.
-fn guarded_tail<T, F>(
-    future: F,
-    indexes: PerGroup<Arc<CollectionIndex>>,
-) -> impl std::future::Future<Output = Result<T, StorageError>>
+/// The registered writes of one submission, from registration until their outcome is known.
+/// Exactly one of three things ends them: [`Self::end`] (the outcome is known),
+/// a quarantine (it cannot be known), or, if the owner is dropped before either, a
+/// settlement on a thread of its own.
+///
+/// That last case is a Tokio runtime shutting down with the write's completion task still
+/// suspended. The storage may outlive the runtime and still land the write, so its claims
+/// must neither be released now nor kept forever (later writers and rebuilds, possibly on
+/// another runtime, wait for them).
+struct Registered<S: StorageAdapter + ?Sized> {
+    storage: Arc<S>,
+    writes: RegisteredWrites,
+}
+
+enum RegisteredWrites {
+    /// [`commit`]'s: claims and pending outcomes per key.
+    Typed(PerGroup<Prepared>),
+    /// One [`unindexed_write`], counted in [`CollectionIndex::in_flight`].
+    Named(Arc<CollectionIndex>),
+    /// Settled, or left registered by a quarantine.
+    Closed,
+}
+
+impl RegisteredWrites {
+    fn indexes(&self) -> impl Iterator<Item = &Arc<CollectionIndex>> {
+        let (typed, named) = match self {
+            Self::Typed(prepared) => (Some(prepared), None),
+            Self::Named(index) => (None, Some(index)),
+            Self::Closed => (None, None),
+        };
+        typed.into_iter().flatten().map(|p| &p.index).chain(named)
+    }
+
+    /// The collection written, when there is one (almost always).
+    fn single(&self) -> Option<&Arc<CollectionIndex>> {
+        match self {
+            Self::Typed(prepared) if prepared.len() == 1 => Some(&prepared[0].index),
+            Self::Named(index) => Some(index),
+            _ => None,
+        }
+    }
+}
+
+impl<S: StorageAdapter + ?Sized> Registered<S> {
+    /// Drops the loaded indexes: they no longer show what storage holds.
+    fn unload(&self) {
+        for index in self.writes.indexes() {
+            if index.is_loaded() {
+                index.unload();
+            }
+        }
+    }
+
+    /// Ends the writes with a known outcome ([`CollectionIndex::finish`]) and returns them.
+    fn end(mut self, acked: bool) -> PerGroup<Prepared> {
+        match &mut self.writes {
+            RegisteredWrites::Typed(prepared) => {
+                for p in prepared {
+                    p.index.finish(p.defs, &mut p.writes, acked);
+                }
+            }
+            RegisteredWrites::Named(index) => index.end_in_flight(),
+            RegisteredWrites::Closed => {}
+        }
+        match std::mem::replace(&mut self.writes, RegisteredWrites::Closed) {
+            RegisteredWrites::Typed(prepared) => prepared,
+            _ => SmallVec::new(),
+        }
+    }
+
+    /// Leaves the writes registered for good: nothing can say whether they landed.
+    fn quarantine(&mut self, error: &StorageError) {
+        for index in std::mem::replace(&mut self.writes, RegisteredWrites::Closed).indexes() {
+            index.quarantine(error);
+        }
+    }
+
+    /// One bounded settlement attempt: after the storage barrier the writes have landed or
+    /// never will, so the claims end and the next use rebuilds the indexes from storage.
+    async fn settle(mut self) {
+        match self.storage.barrier().await {
+            Ok(()) => {
+                self.end(false);
+            }
+            Err(error) => self.quarantine(&error),
+        }
+    }
+
+    /// A failed write may have landed, or land later: its indexes cannot be trusted until a
+    /// barrier has settled it, and its claims stay until then.
+    fn settle_detached(self) {
+        self.unload();
+        tokio::spawn(guarded_tail(async move {
+            self.settle().await;
+            Ok(())
+        }));
+    }
+}
+
+impl<S: StorageAdapter + ?Sized> Drop for Registered<S> {
+    fn drop(&mut self) {
+        if matches!(self.writes, RegisteredWrites::Closed) {
+            return;
+        }
+        if std::thread::panicking() {
+            // Storage may already own the frame. Never release unknown counts or claims.
+            self.quarantine(&StorageError::Internal(
+                "registered write completion or settlement panicked; outcome unknown; reopen \
+                 the database"
+                    .into(),
+            ));
+            return;
+        }
+        self.unload();
+        if Arc::strong_count(&self.storage) == 1 {
+            // Nobody else can use this storage, and keeping it would delay its close.
+            self.writes = RegisteredWrites::Closed;
+            return;
+        }
+        let storage = self.storage.clone();
+        let writes = std::mem::replace(&mut self.writes, RegisteredWrites::Closed);
+        let indexes: PerGroup<_> = writes.indexes().cloned().collect();
+        let started = std::thread::Builder::new()
+            .name("prkdb-index-settle".into())
+            .spawn(move || {
+                let mut abandoned = Self { storage, writes };
+                // The write's own runtime is gone, and the barrier needs a timer.
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime.block_on(abandoned.settle()),
+                    Err(e) => abandoned.quarantine(&StorageError::Internal(format!(
+                        "no runtime to settle an abandoned write ({e}); reopen the database"
+                    ))),
+                }
+            });
+        if let Err(e) = started {
+            let error = StorageError::Internal(format!(
+                "no thread to settle an abandoned write ({e}); reopen the database"
+            ));
+            for index in indexes {
+                index.quarantine(&error);
+            }
+        }
+    }
+}
+
+/// Turns a panic in a registered write's completion or settlement into an error. The
+/// write's [`Registered`], dropped by the unwinding, has quarantined its collections.
+fn guarded_tail<T, F>(future: F) -> impl std::future::Future<Output = Result<T, StorageError>>
 where
     F: std::future::Future<Output = Result<T, StorageError>>,
 {
@@ -2168,18 +2301,12 @@ where
     use futures::FutureExt;
     std::panic::AssertUnwindSafe(future)
         .catch_unwind()
-        .map(move |outcome| match outcome {
-            Ok(result) => result,
-            Err(_) => {
-                let error = StorageError::Internal(
+        .map(|outcome| {
+            outcome.unwrap_or_else(|_| {
+                Err(StorageError::Internal(
                     "registered write completion or settlement panicked; outcome unknown; reopen the database".into(),
-                );
-                // Storage may already own the frame. Never release unknown counts/claims.
-                for index in indexes {
-                    index.quarantine(&error);
-                }
-                Err(error)
-            }
+                ))
+            })
         })
 }
 
@@ -2193,11 +2320,11 @@ enum StartedTail<T> {
 }
 
 impl<T: Send + 'static> StartedTail<T> {
-    async fn start<F>(future: F, indexes: PerGroup<Arc<CollectionIndex>>) -> Self
+    async fn start<F>(future: F) -> Self
     where
         F: std::future::Future<Output = Result<T, StorageError>> + Send + 'static,
     {
-        let mut future = Box::pin(guarded_tail(future, indexes));
+        let mut future = Box::pin(guarded_tail(future));
         // This wrapper always returns Ready: it cannot leave registration ownership
         // dormant in a caller that stops polling before its detached task starts.
         match futures::future::poll_fn(|cx| {
@@ -2214,8 +2341,10 @@ impl<T: Send + 'static> StartedTail<T> {
         match self {
             Self::Ready(result) => result,
             Self::Running(task) => task.await.map_err(|error| {
-                StorageError::Internal(format!(
-                    "registered write completion task failed ({error}); outcome unknown; reopen the database"
+                // The task's runtime shut down (a panic is caught inside it).
+                StorageError::WriteNotConfirmed(format!(
+                    "the runtime completing this write stopped ({error}); it may or may not \
+                     have been written"
                 ))
             })?,
         }
@@ -2459,6 +2588,7 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
             write.shard = index.key_shard(&write.pk);
         }
     }
+    check_supported(&*storage, &groups)?;
     let mut holds: Vec<Exclusive> = held.into_iter().collect();
     // A supplied hold must cover the entire matching group before any canonical
     // existence read. Re-reserving an overlapping partial hold would self-deadlock.
@@ -2740,7 +2870,6 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
     // Registered: a read-modify-write's hold ends here, before the write is submitted.
     // Nothing below awaits before the write task owns the registration.
     let mut prepared: PerGroup<Prepared> = SmallVec::new();
-    let completion_indexes = indexes.clone();
     for ((group, index), existed) in groups.into_iter().zip(indexes).zip(existed) {
         prepared.push(Prepared {
             index,
@@ -2778,86 +2907,59 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
     }
 
     let count = ops.len();
-    let tail = StartedTail::start(
-        async move {
-            // Set on every path out of here, so later writes to the same keys never wait on
-            // a write that is not coming.
-            let signal = SetOnDrop(submitted);
-            let ready = async {
-                for prior in priors {
-                    if prepared.len() == 1 {
-                        prepared[0].index.healthy_wait(prior.wait()).await?;
-                    } else {
+    let registered = Registered {
+        storage,
+        writes: RegisteredWrites::Typed(prepared),
+    };
+    let tail = StartedTail::start(async move {
+        // Set on every path out of here, so later writes to the same keys never wait on
+        // a write that is not coming.
+        let signal = SetOnDrop(submitted);
+        let ready = async {
+            for prior in priors {
+                match registered.writes.single() {
+                    Some(index) => index.healthy_wait(prior.wait()).await?,
+                    None => {
                         futures::future::try_join_all(
-                            prepared.iter().map(|p| p.index.healthy_wait(prior.wait())),
+                            registered
+                                .writes
+                                .indexes()
+                                .map(|index| index.healthy_wait(prior.wait())),
                         )
                         .await?;
                     }
                 }
-                for p in &prepared {
-                    p.index.check_healthy()?;
-                }
-                Ok::<(), StorageError>(())
             }
-            .await;
-            if let Err(error) = ready {
-                // This tail has never called submit: only its own definitely unsubmitted
-                // claims/counts may be released. Uncertain predecessors remain fenced.
-                for p in &mut prepared {
-                    p.index.finish(p.defs, &mut p.writes, false);
-                }
-                return Err(error);
+            for index in registered.writes.indexes() {
+                index.check_healthy()?;
             }
-            let submit = storage.submit_batch(ops).await;
-            drop(signal);
-            let acked = match submit {
-                Ok(ack) => ack.await,
-                Err(e) => Err(e),
-            };
-            match acked {
-                Ok(()) => {
-                    for p in &mut prepared {
-                        p.index.finish(p.defs, &mut p.writes, true);
-                    }
-                    Ok(prepared)
+            Ok::<(), StorageError>(())
+        }
+        .await;
+        if let Err(error) = ready {
+            // This tail has never called submit: only its own definitely unsubmitted
+            // claims/counts may be released. Uncertain predecessors remain fenced.
+            registered.end(false);
+            return Err(error);
+        }
+        let submit = registered.storage.submit_batch(ops).await;
+        drop(signal);
+        let acked = match submit {
+            Ok(ack) => ack.await,
+            Err(e) => Err(e),
+        };
+        match acked {
+            Ok(()) => Ok(registered.end(true)),
+            Err(e) => {
+                if definitely_refused(&e, count, registered.storage.atomic_batches()) {
+                    registered.end(false);
+                } else {
+                    registered.settle_detached();
                 }
-                Err(e) => {
-                    if definitely_refused(&e, count) {
-                        for p in &mut prepared {
-                            p.index.finish(p.defs, &mut p.writes, false);
-                        }
-                    } else {
-                        // It may have landed, or land later: the indexes cannot be trusted
-                        // until a barrier has settled it, and its claims stay until then.
-                        for p in &prepared {
-                            p.index.unload();
-                        }
-                        let settlement_indexes = prepared.iter().map(|p| p.index.clone()).collect();
-                        tokio::spawn(guarded_tail(
-                            async move {
-                                match settle(&*storage).await {
-                                    Ok(()) => {
-                                        for p in &mut prepared {
-                                            p.index.finish(p.defs, &mut p.writes, false);
-                                        }
-                                    }
-                                    Err(error) => {
-                                        for p in &prepared {
-                                            p.index.quarantine(&error);
-                                        }
-                                    }
-                                }
-                                Ok(())
-                            },
-                            settlement_indexes,
-                        ));
-                    }
-                    Err(e)
-                }
+                Err(e)
             }
-        },
-        completion_indexes,
-    )
+        }
+    })
     .await;
     // The started tail owns all bookkeeping before releasing pre-registration holds.
     // Later blind writes keep admission-only pipelining while another key can reserve.
@@ -2884,6 +2986,50 @@ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
         }
     }
     Ok(done)
+}
+
+/// Refuses a write the backend cannot apply safely, before it registers anything.
+///
+/// - Several operations touching a collection with a unique index need a backend that
+///   applies them all or none: half of a batch that swaps a value between two records
+///   would leave both holding it, whatever the indexes say.
+/// - A write over the backend's size limit would claim its unique values for as long as
+///   it takes the backend to refuse it, and refuse other writers of them meanwhile.
+fn check_supported<S: StorageAdapter + ?Sized>(
+    storage: &S,
+    groups: &[CollectionWrites],
+) -> Result<(), StorageError> {
+    let (mut puts, mut deletes, mut bytes) = (0, 0, 0);
+    for write in groups.iter().flat_map(|g| &g.writes) {
+        bytes += write.pk.len();
+        match &write.next {
+            Some(next) => {
+                puts += 1;
+                bytes += next.data.len();
+            }
+            None => deletes += 1,
+        }
+    }
+    storage.check_batch_size(puts, deletes, bytes)?;
+    if puts + deletes > 1 && !storage.atomic_batches() {
+        let unique = groups
+            .iter()
+            // Deletes alone cannot give a value a second owner.
+            .find(|g| {
+                g.spec.defs.iter().any(|d| d.unique) && g.writes.iter().any(|w| w.next.is_some())
+            });
+        if let Some(group) = unique {
+            return Err(StorageError::UnsupportedCapability(format!(
+                "a write of {} records that touches collection {}, which has a unique index, \
+                 needs a storage backend with atomic batches (StorageAdapter::atomic_batches), \
+                 and this one has none; nothing was written; write the records one at a time \
+                 or use a backend that supports it",
+                puts + deletes,
+                group.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The unique fields' values of `write`'s new record.
@@ -3756,18 +3902,22 @@ mod tests {
     }
 
     #[test]
-    fn only_a_single_invalid_operation_is_known_not_to_have_landed() {
+    fn an_invalid_batch_is_known_not_to_have_landed_only_if_batches_are_atomic() {
         let invalid = StorageError::Validation("too large".into());
-        assert!(definitely_refused(&invalid, 1));
-        assert!(!definitely_refused(&invalid, 2));
-        assert!(definitely_refused(
-            &StorageError::WriteBackpressure("full".into()),
-            2
-        ));
-        assert!(!definitely_refused(
-            &StorageError::Internal("unknown".into()),
-            1
-        ));
+        for atomic in [false, true] {
+            assert!(definitely_refused(&invalid, 1, atomic));
+            assert_eq!(definitely_refused(&invalid, 2, atomic), atomic);
+            assert!(definitely_refused(
+                &StorageError::WriteBackpressure("full".into()),
+                2,
+                atomic
+            ));
+            assert!(!definitely_refused(
+                &StorageError::Internal("unknown".into()),
+                1,
+                atomic
+            ));
+        }
     }
 
     #[test]

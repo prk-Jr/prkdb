@@ -51,6 +51,10 @@ impl StorageAdapter for UringSegmentedAdapter {
         self.inner.delete(key).await
     }
 
+    async fn barrier(&self) -> Result<(), StorageError> {
+        self.inner.barrier().await
+    }
+
     async fn event_append(&self, stream: &str, payload: &[u8]) -> Result<EventSeq, StorageError> {
         self.inner.event_append(stream, payload).await
     }

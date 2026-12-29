@@ -226,6 +226,11 @@ impl StorageAdapter for InMemoryAdapter {
         Ok(())
     }
 
+    /// One write lock covers the whole batch.
+    fn atomic_batches(&self) -> bool {
+        true
+    }
+
     /// One lock for the whole batch, moving the owned buffers in. The default goes through
     /// `put`/`delete`, a second boxed future that copies the key and value again (an
     /// indexed insert spent about 2.6 times the old `put` here). Same order as the default:

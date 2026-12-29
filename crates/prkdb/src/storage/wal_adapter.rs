@@ -1919,6 +1919,39 @@ impl StorageAdapter for WalStorageAdapter {
         }
     }
 
+    /// A batch is one frame.
+    fn atomic_batches(&self) -> bool {
+        true
+    }
+
+    /// The limits [`Batch::encode`] (the uncompressed ops) and the WAL (the frame payload)
+    /// enforce. Without compression the payload is the ops and a header; with it, only a
+    /// batch just under the limit that does not compress can still be refused later.
+    fn check_batch_size(
+        &self,
+        puts: usize,
+        deletes: usize,
+        bytes: usize,
+    ) -> Result<(), StorageError> {
+        use prkdb_core::wal::{frame::MAX_PAYLOAD_LEN, CompressionType};
+        let compression = self.inner.config.wal.compression.compression_type;
+        let header = if compression == CompressionType::None {
+            Batch::HEADER_LEN
+        } else {
+            0
+        };
+        let len = Batch::raw_len(puts, deletes, bytes) + header;
+        if len <= MAX_PAYLOAD_LEN {
+            return Ok(());
+        }
+        Err(StorageError::Validation(format!(
+            "a write of {} records encodes to {len} bytes, over the {MAX_PAYLOAD_LEN}-byte \
+             (64 MiB) limit of one atomic write; nothing was written; split it into smaller \
+             writes",
+            puts + deletes
+        )))
+    }
+
     /// One frame for all of `ops`, puts and deletes together; ordered when the frame is
     /// queued to the writer, acknowledged when the writer answers (as `put_batch`).
     async fn submit_batch(

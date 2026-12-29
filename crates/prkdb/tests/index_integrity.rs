@@ -468,6 +468,9 @@ impl StorageAdapter for Held {
     async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
         self.inner.scan_prefix(prefix).await
     }
+    fn atomic_batches(&self) -> bool {
+        true
+    }
     async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
         self.write.pass().await;
         self.inner.submit_batch(ops).await
@@ -495,6 +498,9 @@ async fn creating_a_collection_does_not_scan_the_database() {
         }
         async fn scan_prefix(&self, _: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
             Err(StorageError::Internal("scanned the database".into()))
+        }
+        fn atomic_batches(&self) -> bool {
+            true
         }
         async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
             self.0.submit_batch(ops).await

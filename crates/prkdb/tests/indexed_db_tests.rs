@@ -638,6 +638,9 @@ impl StorageAdapter for Gate {
     fn allocation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
         self.inner.allocation_lock()
     }
+    fn atomic_batches(&self) -> bool {
+        true
+    }
     async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
         let fail = self.fail_next.swap(false, Ordering::SeqCst);
         if !fail || self.fail_writes {
@@ -864,6 +867,9 @@ mod late_acks {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             Ok(())
+        }
+        fn atomic_batches(&self) -> bool {
+            true
         }
         async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
             let mode = self.mode.swap(0, Ordering::SeqCst);
@@ -1166,6 +1172,9 @@ impl StorageAdapter for RefuseDelete {
     fn allocation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
         self.inner.allocation_lock()
     }
+    fn atomic_batches(&self) -> bool {
+        true
+    }
     async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
         if self.refuse_next.swap(false, Ordering::SeqCst) {
             self.entered.store(true, Ordering::SeqCst);
@@ -1427,6 +1436,9 @@ mod acknowledged_rmw {
         }
         fn allocation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
             self.inner.allocation_lock()
+        }
+        fn atomic_batches(&self) -> bool {
+            true
         }
         async fn submit_batch(&self, mut ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
             self.payload_ownership

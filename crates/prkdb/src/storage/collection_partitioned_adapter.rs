@@ -407,6 +407,19 @@ impl StorageAdapter for CollectionPartitionedAdapter {
         Ok(ack)
     }
 
+    fn atomic_batches(&self) -> bool {
+        self.inner.atomic_batches()
+    }
+
+    fn check_batch_size(
+        &self,
+        puts: usize,
+        deletes: usize,
+        bytes: usize,
+    ) -> Result<(), StorageError> {
+        self.inner.check_batch_size(puts, deletes, bytes)
+    }
+
     async fn barrier(&self) -> Result<(), StorageError> {
         self.inner.barrier().await
     }
