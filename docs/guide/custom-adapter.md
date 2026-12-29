@@ -105,6 +105,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Notes
 
 - Implement `scan_prefix`/`scan_range` if your backend supports range queries (used by scans and some admin commands).
+- If it can't scan, keep the default `scan_prefix`, or return `StorageError::UnsupportedCapability` from your own. PrkDB counts the keys in a new collection's range before creating it, and treats any other error as a storage failure, so the collection can't be created.
+- Override `count_prefix` if your backend can count keys without reading values; the default runs a full `scan_prefix`.
 - Implement `migrate_table` if your adapter can run schema DDL (SQL backends should do this to support `register_table_collection`).
 - `tests/adapter_matrix.rs` shows how multiple adapters are exercised; `tests/custom_adapter.rs` demonstrates plugging a bespoke one.
 - Keep the adapter Send + Sync; use async locks (e.g., `tokio::sync::RwLock`) to avoid blocking async runtimes.

@@ -1486,8 +1486,9 @@ regression_tests = [
     "test:crates/prkdb/tests/index_bypass.rs::a_raw_key_of_an_unallocated_collection_never_joins_it",
     "test:crates/prkdb/tests/index_bypass.rs::an_allocation_avoids_the_id_of_a_raw_write_in_flight",
     "test:crates/prkdb/tests/index_bypass.rs::raw_writers_racing_an_allocation_never_reach_the_collection",
+    "test:crates/prkdb/tests/index_bypass.rs::sparse_raw_keys_never_exhaust_the_collection_ids",
 ]
-changes = ["462da4c537a420efc33a9cb41d20c818ddf1011e", "44ab1b9d2558a8883146d94638b7b44e5326de84"]
+changes = ["462da4c537a420efc33a9cb41d20c818ddf1011e", "44ab1b9d2558a8883146d94638b7b44e5326de84", "62654e765f590fc7a91b800dd8ebeef8ec1888fc"]
 
 [[finding]]
 id = "KEY-24"
