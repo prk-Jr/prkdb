@@ -264,6 +264,11 @@ pub trait StorageAdapter: Send + Sync + 'static {
     }
 
     /// Optional: scan keys by prefix (lexicographic).
+    ///
+    /// An adapter that cannot scan returns [`StorageError::UnsupportedCapability`], as this
+    /// default does. Any other error means that the scan failed, and fails the operation
+    /// that needed it; creating a collection is one, through
+    /// [`count_prefix`](Self::count_prefix).
     async fn scan_prefix(&self, _prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
         Err(StorageError::UnsupportedCapability("scan_prefix".into()))
     }
@@ -273,6 +278,8 @@ pub trait StorageAdapter: Send + Sync + 'static {
     /// The default counts a [`scan_prefix`](Self::scan_prefix), which reads every value;
     /// an adapter that can count from its keys alone (an in-memory index, `COUNT(*)`)
     /// overrides it, because counting a collection must not cost a full read of it.
+    /// Creating a collection counts too, to see that no stored key is in its range already.
+    /// Errors are as for `scan_prefix`.
     async fn count_prefix(&self, prefix: &[u8]) -> Result<usize, StorageError> {
         Ok(self.scan_prefix(prefix).await?.len())
     }

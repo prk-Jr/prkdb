@@ -341,9 +341,9 @@ impl Catalog {
     }
 
     /// An id from `next` on that no stored key looks like a record of. `raw` knows the ids of
-    /// keys written since the storage was opened; for the others this counts the id's keys,
-    /// once per collection ever created (KEY-23). On the WAL and in-memory backends a count
-    /// looks at every key, but at no value.
+    /// keys written since the storage was opened; for the others this counts the id's keys
+    /// (KEY-23): once if the first id is free, and once more for every used one it tries. On
+    /// the WAL and in-memory backends a count looks at every key, but at no value.
     async fn unused_id(
         &self,
         mut next: u32,
@@ -360,14 +360,18 @@ impl Catalog {
             match self.storage.count_prefix(&range).await {
                 Ok(0) => return Ok(next),
                 Ok(_) => {}
-                // Such an adapter cannot say, nor could it ever load an index.
+                // Such an adapter cannot say. Refusing would leave it without collections, so
+                // KEY-23 stays open there for keys written before the open.
                 Err(StorageError::UnsupportedCapability(_)) => return Ok(next),
                 Err(e) => return Err(e),
             }
             // Ids need not be dense: longer and longer steps pass a long run of used ones in
-            // a few counts.
-            next = next.checked_add(step).ok_or_else(exhausted)?;
-            step = step.saturating_mul(2);
+            // a few counts. A step past the last id starts over with short ones,
+            // because the ids it would have passed over may be free.
+            (next, step) = match next.checked_add(step) {
+                Some(further) => (further, step.saturating_mul(2)),
+                None => (next.checked_add(1).ok_or_else(exhausted)?, 2),
+            };
         }
     }
 

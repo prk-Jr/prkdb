@@ -301,6 +301,23 @@ async fn a_raw_key_written_before_a_reopen_never_joins_a_collection() {
     }
 }
 
+/// KEY-23: used ids that the growing steps all land on do not use up the ids between them.
+#[tokio::test]
+async fn sparse_raw_keys_never_exhaust_the_collection_ids() {
+    let storage = Arc::new(InMemoryAdapter::new());
+    // Beneath the raw write path, which would remember the ids: as if from before the open.
+    for bit in 0..u32::BITS {
+        let stray = key(CollectionId(1 << bit), 1);
+        storage.put(&stray, &json(1, "a")).await.unwrap();
+    }
+    let db = IndexedStorage::new(storage.clone());
+    db.insert(&member(2, "a")).await.unwrap();
+    assert_eq!(members(&db).await, [(2, "a".into())]);
+    // Ids go on from there.
+    let catalog = Catalog::new(storage, Vec::new());
+    catalog.id_for_name("other").await.unwrap();
+}
+
 /// An adapter with only the required methods cannot count keys; it still gets collections.
 #[tokio::test]
 async fn an_adapter_without_prefix_scans_can_create_collections() {
