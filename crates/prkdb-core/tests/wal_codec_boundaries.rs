@@ -108,3 +108,31 @@ fn an_exact_limit_frame_length_is_validated_before_payload_completeness() {
         Decoded::Fault(FrameFault::BadLength(oversized))
     );
 }
+
+#[test]
+fn record_key_and_header_flags_are_independent() {
+    use prkdb_core::wal::records::{Record, RecordBatch, RECORDS_HEADER_LEN};
+
+    for (has_key, has_headers, flags) in [
+        (false, false, 0),
+        (true, false, 1),
+        (false, true, 2),
+        (true, true, 3),
+    ] {
+        let batch = RecordBatch {
+            append_time_ms: 1,
+            records: vec![Record {
+                key: has_key.then(|| vec![1]),
+                value: vec![2],
+                headers: if has_headers {
+                    vec![("h".to_owned(), vec![3])]
+                } else {
+                    vec![]
+                },
+            }],
+        };
+        let bytes = batch.encode(&CompressionConfig::none()).unwrap();
+        assert_eq!(bytes[RECORDS_HEADER_LEN], flags);
+        assert_eq!(RecordBatch::decode(&bytes).unwrap(), batch);
+    }
+}

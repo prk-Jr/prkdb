@@ -22,6 +22,10 @@
 # The same discipline as `scripts/check_ignore_reasons.sh` and the `EXEMPT` map in
 # `scripts/check_wrapper_completeness.sh`.
 exclude_re = [
+    # Linux 52257144881 shard 219. Key (0b01) and headers (0b10) have
+    # disjoint bits, so OR and XOR both yield 0b11 for the reserved mask.
+    # record_key_and_header_flags_are_independent pins all four combinations.
+    '^crates/prkdb-core/src/wal/records\.rs:88:43: replace \| with \^$',
     # Exact equivalents observed in Linux run 51898187152.
     # StreamManifest::decode emits UnsupportedVersion only for found != supported.
     # Equality returns a manifest or a different validation error.
