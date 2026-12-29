@@ -163,7 +163,8 @@ async fn state(db: &WalStorageAdapter) -> State {
 
 /// Dead segments holding overwritten keys, a deleted key and its delete, and a removed
 /// outbox entry; then segments with live records and entries among dead ones; then writes
-/// that a Fast log has not synced and that supersede synced ones. Returns the state at the
+/// that a Fast log has not synced and that supersede synced ones. A checkpoint covers all
+/// but the last writes. Returns the state at the
 /// last sync and after each write since: a crash may leave any of them, and nothing else.
 async fn fill(db: &WalStorageAdapter, mode: SyncMode) -> Vec<State> {
     db.put(b"deleted", &[1; 100]).await.unwrap();
@@ -184,6 +185,8 @@ async fn fill(db: &WalStorageAdapter, mode: SyncMode) -> Vec<State> {
             db.put(key.as_bytes(), &[round; 100]).await.unwrap();
         }
     }
+    // Its entries point into segments this compaction removes and rewrites.
+    db.save_checkpoint_async().await.unwrap();
     db.flush().await.unwrap();
     let mut states = vec![state(db).await];
     for (key, value) in [
