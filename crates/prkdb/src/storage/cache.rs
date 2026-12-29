@@ -121,6 +121,10 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLruCache<K, V> {
     /// the shards are locked entry by entry, so a reader could otherwise be given a value
     /// that the batch itself replaces.
     pub async fn put_batch(&self, entries: Vec<(K, V)>) {
+        let [_, _, ..] = entries[..] else {
+            entries.into_iter().for_each(|(k, v)| self.store(k, v));
+            return;
+        };
         let last = self.last_of_each_key(&entries);
         for ((key, value), last) in entries.into_iter().zip(last) {
             if last {
@@ -694,11 +698,16 @@ mod tests {
         assert_eq!(freed.load(Ordering::Relaxed), 9, "cleared");
     }
 
-    /// The shard comes from hash bits the shard's own map does not use, so every shard is
-    /// used and none receives a disproportionate share of the keys.
+    /// The shard comes from hash bits the shard's own map does not use (its low bits and
+    /// its top seven), every shard is used, and none receives a disproportionate share of
+    /// the keys.
     #[tokio::test]
     async fn keys_spread_over_every_shard() {
         let cache = ShardedLruCache::with_shard_count(1 << 20, 16);
+        let shard = |hash| std::ptr::from_ref(cache.shard(hash));
+        for bit in (0..32).chain(57..64) {
+            assert_eq!(shard(1 << bit), shard(0), "the shard depends on bit {bit}");
+        }
         for k in 0..16_000u32 {
             cache.put(format!("key-{k}").into_bytes(), k).await;
         }

@@ -685,6 +685,32 @@ fn value_in_batch(ops: Vec<BatchOp>, key: &[u8]) -> Option<Vec<u8>> {
         .flatten()
 }
 
+/// Marks the puts and deletes that a later op of the batch overrides. Readers wait for
+/// neither the index nor the cache, so these must not reach either, not even for a moment:
+/// no commit ever held them. Empty without a delete, because repeated puts share one
+/// location and `ShardedLruCache::put_batch` keeps only the last of them.
+fn overridden_ops(ops: &[BatchOp]) -> Vec<bool> {
+    let [_, _, ..] = ops else {
+        return Vec::new();
+    };
+    if !ops.iter().any(|op| matches!(op, BatchOp::Delete { .. })) {
+        return Vec::new();
+    }
+    let mut later = std::collections::HashSet::with_capacity(ops.len());
+    let mut overridden: Vec<bool> = ops
+        .iter()
+        .rev()
+        .map(|op| match op {
+            BatchOp::Put { key, .. } | BatchOp::Delete { key } => !later.insert(key),
+            BatchOp::Event { .. } | BatchOp::OutboxPut { .. } | BatchOp::OutboxRemove { .. } => {
+                false
+            }
+        })
+        .collect();
+    overridden.reverse();
+    overridden
+}
+
 /// How many times a read re-resolves a key whose frame compaction moved under it.
 const STALE_READ_RETRIES: usize = 3;
 
@@ -929,10 +955,13 @@ impl WalStorageAdapter {
             Remove(String),
         }
         let mut has_event = false;
+        let overridden = overridden_ops(&batch.ops);
         let updates: Vec<_> = batch
             .ops
             .iter()
-            .map(|op| match op {
+            .enumerate()
+            .filter(|(i, _)| overridden.get(*i) != Some(&true))
+            .map(|(_, op)| match op {
                 BatchOp::Put { key, .. } => Update::Put(key.clone()),
                 BatchOp::Delete { key } => Update::Delete(key.clone()),
                 BatchOp::Event { stream, idx, .. } => {
@@ -1029,9 +1058,13 @@ impl WalStorageAdapter {
         let batch = Batch { ops };
         let loc = self.commit(&batch).await?;
 
+        let overridden = overridden_ops(&batch.ops);
         let mut deleted = Vec::new();
         let mut written = Vec::new();
-        for op in batch.ops {
+        for (i, op) in batch.ops.into_iter().enumerate() {
+            if overridden.get(i) == Some(&true) {
+                continue;
+            }
             match op {
                 BatchOp::Put { key, value } => written.push((key, (loc.lsn, value.into()))),
                 BatchOp::Delete { key } => deleted.push(key),
@@ -2511,10 +2544,63 @@ mod tests {
             (vec![del(), put(b"6")], Some(b"6".to_vec())),
         ] {
             db.write(ops).await.unwrap();
-            assert_eq!(db.get(b"k").await.unwrap(), last, "cached");
+            let cached = db.inner.cache.get(&b"k".to_vec()).await;
+            assert_eq!(cached.map(|(_, value)| value.into_vec()), last, "cached");
+            assert_eq!(db.get(b"k").await.unwrap(), last);
             db.inner.cache.clear().await;
             assert_eq!(db.get(b"k").await.unwrap(), last, "from the file");
         }
+    }
+
+    /// Readers do not wait for a frame to be published, so an op that a later one in its
+    /// batch overrides must not reach the index. The ops between the two keep the wrong
+    /// state visible for long enough that a reader would see it.
+    #[test]
+    fn readers_never_see_an_overridden_op_of_a_batch() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_runtime = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let db = WalStorageAdapter::new(WalConfig {
+            log_dir: dir.path().to_path_buf(),
+            ..WalConfig::test_config()
+        })
+        .unwrap();
+        let put = |key: &[u8]| BatchOp::Put {
+            key: key.to_vec(),
+            value: b"v".to_vec(),
+        };
+        let del = |key: &[u8]| BatchOp::Delete { key: key.to_vec() };
+        let filler = || (0..5_000u32).map(|i| put(&i.to_be_bytes()));
+        rt.block_on(db.put(b"kept", b"v")).unwrap();
+
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let (started, wait) = std::sync::mpsc::channel();
+            let (db, done) = (&db, &done);
+            let reader = scope.spawn(move || {
+                started.send(()).unwrap();
+                let (mut dead, mut missing) = (0, 0);
+                while !done.load(Ordering::Acquire) {
+                    let index = db.inner.index.pin();
+                    dead += u32::from(index.contains_key(&b"dead"[..]));
+                    missing += u32::from(!index.contains_key(&b"kept"[..]));
+                }
+                (dead, missing)
+            });
+            wait.recv().unwrap();
+            let written = rt.block_on(async {
+                for _ in 0..5 {
+                    let mut ops = vec![put(b"dead"), del(b"kept")];
+                    ops.extend(filler());
+                    ops.extend([del(b"dead"), put(b"kept")]);
+                    db.write(ops).await?;
+                }
+                Ok::<_, StorageError>(())
+            });
+            done.store(true, Ordering::Release);
+            written.unwrap();
+            assert_eq!(reader.join().unwrap(), (0, 0), "(dead, missing) sightings");
+        });
     }
 
     /// A hit clones the cached value under the shard's lock, so the clone of a large one
