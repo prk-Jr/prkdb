@@ -446,12 +446,8 @@ pub async fn handle_serve(args: ServeArgs, output_format: crate::OutputFormat) -
         &args.host,
         addr.port(),
         args.advertised_http_address.as_deref(),
+        tls.is_some(),
     )?;
-    let advertised_http_address = if tls.is_some() && args.advertised_http_address.is_none() {
-        advertised_http_address.map(|address| address.replacen("http://", "https://", 1))
-    } else {
-        advertised_http_address
-    };
     let peer_http_addrs = build_peer_http_addresses(
         args.id,
         advertised_http_address.as_deref(),
@@ -1314,6 +1310,7 @@ fn resolve_advertised_http_address(
     host: &str,
     port: u16,
     explicit_address: Option<&str>,
+    tls: bool,
 ) -> Result<Option<String>> {
     if let Some(address) = explicit_address {
         return normalize_http_address(address).map(Some);
@@ -1323,7 +1320,8 @@ fn resolve_advertised_http_address(
         return Ok(None);
     }
 
-    Ok(Some(format!("http://{}:{}", host, port)))
+    let scheme = if tls { "https" } else { "http" };
+    Ok(Some(format!("{scheme}://{host}:{port}")))
 }
 
 fn parse_node_address_overrides(value: Option<&str>) -> Result<HashMap<u64, String>> {
@@ -2199,6 +2197,28 @@ mod tests {
             overrides.get(&3).map(String::as_str),
             Some("http://db-3:18082")
         );
+    }
+
+    #[test]
+    fn advertised_http_defaults_follow_tls_without_rewriting_overrides() {
+        for (tls, explicit, expected) in [
+            (false, None, "http://node.example:8080"),
+            (true, None, "https://node.example:8080"),
+            (true, Some("http://proxy:80"), "http://proxy:80"),
+            (true, Some("proxy:80"), "http://proxy:80"),
+            (false, Some("https://proxy:443"), "https://proxy:443"),
+        ] {
+            let address = resolve_advertised_http_address("node.example", 8080, explicit, tls);
+            assert_eq!(address.unwrap().as_deref(), Some(expected));
+        }
+        for host in ["0.0.0.0", "::", "[::]"] {
+            for tls in [false, true] {
+                assert_eq!(
+                    resolve_advertised_http_address(host, 8080, None, tls).unwrap(),
+                    None
+                );
+            }
+        }
     }
 
     #[test]

@@ -107,7 +107,7 @@ class CatchReviewTests(unittest.TestCase):
         (self.root / "outcomes.json").write_text(json.dumps({
             "caught": len(logs), "outcomes": outcomes,
         }))
-        return matrix.shutdown_only_catches(self.root)
+        return [name for name, _ in matrix.timing_only_catches(self.root)]
 
     def test_repeated_failure_summary_is_one_test(self):
         log = self.failed + self.elapsed + self.failed
@@ -121,11 +121,30 @@ class CatchReviewTests(unittest.TestCase):
                                      self.failed + self.elapsed.replace("236.326786ms", "199.99ms"),
                                      self.elapsed + other, self.failed), [])
 
+    def test_rename_requires_the_duration_panic_not_just_a_late_trace(self):
+        test = "a_stop_during_the_renames_keeps_the_renamed_prefix"
+        fail = self.failed.replace(self.shutdown, "prkdb::compaction_test " + test)
+        panic = f"thread '{test}' panicked at crates/prkdb/tests/compaction_test.rs:1160:5:\n"
+        log = fail + "compaction stop total=335ms hook released at=300ms\n" + panic
+        self.assertEqual(self.review(log + "\x1b[31;1m200ms\x1b[0m\n" + fail,
+                                     log + "1.02s\n", log + "199.99ms\n",
+                                     log + "cleanup outlived the blocking hook\n",
+                                     fail + "300ms\n", log + "335ms\n" + self.failed),
+                         ["case 0", "case 1"])
+
+    def test_writer_requires_the_latency_assertion_and_no_other_failure(self):
+        fail = self.failed.replace(self.shutdown,
+                                   "prkdb::compaction_test compaction_does_not_stall_writers")
+        msg = "Durable: p99 put latency went from 1.737774ms to 92.536433ms while compacting\n"
+        self.assertEqual(self.review(fail + msg, fail + msg.replace("Durable", "Fast"),
+                                     fail + msg + self.failed, fail + "no segments rewritten\n",
+                                     self.failed + msg), ["case 0", "case 1"])
+
     def test_missing_catch_log_is_an_error(self):
         self.review(self.failed + self.elapsed)
         (self.root / "log/0.log").unlink()
         with self.assertRaises(FileNotFoundError):
-            matrix.shutdown_only_catches(self.root)
+            matrix.timing_only_catches(self.root)
 
     def test_empty_and_incomplete_evidence(self):
         self.assertEqual(self.review(), [])
@@ -136,11 +155,11 @@ class CatchReviewTests(unittest.TestCase):
         data["outcomes"][-1]["log_path"] = "../outside.log"
         report.write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError, "Unexpected mutation log path"):
-            matrix.shutdown_only_catches(self.root)
+            matrix.timing_only_catches(self.root)
         data["caught"] += 1
         report.write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError, "Incomplete"):
-            matrix.shutdown_only_catches(self.root)
+            matrix.timing_only_catches(self.root)
 
     def test_successful_shard_needs_review_for_timing_only_catch(self):
         rows = ["example"]
@@ -150,7 +169,7 @@ class CatchReviewTests(unittest.TestCase):
                 patch.object(matrix, "diff", return_value=b"diff"), \
                 patch.object(matrix.subprocess, "check_output", return_value="example\n"), \
                 patch.object(matrix.subprocess, "call", return_value=0) as execute, \
-                patch.object(matrix, "shutdown_only_catches", return_value=rows) as audit:
+                patch.object(matrix, "timing_only_catches", return_value=[("example", self.shutdown)]) as audit:
             self.assertNotEqual(matrix.main(), 0)
             execute.assert_called_once()
             audit.return_value = []
