@@ -63,4 +63,27 @@ comparable.
 - Of the get's instructions, 511 are the `seize` crate registering the thread on its first
   read. That happens once per thread, and it stays in the count: registering earlier would
   only hide it.
-- Criterion has not been run yet.
+- The timings below come from one Mac, not from the dedicated Linux host.
+
+## Timings
+
+Criterion, release builds of `1baf1cb` and `71ee6b3` on an arm64 Mac, no compiler running.
+Three alternating runs each; the figure is the middle of the three run medians.
+
+| Case | Base | This branch | Change |
+|---|---|---|---|
+| Cached read, 100 B, Durable / Fast | 116 / 123 ns | 68 / 75 ns | -41 % / -39 % |
+| Cached read, 64 KiB, Durable / Fast | 1.37 / 1.36 µs | 1.36 / 1.37 µs | none |
+| Read that misses the cache and evicts, 1 KiB | 12.9 µs | 12.9 µs | none |
+| Three readers beside a writer, Durable / Fast | 741 / 800 µs | 417 / 474 µs | -44 % / -41 % |
+| Eight readers beside a writer, Durable / Fast | 2.72 / 2.72 ms | 1.23 / 1.24 ms | -55 % / -55 % |
+| Single put, Durable / Fast | 3.00 ms / 9.49 µs | 3.05 ms / 9.38 µs | none (runs overlap) |
+| Batch of 100 puts, Durable / Fast | 3.47 ms / 166 µs | 3.61 ms / 170 µs | none shown (runs overlap) |
+| Indexed insert, 100 B, Fast | 12.8 µs | 12.1 µs | -5 % |
+
+Two cases disagreed between their three runs and were run ten more times each:
+
+- Read of an absent key: 61 ns on the base, 40 ns here (Durable); 58 and 40 ns (Fast). Both
+  versions have an occasional slow process, which had made the Durable case look 10 % worse.
+- Durable indexed insert: 3.01 and 3.02 ms for 100 B, 2.89 and 2.89 ms for 1 KiB. The disk
+  flush is nearly all of it, so the insert's saving does not show.
