@@ -216,8 +216,8 @@ impl StorageAdapter for SqliteAdapter {
         Ok(WriteAck::Done)
     }
 
-    /// Takes the write lock and gives it back: every earlier write has committed or rolled
-    /// back by then. Bounded by the pool's acquire timeout and SQLite's busy timeout.
+    /// Takes the write lock and gives it back: every earlier write to `kv` has committed or
+    /// rolled back by then. Bounded by the pool's acquire timeout and SQLite's busy timeout.
     async fn barrier(&self) -> Result<(), StorageError> {
         let unsettled = |e: sqlx::Error| {
             StorageError::WriteNotConfirmed(format!(

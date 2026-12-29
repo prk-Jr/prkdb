@@ -3248,6 +3248,7 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
     /// one `submit_batch` (KEY-02): one WAL frame on `WalStorageAdapter`. Isolation from
     /// concurrent readers is still TXN-02's (Phase 3).
     pub async fn commit(mut self) -> Result<usize, StorageError> {
+        self.committed = true; // Whatever comes of it, the caller did commit.
         self.check_first().await?;
         let count = self.operations.len();
         let mut groups: im::Groups = smallvec::SmallVec::new();
@@ -3303,7 +3304,6 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
                 }),
             }
         }
-        self.committed = true;
         if groups.is_empty() {
             return Ok(count);
         }
