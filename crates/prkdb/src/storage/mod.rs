@@ -4,6 +4,7 @@ pub mod collection_partitioned_adapter; // Per-collection routing over the one W
 pub mod compaction; // Rewrites sealed WAL segments keeping only live records (Task 2.15)
 pub mod config;
 pub mod format; // FORMAT marker and open rules (D3)
+mod key_hash; // SipHash for the key index
 pub mod lock; // Data-directory lock (STO-10)
 pub mod migrations; // Migration registry (D4)
 pub mod recovery;

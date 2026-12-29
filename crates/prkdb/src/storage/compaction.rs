@@ -98,6 +98,7 @@
 //! (outbox, events; Tasks 2.19-2.20) keep their own floors if they offer cursors.
 
 use super::checkpoint;
+use super::key_hash::ByteKeyState;
 use papaya::HashMap as LockFreeHashMap;
 use prkdb_core::vfs::{Vfs, VfsFile};
 use prkdb_core::wal::batch::{Batch, BatchOp};
@@ -166,7 +167,8 @@ pub enum CompactionStep {
 /// has already happened).
 pub(crate) type StepHook<'a> = dyn FnMut(CompactionStep) -> Result<(), String> + 'a;
 
-pub(crate) type Index = LockFreeHashMap<Vec<u8>, RecordLoc>;
+/// Every live key and the location of the frame holding its latest put.
+pub(crate) type Index = LockFreeHashMap<Vec<u8>, RecordLoc, ByteKeyState>;
 
 /// What a run needs from the adapter.
 pub(crate) struct Ctx<'a> {
@@ -930,7 +932,7 @@ mod rewrite_contract_tests {
         let started = std::cell::Cell::new(false);
         let ctx = Ctx {
             wal: &wal,
-            index: &Index::new(),
+            index: &Index::default(),
             outbox: &LockFreeHashMap::new(),
             vfs: &StdVfs,
             log_dir: dir.path(),
@@ -984,7 +986,7 @@ mod rewrite_contract_tests {
         let checked = std::cell::Cell::new(false);
         let ctx = Ctx {
             wal: &wal,
-            index: &Index::new(),
+            index: &Index::default(),
             outbox: &outbox,
             vfs: &StdVfs,
             log_dir: dir.path(),

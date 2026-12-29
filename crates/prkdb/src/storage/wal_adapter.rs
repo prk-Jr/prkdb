@@ -1,6 +1,6 @@
 use super::cache::ShardedLruCache;
 use super::checkpoint;
-use super::compaction::{self, CompactionReport, CompactionStep};
+use super::compaction::{self, CompactionReport, CompactionStep, Index};
 use super::config::{CompactionConfig, StorageConfig, SyncMode};
 use super::recovery::{open_and_recover, RecoveryManager, RecoveryStats};
 use super::snapshot::SnapshotWriter;
@@ -589,7 +589,7 @@ struct WalStorageInner {
     wal: Wal,
     /// key -> location of the frame holding its latest put. Written only by commit hooks,
     /// which the WAL writer runs in LSN order (STO-03).
-    index: Arc<LockFreeHashMap<Vec<u8>, RecordLoc>>,
+    index: Arc<Index>,
     /// Held for write by a commit hook while it publishes one batch; for read while
     /// `snapshot_get_many` resolves its keys. Never held across an await.
     publish: Arc<parking_lot::RwLock<()>>,
@@ -848,7 +848,7 @@ impl WalStorageAdapter {
         // Recovery (Task 2.14): the newest valid index checkpoint, then the frames after it;
         // a full replay when there is none or it does not fit the log.
         let start = std::time::Instant::now();
-        let index: LockFreeHashMap<Vec<u8>, RecordLoc> = LockFreeHashMap::new();
+        let index = Index::default();
         let outbox = LockFreeHashMap::new();
         let (wal, recovered) = open_and_recover(
             vfs.clone(),

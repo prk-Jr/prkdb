@@ -10,6 +10,7 @@
 //! one or to a full replay. Nothing repairs mid-log corruption automatically.
 
 use super::checkpoint::{self, FullCheckpoint};
+use super::compaction::Index;
 use papaya::HashMap as LockFreeHashMap;
 use prkdb_core::vfs::{OpenMode, Vfs};
 use prkdb_core::wal::batch::{Batch, BatchOp};
@@ -43,7 +44,6 @@ pub struct RecoveryStats {
 }
 
 type Outbox = LockFreeHashMap<String, RecordLoc>;
-type Index = LockFreeHashMap<Vec<u8>, RecordLoc>;
 
 /// Applies one frame to the index: puts insert the frame's location, deletes remove it.
 fn apply_frame(
