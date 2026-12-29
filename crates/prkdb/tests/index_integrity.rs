@@ -434,6 +434,43 @@ impl StorageAdapter for Held {
     }
 }
 
+/// Counting or scanning a prefix walks every key in the database, so a write to a
+/// collection it has just created must not do either.
+#[tokio::test]
+async fn creating_a_collection_does_not_scan_the_database() {
+    struct NoScans(InMemoryAdapter);
+    #[async_trait::async_trait]
+    impl StorageAdapter for NoScans {
+        async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.0.get(key).await
+        }
+        async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+            self.0.put(key, value).await
+        }
+        async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+            self.0.delete(key).await
+        }
+        async fn scan_prefix(&self, _: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+            Err(StorageError::Internal("scanned the database".into()))
+        }
+        async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
+            self.0.submit_batch(ops).await
+        }
+        fn allocation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+            self.0.allocation_lock()
+        }
+    }
+    let db = IndexedStorage::new(Arc::new(NoScans(InMemoryAdapter::new())));
+    db.insert(&member(1, "r", "a@x")).await.unwrap();
+    let err = db.insert(&member(2, "r", "a@x")).await.unwrap_err();
+    assert!(matches!(err, StorageError::UniqueViolation { .. }), "{err}");
+    let mut tx = db.transaction();
+    tx.insert(&Item { id: 1, price: 1.0 }).unwrap();
+    tx.insert(&Item { id: 2, price: 2.0 }).unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(db.query_by::<Item>("price", &2).await.unwrap().len(), 1);
+}
+
 /// The first typed write is cancelled while its ownership marker is queued, and a
 /// name-based write slips in before the marker lands. The retry must see that write.
 #[tokio::test]

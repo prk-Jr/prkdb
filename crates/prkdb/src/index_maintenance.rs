@@ -1340,14 +1340,17 @@ impl CollectionIndex {
     async fn drain(&self) -> Result<(), StorageError> {
         self.check_healthy()?;
         let mut outcomes: SmallVec<[Arc<Submitted>; 1]> = SmallVec::new();
-        for shard in self.keys.iter() {
-            for pending in shard.lock().pending.values_mut() {
-                outcomes.push(
-                    pending
-                        .drained
-                        .get_or_insert_with(|| Arc::new(Submitted::default()))
-                        .clone(),
-                );
+        // Registering a write requires loaded indexes, and the first load sets `fields`.
+        if self.fields.get().is_some() {
+            for shard in self.keys.iter() {
+                for pending in shard.lock().pending.values_mut() {
+                    outcomes.push(
+                        pending
+                            .drained
+                            .get_or_insert_with(|| Arc::new(Submitted::default()))
+                            .clone(),
+                    );
+                }
             }
         }
         for outcome in outcomes {
@@ -1393,7 +1396,7 @@ impl CollectionIndex {
             self.fields
                 .get_or_init(|| defs.iter().map(|d| d.field).collect());
         };
-        if !defs.is_empty() && records.is_empty() && self.fields.get().is_none() {
+        if records.is_empty() && self.fields.get().is_none() {
             let mut meta = self.meta.write();
             if meta.quarantine.is_some() {
                 return;
@@ -1906,6 +1909,25 @@ where
     load_locked(storage, coll, spec, index).await?;
     index.healthy_wait(mark).await??;
     index.set_marked();
+    Ok(())
+}
+
+/// [`adopt`] for a collection the caller has just allocated as typed JSON: its indexes are
+/// empty and need no scan, which would walk every key in the database.
+///
+/// The allocation itself is the mark, so no name-based write was ever admitted, and a
+/// typed write needs the indexes loaded. If they are, another handle got here first and
+/// they are left alone. `write` keeps its scan and this from overlapping.
+pub(crate) async fn adopt_new(
+    index: &CollectionIndex,
+    spec: IndexSpec,
+) -> Result<(), StorageError> {
+    let _write = index.healthy_wait(index.write.lock()).await?;
+    if index.fields.get().is_none() {
+        index.install(spec.defs, Vec::new());
+        index.check_healthy()?;
+        index.set_marked();
+    }
     Ok(())
 }
 

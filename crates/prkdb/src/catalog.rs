@@ -146,9 +146,10 @@ fn registry_for(lock: &AllocationLock) -> Arc<TypeRegistry> {
     registry
 }
 
-struct Allocation {
-    id: CollectionId,
-    created: bool,
+/// A resolved collection id, and whether this call allocated it.
+pub(crate) struct Allocation {
+    pub(crate) id: CollectionId,
+    pub(crate) created: bool,
 }
 
 /// Maps collection names to ids, persisting each allocation in the storage it describes.
@@ -232,6 +233,7 @@ impl Catalog {
             &C::persisted_name(),
         )
         .await
+        .map(|allocation| allocation.id)
     }
 
     /// As [`Self::lookup_for`], refusing a collection whose recorded value encoding is not
@@ -262,6 +264,7 @@ impl Catalog {
         }
         self.resolve_uncached_type(CollectionType::of::<C>(), &C::persisted_name())
             .await
+            .map(|allocation| allocation.id)
     }
 
     /// As [`Self::id_for`], without allocating: `None` if `C` was never written.
@@ -280,9 +283,12 @@ impl Catalog {
         &self,
         ty: CollectionType,
         name: &str,
-    ) -> Result<CollectionId, StorageError> {
+    ) -> Result<Allocation, StorageError> {
         if let Some(id) = self.typed.get(&(ty.id, ty.encoding)) {
-            return Ok(*id);
+            return Ok(Allocation {
+                id: *id,
+                created: false,
+            });
         }
         self.resolve_uncached_type(ty, name).await
     }
@@ -293,7 +299,7 @@ impl Catalog {
         &self,
         ty: CollectionType,
         name: &str,
-    ) -> Result<CollectionId, StorageError> {
+    ) -> Result<Allocation, StorageError> {
         self.claim(ty, name)?;
         let Allocation { id, created } = self.allocate_record(name, ty.name, ty.encoding).await?;
         // Only our own successful publication proves the recorded type.
@@ -302,7 +308,7 @@ impl Catalog {
             self.check_encoding(name, ty.encoding).await?;
         }
         self.typed.insert((ty.id, ty.encoding), id);
-        Ok(id)
+        Ok(Allocation { id, created })
     }
 
     pub(crate) async fn lookup_type(
@@ -695,7 +701,7 @@ mod tests {
             encoding: ValueEncoding::Json,
         };
         let cat = Catalog::new(store.clone(), vec![]);
-        let id = cat.id_for_type(ty, "orders").await.unwrap();
+        let id = cat.id_for_type(ty, "orders").await.unwrap().id;
         let expected = CollectionRecord {
             id,
             type_name: "Store".to_owned(),
@@ -708,7 +714,7 @@ mod tests {
         // Two forward lookups straddle the allocation lock, then one counter read.
         assert_eq!(store.reads.swap(0, Ordering::Relaxed), 3);
         let reopened = Catalog::new(store.clone(), vec![]);
-        assert_eq!(reopened.id_for_type(ty, "orders").await.unwrap(), id);
+        assert_eq!(reopened.id_for_type(ty, "orders").await.unwrap().id, id);
         assert_eq!(
             reopened.recorded("orders").await.unwrap().as_ref(),
             Some(&expected)
@@ -774,7 +780,7 @@ mod tests {
                 .await
                 .unwrap();
             let reopened = Catalog::new(storage.clone(), vec![]);
-            assert_eq!(reopened.id_for_type(ty, name).await.unwrap(), id);
+            assert_eq!(reopened.id_for_type(ty, name).await.unwrap().id, id);
             assert_eq!(warnings.swap(0, Ordering::Relaxed), expected, "{name}");
         }
 
@@ -790,9 +796,9 @@ mod tests {
         assert!(futures::poll!(&mut resolve).is_pending());
         drop(guard);
         let id = allocate.await.unwrap();
-        assert_eq!(resolve.await.unwrap(), id);
+        assert_eq!(resolve.await.unwrap().id, id);
         assert_eq!(warnings.swap(0, Ordering::Relaxed), 1);
-        assert_eq!(waiting.id_for_type(ty, "raced").await.unwrap(), id);
+        assert_eq!(waiting.id_for_type(ty, "raced").await.unwrap().id, id);
         assert_eq!(warnings.load(Ordering::Relaxed), 0);
     }
 

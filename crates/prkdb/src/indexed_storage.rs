@@ -81,7 +81,7 @@
 //! own figures on your machine, which is the only hardware whose numbers describe your
 //! deployment.
 
-use crate::catalog::Catalog;
+use crate::catalog::{Allocation, Catalog, CollectionType};
 use crate::index_maintenance::{
     self as im, encode_query_value, encode_string_prefix, index_values_of, CollectionIndex,
     CollectionWrites, IndexRegistry, IndexSpec, IndexValues, NextRecord, PendingWrite,
@@ -3249,7 +3249,12 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
                     data,
                     index_values,
                 } => {
-                    let coll = self.storage.catalog.id_for_type(ty, &collection).await?;
+                    let Allocation { id: coll, created } =
+                        self.storage.catalog.id_for_type(ty, &collection).await?;
+                    if created {
+                        let index = self.storage.field_indexes.collection(coll, &collection);
+                        im::adopt_new(&index, spec).await?;
+                    }
                     let write = PendingWrite::new(
                         encode_key(&[], coll, &id)?,
                         Some(NextRecord {
@@ -3551,22 +3556,22 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         if let Some(hit) = self.resolved.pin().get(&ty) {
             return Ok(Some(hit.clone()));
         }
-        let coll = if allocate {
-            self.catalog
-                .id_for_encoded::<T>(crate::catalog::ValueEncoding::Json)
-                .await?
+        let json = crate::catalog::ValueEncoding::Json;
+        let Allocation { id: coll, created } = if allocate {
+            let ty = CollectionType::of::<T>().with_encoding(json);
+            self.catalog.id_for_type(ty, &T::persisted_name()).await?
         } else {
-            match self
-                .catalog
-                .lookup_for_encoded::<T>(crate::catalog::ValueEncoding::Json)
-                .await?
-            {
-                Some(coll) => coll,
+            match self.catalog.lookup_for_encoded::<T>(json).await? {
+                Some(id) => Allocation { id, created: false },
                 None => return Ok(None),
             }
         };
         let index = self.field_indexes.collection(coll, &T::persisted_name());
-        self.manage(coll, &index, IndexSpec::of::<T>()).await?;
+        if created {
+            im::adopt_new(&index, IndexSpec::of::<T>()).await?;
+        } else {
+            self.manage(coll, &index, IndexSpec::of::<T>()).await?;
+        }
         self.resolved.pin().insert(ty, (coll, index.clone()));
         Ok(Some((coll, index)))
     }
