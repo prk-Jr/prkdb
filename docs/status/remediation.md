@@ -10,7 +10,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 |---|---|---|---|
 | 0 | Honesty and tracking | gate_passed | 6/6 |
 | 1 | Harness and baseline | gate_passed | 2/2 |
-| 2 | Format v2 and single-node root fixes | in_progress | 0/50 |
+| 2 | Format v2 and single-node root fixes | in_progress | 0/51 |
 | 3 | Semantics | not_started | 0/9 |
 | 4 | Raft | not_started | 0/16 |
 | 5 | Documentation and release | not_started | 0/9 |
@@ -89,6 +89,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | STO-24 | medium | 2 | fixed | The kind-aware migration marker writer advertises the build's final version instead of each completed step's target |
 | STO-27 | medium | 2 | fixed | Snapshot reader accepts a partial key length as a clean end of stream |
 | STO-28 | medium | 2 | fixed | Failed segment replacement leaves the current compaction rewrite on disk |
+| STO-29 | medium | 2 | fixed | Releasing dead WAL segments syncs the directory once per segment |
 | TST-02 | medium | 4 | open | Linearizability workloads use 1 writer, 1 reader, ~25 ops; failed reads dropped |
 | TST-05 | medium | 2 | fixed | No power-loss (unsynced-data) testing; needs the WAL routed through Vfs |
 | TST-06 | medium | 4 | open | No deterministic simulation of the cluster |

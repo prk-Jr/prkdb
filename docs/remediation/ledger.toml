@@ -1356,3 +1356,20 @@ regression_tests = [
     "test:crates/prkdb/tests/compaction_test.rs::failed_replacement_sync_keeps_the_installed_segment",
 ]
 changes = ["e6995f677e1f1ce0629911cba31e2893b28a5990"]
+
+[[finding]]
+id = "STO-29"
+title = "Releasing dead WAL segments syncs the directory once per segment"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["pr-107-ci-52454236549"]
+evidence = ["crates/prkdb-core/src/wal/log.rs:1485"]
+regression_tests = [
+    "test:crates/prkdb-core/tests/wal_compaction.rs::releasing_segments_syncs_the_directory_once_after_the_last_removal",
+    "test:crates/prkdb-core/tests/wal_compaction.rs::every_subset_of_released_segments_is_recovered",
+    "test:crates/prkdb-core/tests/wal_compaction.rs::a_gap_does_not_excuse_an_unreleased_leftover",
+    "test:crates/prkdb/tests/compaction_test.rs::releasing_dead_segments_costs_one_directory_sync",
+]
+changes = ["22b1f37a964c98e168feddce24fec91cc3fbc6eb"]

@@ -110,6 +110,7 @@ Sources: **A** = 2026-09-23 correctness audit (A#n), **R** = 2026-09-07 senior r
 | STO-26 | HIGH | A queued compaction pinned the adapter even when the last handle occupied the only blocking worker. Cancellation during the final write could also force a sync of an abandoned rewrite. Claim the gate on the worker and check cancellation before syncing scratch data. | `wal_adapter.rs:1536`, `compaction.rs:670` at d97c0fc | Reproduced with a saturated pool and a rewrite probe. The cause of shard 48's elapsed time remains unknown. | 2 |
 | STO-27 | MED | The backup snapshot reader silently accepted EOF partway through a key length. Require all four bytes once a new entry starts. Clean EOF between entries remains valid because concurrent deletes can reduce the entry count. | `storage/snapshot.rs:152` at 09ba70e | Reproduced in plain and gzip snapshots. | 2 |
 | STO-28 | MED | Compaction lost track of the current scratch file when replacement failed before rename. Keep it pending until the segment generation changes. If directory sync fails after rename, relocate the installed segment and clean up only the remaining rewrites. | `storage/compaction.rs:772` at fd6afa9 | Injected rename and directory sync failures and checked cleanup, live outbox offsets and reopen. | 2 |
+| STO-29 | MED | Compaction and retention synced the directory after every released segment, competing with the writer and lengthening a shutdown during the release. The durable log start already excludes those segments. Sync once after the last removal, and accept gaps between released segments on recovery. | core `wal/log.rs:1485` at 1baf1cb | Counted 12 syncs for 12 segments, now 1. Reopened every subset of released segments. Effect on the Linux p99 failure unproven. | 2 |
 
 ### 3.2 Keys, indexes, partitioning (KEY)
 
@@ -558,6 +559,7 @@ No unrelated refactoring.
 
 | Rev | Date | Change |
 |---|---|---|
+| 46 | 2026-12-29 | Added STO-29 for the directory sync per released segment. |
 | 45 | 2026-12-29 | PR #107 review added STO-28 for scratch files left by failed segment replacement. |
 | 44 | 2026-12-28 | PR #107 review added RFT-12. A follower requires a successful same-term ReadIndex with a positive index and one `x-prkdb-read-quorum: v1` response header after quorum confirmation. It waits for local application within the same five-second budget. Older leaders omit this header, so follower reads fail until the leader upgrades. This leaves RFT-06 open. |
 | 43 | 2026-12-26 | PR #107 review added STO-27 for partial snapshot key lengths. |
