@@ -382,19 +382,48 @@ fn a_record_is_removed_from_a_full_disk_when_the_log_start_never_moved() {
     vfs.arm(None);
     vfs.1.store(true, Ordering::SeqCst);
     assert_eq!(wal.finish_release().unwrap(), 0);
-    assert_eq!(vfs.steps(), [Step::Forget]);
+    assert_eq!(vfs.steps(), [Step::SyncDir, Step::Forget]);
     assert_released(dir.path(), 1, "full disk");
 }
 
-/// Failing to read the record is not damage: the open fails with the I/O error.
+/// Failing to read the record is not damage: the open fails with the I/O error. Once the
+/// segments it covers are gone nothing needs it, and it is removed unread.
 #[test]
-fn an_unreadable_record_is_an_io_error() {
+fn an_unreadable_record_is_an_io_error_only_while_a_segment_needs_it() {
     let dir = tempfile::tempdir().unwrap();
-    released(dir.path());
+    let (sealed, upto) = released(dir.path());
     let vfs = StepVfs::default();
     vfs.1.store(true, Ordering::SeqCst);
     let result = reopen(&vfs, dir.path());
     assert!(matches!(result, Err(WalError::Io(_))), "{:?}", result.err());
+    drop(result);
+    for seg in &sealed[..DEAD] {
+        std::fs::remove_file(segment(dir.path(), seg)).unwrap();
+    }
+    let (_wal, seen) = reopen(&vfs, dir.path()).unwrap();
+    assert_eq!(seen, (upto..=u64::from(RECORDS)).collect::<Vec<_>>());
+    assert_released(dir.path(), upto, "unread");
+}
+
+/// Putting the current log start back can fail at its directory sync too. LOG_STATE then
+/// names the right log start, but the disk may not, so the next attempt syncs the
+/// directory before the record goes.
+#[test]
+fn a_record_waits_for_a_directory_sync_after_the_log_start_was_put_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = StepVfs::default();
+    let (wal, sealed) = filled(dir.path(), &vfs);
+    let upto = wal.record_release(&sealed[..DEAD]).unwrap();
+    vfs.arm(Some(2)); // SyncState, RenameState, then the directory sync.
+    assert!(wal.set_log_start(upto).is_err());
+    vfs.arm(Some(2));
+    assert!(wal.finish_release().is_err());
+    assert!(record(dir.path(), upto).exists());
+    assert_eq!(LogState::read(&StdVfs, dir.path()).unwrap().log_start, 1);
+    vfs.arm(None);
+    assert_eq!(wal.finish_release().unwrap(), 0);
+    assert_eq!(vfs.steps(), [Step::SyncDir, Step::Forget]);
+    assert_released(dir.path(), 1, "put back");
 }
 
 /// LOG_STATE's rename succeeded but its sync did not, so the disk may name either log

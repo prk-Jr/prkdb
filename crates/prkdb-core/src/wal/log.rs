@@ -155,9 +155,12 @@ fn remove_leftovers_before(
         .take_while(|first| **first < state.log_start)
         .count();
     let released = match release::read(vfs, dir, state.log_start) {
-        Err(e @ WalError::Io(_)) => return Err(e),
+        Err(e @ WalError::Io(_)) if leftovers > 0 => return Err(e),
         read => read,
     };
+    if let (0, Err(error)) = (leftovers, &released) {
+        tracing::warn!(%error, "removing a release record that cannot be read; no segment needs it");
+    }
     for i in 0..leftovers {
         let first = segment_lsns[i];
         let path = dir.join(segment_file_name(first));
@@ -1565,9 +1568,12 @@ impl Wal {
             let log = state.log;
             // If an update of LOG_STATE failed after its rename, the file names the log
             // start this record proves. Put the current one back first. If it failed
-            // before, nothing needs writing, which a full disk would not allow.
+            // before, nothing needs writing, which a full disk would not allow. An
+            // earlier attempt may have put it back without syncing the directory.
             if LogState::read(vfs, dir)? != log {
                 self.update_log_state(&mut state, log)?;
+            } else {
+                vfs.sync_dir(dir)?;
             }
         } else if removed == 0 {
             // An earlier attempt may have unlinked the segments and failed to sync.
