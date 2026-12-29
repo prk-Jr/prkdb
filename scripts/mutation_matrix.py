@@ -53,9 +53,18 @@ SHUTDOWN = ("prkdb::compaction_test "
 ANSI = re.compile(r"\x1b\[[0-9;]*[mK]")
 FAILURE = re.compile(r"^\s*FAIL\s+\[[^]]+\]\s+(?:\([^)]*\)\s+)?(.+)$")
 DROP_TIME = re.compile(r"^\s*drop during a background run returned in (\d+(?:\.\d+)?)(ms|s),")
+RENAME = "prkdb::compaction_test a_stop_during_the_renames_keeps_the_renamed_prefix"
+WRITERS = "prkdb::compaction_test compaction_does_not_stall_writers"
+PANIC = re.compile(r"panicked at (?:.*/)?compaction_test\.rs:\d+:\d+:$")
+DURATION = re.compile(r"(\d+(?:\.\d+)?)(ms|s)")
+P99 = re.compile(r"(?:Durable|Fast): p99 put latency went from \S+ to \S+ while compacting")
 
 
-def shutdown_only_catches(root):
+def missed_deadline(duration):
+    return float(duration[1]) >= (200 if duration[2] == "ms" else 0.2)
+
+
+def timing_only_catches(root):
     """Report ambiguous catches without changing cargo-mutants' evidence."""
     report = json.loads((root / "outcomes.json").read_text())
     caught = [o for o in report["outcomes"] if o["summary"] == "CaughtMutant"]
@@ -67,7 +76,8 @@ def shutdown_only_catches(root):
         if path.parent != (root.resolve() / "log"):
             raise ValueError("Unexpected mutation log path")
         failures = set()
-        late = False
+        late = set()
+        after_panic = False
         with path.open(encoding="utf-8", errors="replace") as log:
             for line in log:
                 line = ANSI.sub("", line).strip()
@@ -75,11 +85,19 @@ def shutdown_only_catches(root):
                     # Nextest repeats failed tests in the final summary.
                     failures.add(failure[1])
                 if elapsed := DROP_TIME.match(line):
-                    late |= float(elapsed[1]) >= (200 if elapsed[2] == "ms" else 0.2)
+                    if missed_deadline(elapsed):
+                        late.add(SHUTDOWN)
+                # The rename test also prints a trace before checking correctness.
+                # Only the deadline assertion panics with a bare duration.
+                if after_panic and (elapsed := DURATION.fullmatch(line)) and missed_deadline(elapsed):
+                    late.add(RENAME)
+                after_panic = bool(PANIC.search(line))
+                if P99.fullmatch(line):
+                    late.add(WRITERS)
         if not failures:
             raise ValueError(f"No nextest failure found in {path.name}")
-        if late and failures == {SHUTDOWN}:
-            flagged.append(outcome["scenario"]["Mutant"]["name"])
+        if len(failures) == 1 and failures <= late:
+            flagged.append((outcome["scenario"]["Mutant"]["name"], failures.pop()))
     return flagged
 
 
@@ -101,9 +119,10 @@ def main():
         status = subprocess.call(args + ["--shard", f"{shard}/{total}"])
         if status or not rows:
             return status
-        flagged = shutdown_only_catches(Path("mutants.out"))
-        for name in flagged:
-            print(f"Shutdown-only catch needs review: {name}", file=sys.stderr)
+        flagged = timing_only_catches(Path("mutants.out"))
+        for name, test in flagged:
+            reason = "Shutdown" if test == SHUTDOWN else "Compaction timing"
+            print(f"{reason}-only catch needs review: {name} ({test})", file=sys.stderr)
         return 1 if flagged else 0
 
 
