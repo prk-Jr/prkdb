@@ -43,7 +43,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | KEY-20 | high | 2 | fixed | A batch failing part way on sled, SQLite or segmented storage leaves partial unique ownership |
 | KEY-21 | high | 2 | fixed | A runtime dropped during an indexed write strands its unique claims |
 | KEY-22 | high | 2 | fixed | Integers over 64 bits nested in compound index values are ordered and compared as floats |
-| KEY-23 | high | 2 | open | A raw key written before a reopen joins the collection that is later allocated the id it looks like |
+| KEY-23 | high | 2 | fixed | A raw key joins the collection that is later allocated the id it looks like |
 | REL-01 | high | 5 | open | prkdb-client path dep has no version; dry-run failures suppressed; validate_all.sh reports success on failure |
 | RFT-05 | high | 4 | open | Commit waiters keyed by index only; not failed on step-down, so a deposed leader's client can see another leader's entry |
 | RFT-06 | high | 4 | open | ReadIndex heartbeat sends prev_log_index:0 with leader_commit; no no-op on election lets a linearizable read miss an acked write |
