@@ -34,7 +34,7 @@ The refusal comes before anything is written, claimed or announced. It applies t
 
 ## No write goes around the indexes
 
-A collection belongs to `IndexedStorage` from its first write there. A first write that the backend cannot take (too large, or a batch it cannot apply atomically) does not count. One refused for another reason, such as a duplicate value, does. From then on every other write path refuses it with an error naming the API and the collection, before changing anything. Reads keep working.
+A collection belongs to `IndexedStorage` from its first write there. An insert, batch or transaction that the backend cannot take (too large, or several records it cannot apply atomically) does not count. Anything else does, even if it ends up writing nothing: a write refused for a duplicate value, and `update`, `update_where` and `upsert_timestamped`, which must take the collection before they can read and change its records. From then on every other write path refuses it with an error naming the API and the collection, before changing anything. Reads keep working.
 
 | Path | Refused for an `IndexedStorage` collection |
 | --- | --- |
@@ -64,7 +64,7 @@ This holds at any depth: in tuples, lists, maps and structs as well as plain fie
 
 ## Interrupted writes
 
-A write keeps its unique values claimed until it is known whether it landed. If its runtime shuts down first, the claim is settled in the background with a storage barrier. If that fails, `IndexedStorage` refuses the collection until the database is reopened; the claim is never released early. The same happens if no handle of the storage is left to settle it.
+A write keeps its unique values claimed until it is known whether it landed. If its runtime shuts down first, the claim is settled in the background with a storage barrier. If that fails, `IndexedStorage` refuses the collection until the database is reopened; the claim is never released early. The same happens if the last handle that uses the collection's indexes goes away before the write is settled.
 
 The other write paths follow the same rule for a collection `IndexedStorage` does not manage yet: it cannot take the collection until their unfinished writes are settled. If one cannot be settled, those paths keep working and only `IndexedStorage` is refused until a reopen.
 

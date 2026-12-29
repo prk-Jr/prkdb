@@ -1453,8 +1453,9 @@ regression_tests = [
     "test:crates/prkdb/src/index_maintenance.rs::a_write_dropped_with_the_last_handle_quarantines_instead_of_settling",
     "test:crates/prkdb-storage-sql/src/lib.rs::no_abandoned_single_write_lands_after_the_barrier",
     "test:crates/prkdb-storage-segmented/src/lib.rs::a_write_completes_although_its_caller_is_cancelled",
+    "test:crates/prkdb-storage-segmented/src/lib.rs::a_cancelled_write_stops_when_the_adapter_is_dropped",
 ]
-changes = ["0aa5e5324b2afa50600ddc692f63401913bff05e", "c74beadd94e7413006e08adf2e820951139cf843", "a43892393c9676601ac53d560e825bd5a0aefc87", "6c3a6546ba123d1ee82b3ca144702d197e7c74cb"]
+changes = ["0aa5e5324b2afa50600ddc692f63401913bff05e", "c74beadd94e7413006e08adf2e820951139cf843", "a43892393c9676601ac53d560e825bd5a0aefc87", "6c3a6546ba123d1ee82b3ca144702d197e7c74cb", "1173f8a9eedfce946f5a7fd94e1409c415b74bd9"]
 
 [[finding]]
 id = "KEY-22"
