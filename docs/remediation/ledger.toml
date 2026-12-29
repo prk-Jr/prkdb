@@ -1308,6 +1308,30 @@ regression_tests = ["test:crates/prkdb/tests/index_integrity.rs::floats_round_tr
 changes = ["7beb1433fbe4c12004e71932a76ae38c1b4c6e70"]
 
 [[finding]]
+id = "KEY-17"
+title = "An abandoned collection allocation that lands late gives one name two ids"
+area = "keys"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["key-02-successor-review"]
+evidence = ["crates/prkdb/src/catalog.rs:419"]
+regression_tests = ["test:crates/prkdb/src/catalog.rs::an_abandoned_allocation_that_lands_keeps_the_name"]
+changes = ["dbc090bac13f44775429f7684ef14228cec17b8c"]
+
+[[finding]]
+id = "KEY-18"
+title = "CollectionHandle deletes bypass the indexes of an IndexedStorage collection"
+area = "keys"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["key-02-successor-review"]
+evidence = ["crates/prkdb/src/collection_handle.rs:607"]
+regression_tests = ["test:crates/prkdb/tests/key_codec.rs::collection_handle_cannot_write_an_indexed_storage_collection"]
+changes = ["90a27f8c598ceba610189200cd833902dab96625"]
+
+[[finding]]
 id = "STO-26"
 title = "Last WAL drop can wait for queued compaction and sync abandoned scratch data"
 area = "storage"

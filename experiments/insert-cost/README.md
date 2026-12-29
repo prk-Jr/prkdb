@@ -28,6 +28,25 @@ nine fresh processes. The record has the gate's shape: an id, one indexed string
 Two ideas were measured and dropped: boxing the first-use path (3,000 worse on a first
 insert) and skipping the shard scan in `drain` before the first load (no change).
 
+## x86-64 changed the conclusion
+
+The table above suggested the successor was cheaper than `1baf1cb` on a first insert. A
+Callgrind run of the gate's own benchmark in an amd64 container (another session's, one
+run per version, still not the gate) showed the opposite:
+
+| Version | `bench_indexed_insert_one_measured` |
+|---|---:|
+| `1baf1cb` | 102,863 |
+| `1baf1cb` + serializer | 82,239 |
+| `0bb4d08` (last column above) | 106,226 |
+| `b448c55` | 106,687 |
+| `2ae8157` | **76,870** |
+
+Its call stacks, which arm64 Callgrind does not give, showed what was left: counting the
+new collection's keys by walking the whole database, walking the empty shards twice, and
+dividing out decimal digits. `2ae8157` does none of these. The `drain` idea listed as
+dropped above failed only because that version still walked the shards.
+
 ## Two mistakes in earlier runs
 
 - Collection used to continue after the insert returned, so checks and teardown were

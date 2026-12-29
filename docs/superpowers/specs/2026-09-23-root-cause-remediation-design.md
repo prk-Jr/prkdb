@@ -124,6 +124,8 @@ Sources: **A** = 2026-09-23 correctness audit (A#n), **R** = 2026-09-07 senior r
 | KEY-14 | HIGH | Ordinary inserts bypassed the ordered tree used for ranges, prefixes and pages. Text search and reopen also read different maps. Use one ordered index per collection and omit the closing JSON quote for prefix matching. KEY-02 remains separate. | `indexed_storage.rs:4211,4323,4367,5377,5640,6946` at a728802 | Reproduced on five read paths | 2 |
 | KEY-15 | MED | Dropping the auto-sync owner closed the channel. The worker ignored closure and retained the indexes. Exit on explicit stop or sender drop. | `indexed_storage.rs:3893` at a728802 | Reproduced with a weak reference | 2 |
 | KEY-16 | HIGH | `serde_json` without `float_roundtrip` parses some decimals one ULP off, so a stored `f64` changed on its first read. Enable the feature for the workspace. | `Cargo.toml:39` at 1baf1cb | Reproduced with random floats | 2 |
+| KEY-17 | HIGH | A collection allocation cancelled with its entry queued still lands. The next allocation of the name could miss it and assign a second id, stranding acknowledged records. Look again after the counter is written. | `catalog.rs:419` at 2ae8157 | Reproduced with an ordered queue | 2 |
+| KEY-18 | MED | `CollectionHandle` deletes skipped the encoding check that puts make, removing records of an `IndexedStorage` collection without their index entries. Refuse them. | `collection_handle.rs:607` at 2ae8157 | Reproduced | 2 |
 
 ### 3.3 Events, outbox, consumers (EVT)
 
@@ -559,7 +561,7 @@ No unrelated refactoring.
 
 | Rev | Date | Change |
 |---|---|---|
-| 46 | 2026-12-29 | Review of the KEY-02 candidate added KEY-16 for inexact float reads. KEY-02 stays open until its performance is qualified. |
+| 46 | 2026-12-29 | Reviews of the KEY-02 candidate added KEY-16 for inexact float reads, KEY-17 for late-landing allocations and KEY-18 for unchecked deletes. KEY-02 stays open until its performance is qualified. |
 | 45 | 2026-12-29 | PR #107 review added STO-28 for scratch files left by failed segment replacement. |
 | 44 | 2026-12-28 | PR #107 review added RFT-12. A follower requires a successful same-term ReadIndex with a positive index and one `x-prkdb-read-quorum: v1` response header after quorum confirmation. It waits for local application within the same five-second budget. Older leaders omit this header, so follower reads fail until the leader upgrades. This leaves RFT-06 open. |
 | 43 | 2026-12-26 | PR #107 review added STO-27 for partial snapshot key lengths. |
