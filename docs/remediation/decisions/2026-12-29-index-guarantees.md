@@ -34,7 +34,7 @@ The refusal comes before anything is written, claimed or announced. It applies t
 
 ## No write goes around the indexes
 
-A collection belongs to `IndexedStorage` from its first write there. An insert, batch or transaction that the backend cannot take (too large, or several records it cannot apply atomically) does not count. Anything else does, even if it ends up writing nothing: a write refused for a duplicate value, and `update`, `update_where` and `upsert_timestamped`, which must take the collection before they can read and change its records. From then on every other write path refuses it with an error naming the API and the collection, before changing anything. Reads keep working.
+A collection belongs to `IndexedStorage` from its first write there. An insert, batch or transaction that the backend cannot take (too large, or several records it cannot apply atomically) does not count. Nor does a record that cannot be serialized or indexed. Any other write does, even if it ends up writing nothing: one refused for a duplicate value, `upsert_timestamped`, and, if the collection exists, `update` and `update_where`, which must take the collection before they can read and change its records. From then on every other write path refuses it with an error naming the API and the collection, before changing anything. Reads keep working.
 
 | Path | Refused for an `IndexedStorage` collection |
 | --- | --- |
@@ -45,7 +45,7 @@ A collection belongs to `IndexedStorage` from its first write there. An insert, 
 | `CollectionPartitionedAdapter` writes by collection name | yes |
 | `Catalog::id_for_name` | yes: it hands out an id to write under |
 
-A raw key shaped like a record of a collection id that nobody has is accepted, since it may be any binary key, and that id is then never given to a collection while the storage is open. One gap is open, KEY-23: after a reopen the id can be allocated, and the key then joins the collection without index entries. Two paths stay unguarded on purpose:
+A raw key shaped like a record of a collection id that nobody has is accepted, since it may be any binary key, and that id is then never given to a collection while the storage is open. (This needs an adapter with an `allocation_lock`, and covers the keys `IndexedStorage` can use, those without a namespace.) Each such id takes a map entry in memory until the storage closes, so very many random binary keys that start with a zero byte cost memory. One gap is open, KEY-23: after a reopen the id can be allocated, and the key then joins the collection without index entries. Two paths stay unguarded on purpose:
 
 - **`StorageAdapter` calls (`db.storage()`).** They are the layer underneath, which backup restore and `IndexedStorage` itself use. After writing records there, open a new handle so that its indexes are rebuilt.
 - **Multi-raft databases.** Their partitions are not under `IndexedStorage`. The collection catalog there is KEY-05 (Phase 4).
