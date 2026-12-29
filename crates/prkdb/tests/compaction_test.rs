@@ -824,9 +824,11 @@ async fn dropping_the_adapter_stops_a_background_run_and_frees_the_directory() {
         assert!(Instant::now() < deadline, "no background run started");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let kernel_before = close_trace::kernel_io();
     let started = Instant::now();
     drop(db);
     let returned = Instant::now();
+    let kernel_after = close_trace::kernel_io();
     let dropped_in = returned.duration_since(started);
     let reopened = WalStorageAdapter::new_with_config(config());
     let spans = trace.report(started);
@@ -834,6 +836,8 @@ async fn dropping_the_adapter_stops_a_background_run_and_frees_the_directory() {
     let timeline = trace.timeline(started, returned);
     #[cfg(feature = "chaos")]
     println!("Shutdown timeline {timeline:?}");
+    println!("Kernel I/O before drop: {kernel_before}");
+    println!("Kernel I/O after drop: {kernel_after}");
     println!("drop during a background run returned in {dropped_in:?}, I/O (operation, offset, duration, success) {spans:?}");
     assert!(dropped_in < Duration::from_millis(200), "{dropped_in:?}");
     // The clean-close marker must follow the active segment sync. The

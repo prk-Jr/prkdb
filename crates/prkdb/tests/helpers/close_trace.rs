@@ -33,6 +33,49 @@ struct Span {
     ok: bool,
 }
 
+/// The kernel's view of pending and competing I/O, for telling a slow barrier in
+/// this process apart from a device busy with someone else's writes. Diagnostic
+/// only: take it outside the timed interval. Unavailable sources are named, so
+/// an absent reading cannot be mistaken for an idle device.
+pub fn kernel_io() -> String {
+    let read = |path: &str, keep: &dyn Fn(&str) -> bool| match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let kept: Vec<_> = text
+                .lines()
+                .filter(|line| keep(line))
+                .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect();
+            format!("{path}: {}", kept.join("; "))
+        }
+        Err(error) => format!("{path}: unavailable ({:?})", error.kind()),
+    };
+    [
+        read("/proc/meminfo", &|l| {
+            l.starts_with("Dirty:") || l.starts_with("Writeback:")
+        }),
+        read("/proc/pressure/io", &|_| true),
+        read("/proc/pressure/cpu", &|_| true),
+        read("/proc/diskstats", &|l| {
+            // Skip devices that never completed a write (field 8).
+            l.split_whitespace().nth(7).is_some_and(|n| n != "0")
+        }),
+    ]
+    .join(" | ")
+}
+
+#[test]
+fn kernel_io_names_every_source_whether_or_not_it_can_be_read() {
+    let state = kernel_io();
+    for source in ["meminfo", "pressure/io", "pressure/cpu", "diskstats"] {
+        assert!(state.contains(&format!("/proc/{source}: ")), "{state}");
+    }
+    #[cfg(target_os = "linux")]
+    assert!(
+        state.contains("Dirty: ") && state.contains("Writeback: "),
+        "{state}"
+    );
+}
+
 pub struct HookRelease(pub Arc<std::sync::OnceLock<Instant>>);
 
 impl Drop for HookRelease {
