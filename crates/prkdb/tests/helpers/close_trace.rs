@@ -8,7 +8,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Default)]
-pub struct CloseTrace(Arc<Mutex<Vec<Span>>>);
+pub struct CloseTrace(Arc<Mutex<Vec<Span>>>, Arc<Mutex<Option<ReplacementFault>>>);
+
+#[derive(Clone, Copy)]
+pub enum ReplacementFault {
+    Rename,
+    AfterRename,
+    SyncPending,
+}
+
+impl CloseTrace {
+    pub fn fail_next_replacement(&self, fault: ReplacementFault) {
+        *self.1.lock().unwrap() = Some(fault);
+    }
+}
 
 struct Span {
     #[cfg(feature = "chaos")]
@@ -206,6 +219,21 @@ impl Vfs for CloseTrace {
         Ok(self.wrap(p, StdVfs.create(p)?))
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if from.extension().is_some_and(|ext| ext == "compact") {
+            let mut fault = self.1.lock().unwrap();
+            match *fault {
+                Some(ReplacementFault::Rename) => {
+                    *fault = None;
+                    return Err(io::Error::other("injected segment rename failure"));
+                }
+                Some(ReplacementFault::AfterRename) => {
+                    StdVfs.rename(from, to)?;
+                    *fault = Some(ReplacementFault::SyncPending);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         if to.ends_with(LOG_STATE_FILE) {
             self.record("state rename", || StdVfs.rename(from, to))
         } else {
@@ -229,6 +257,13 @@ impl Vfs for CloseTrace {
         StdVfs.exists(p)
     }
     fn sync_dir(&self, p: &Path) -> io::Result<()> {
+        {
+            let mut fault = self.1.lock().unwrap();
+            if matches!(*fault, Some(ReplacementFault::SyncPending)) {
+                *fault = None;
+                return Err(io::Error::other("injected segment sync failure"));
+            }
+        }
         self.record("directory sync", || StdVfs.sync_dir(p))
     }
     fn lock_exclusive(&self, p: &Path) -> io::Result<Box<dyn LockGuard>> {

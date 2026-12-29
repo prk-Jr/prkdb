@@ -767,20 +767,22 @@ pub(crate) fn run(
                 return stopped(report, &lengths);
             }
             let seg = &sealed[i];
-            let relocations = plan.relocations;
             let generation = ctx.wal.segment_generation(seg.first_lsn);
             if let Err(e) = ctx.wal.replace_segment(seg.first_lsn, &path) {
-                pending.rewrites = rest.collect();
-                // Swapped despite the error (a failed directory sync after the rename):
-                // move the index anyway, so reads never depend on the replaced file.
                 if ctx.wal.segment_generation(seg.first_lsn) != generation {
-                    relocate(ctx, relocations);
+                    // The rename succeeded but its directory sync failed. Keep the
+                    // installed prefix readable and clean only the remaining rewrites.
+                    pending.rewrites = rest.collect();
+                    relocate(ctx, plan.relocations);
                     ctx.wal.release_replaced(seg.first_lsn);
+                } else {
+                    // No swap. This rewrite still owns its scratch path.
+                    pending.rewrites = std::iter::once((i, plan, path)).chain(rest).collect();
                 }
                 return Err(wal_storage_err(e));
             }
             let start = Instant::now();
-            relocate(ctx, relocations);
+            relocate(ctx, plan.relocations);
             let held = start.elapsed();
             ctx.wal.release_replaced(seg.first_lsn);
             report.longest_index_update = report.longest_index_update.max(held);

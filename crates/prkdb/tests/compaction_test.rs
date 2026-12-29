@@ -1356,3 +1356,93 @@ async fn parked_rewrite_allows_a_durable_put_and_preserves_it_on_reopen() {
     let db = WalStorageAdapter::new(config()).unwrap();
     assert_eq!(db.get(&[1]).await.unwrap().as_deref(), Some(&b"new"[..]));
 }
+
+async fn check_failed_replacement(
+    fault: close_trace::ReplacementFault,
+    reason: &str,
+    renamed: usize,
+) {
+    use prkdb::storage::compaction::CompactionStep;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = || compaction_cfg(dir.path(), 4096);
+    let trace = Arc::new(close_trace::CloseTrace::default());
+    let db = WalStorageAdapter::open_with_vfs(
+        prkdb::storage::config::StorageConfig {
+            wal: cfg(),
+            ..Default::default()
+        },
+        trace.clone(),
+    )
+    .unwrap();
+    // The first rewrite elides a dead frame before a live outbox entry.
+    // Reading the outbox bypasses the key cache and requires correct relocation.
+    db.put(&[0], &[0; 512]).await.unwrap();
+    db.put_with_outbox(b"stable", b"value", "kept", b"payload")
+        .await
+        .unwrap();
+    let outbox = vec![("kept".to_string(), b"payload".to_vec())];
+    for i in 0..96u8 {
+        db.put(&[i % 8], &[i; 256]).await.unwrap();
+    }
+    db.flush().await.unwrap();
+    let expected = contents(&db).await;
+    let written = Arc::new(AtomicUsize::new(0));
+    let counter = written.clone();
+    trace.fail_next_replacement(fault);
+    let started = std::time::Instant::now();
+    let err = db
+        .compact_with_hook(move |step| {
+            if matches!(step, CompactionStep::CompactFileWritten { .. }) {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(reason), "{err}");
+    let count = written.load(Ordering::Relaxed);
+    assert!(count > 1);
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "compact"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "unremoved scratch files: {leftovers:?}"
+    );
+    let removals: Vec<_> = trace
+        .report(started)
+        .into_iter()
+        .filter(|s| s.0 == "scratch removal")
+        .collect();
+    assert_eq!(removals.len(), count - renamed);
+    assert!(removals.iter().all(|s| s.3));
+    assert_eq!(contents(&db).await, expected);
+    assert_eq!(db.outbox_list().await.unwrap(), outbox);
+    drop(db);
+    let db = WalStorageAdapter::new(cfg()).unwrap();
+    assert_eq!(contents(&db).await, expected);
+    assert_eq!(db.outbox_list().await.unwrap(), outbox);
+}
+
+#[tokio::test]
+async fn failed_replacement_cleans_current_and_remaining_scratch_files() {
+    check_failed_replacement(
+        close_trace::ReplacementFault::Rename,
+        "injected segment rename failure",
+        0,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn failed_replacement_sync_keeps_the_installed_segment() {
+    check_failed_replacement(
+        close_trace::ReplacementFault::AfterRename,
+        "injected segment sync failure",
+        1,
+    )
+    .await;
+}
