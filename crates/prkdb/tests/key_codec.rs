@@ -561,6 +561,74 @@ mod by_name_and_by_type {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn ownership_survives_reopen_before_any_index_access() {
+        for name_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = WalConfig {
+                log_dir: dir.path().to_owned(),
+                ..WalConfig::test_config()
+            };
+            let marker = b"\0\0\0\0\0catalog/indexed/people";
+            {
+                let wal = Arc::new(WalStorageAdapter::new(config.clone()).unwrap());
+                let db = prkdb::PrkDb::builder()
+                    .with_storage(Shared(wal.clone()))
+                    .build()
+                    .unwrap();
+                if name_first {
+                    db.put_collection_record("people", "1", br#"{"id":"1","name":"Ada"}"#)
+                        .await
+                        .unwrap();
+                    assert_eq!(wal.get(marker).await.unwrap(), None);
+                }
+                let typed = IndexedStorage::new(wal.clone());
+                typed
+                    .insert(&Person {
+                        id: "2".into(),
+                        name: "Grace".into(),
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(wal.get(marker).await.unwrap(), name_first.then(Vec::new));
+                assert!(db
+                    .delete_collection_record("people", "2")
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("managed by IndexedStorage"));
+                wal.flush().await.unwrap();
+            }
+            let wal = Arc::new(WalStorageAdapter::open_async(config).await.unwrap());
+            let db = prkdb::PrkDb::builder()
+                .with_storage(Shared(wal.clone()))
+                .build()
+                .unwrap();
+            let before = wal.max_offset();
+            for error in [
+                db.put_collection_record("people", "2", br#"{"id":"2","name":"wrong"}"#)
+                    .await
+                    .unwrap_err(),
+                db.delete_collection_record("people", "2")
+                    .await
+                    .unwrap_err(),
+            ] {
+                assert!(
+                    error.to_string().contains("managed by IndexedStorage"),
+                    "{error}"
+                );
+            }
+            assert_eq!(wal.max_offset(), before);
+            assert_eq!(
+                db.get_collection_record("people", "2")
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                br#"{"id":"2","name":"Grace"}"#
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_record_written_by_name_is_read_by_type_and_vice_versa() {
         let dir = tempfile::tempdir().unwrap();
         let wal = Arc::new(
@@ -632,10 +700,43 @@ mod by_name_and_by_type {
         );
         assert!(super::fetch_segment_bytes(db.clone(), "people").await > 0);
 
-        // Deleting by name removes the typed record.
-        db.delete_collection_record("people", "1").await.unwrap();
+        // Once IndexedStorage has written the collection it manages its indexes and
+        // unique constraints, so the name API may read it but not write it (KEY-02).
+        let err = db
+            .delete_collection_record("people", "1")
+            .await
+            .expect_err("IndexedStorage-managed");
+        assert!(
+            err.to_string().contains("managed by IndexedStorage"),
+            "{err}"
+        );
+        let err = db
+            .put_collection_record("people", "3", br#"{"id":"3","name":"Lin"}"#)
+            .await
+            .expect_err("IndexedStorage-managed");
+        assert!(
+            err.to_string().contains("managed by IndexedStorage"),
+            "{err}"
+        );
         assert!(typed
             .get::<Person>(&"1".to_string())
+            .await
+            .unwrap()
+            .is_some());
+        assert!(db
+            .get_collection_record("people", "3")
+            .await
+            .unwrap()
+            .is_none());
+        typed
+            .delete(&Person {
+                id: "1".into(),
+                name: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(db
+            .get_collection_record("people", "1")
             .await
             .unwrap()
             .is_none());
@@ -1344,4 +1445,185 @@ fn id_hints_distinguish_an_empty_string_from_missing_or_trailing_bytes() {
     assert_eq!(decode_id_hint(&empty).as_deref(), Some(""));
     assert_eq!(decode_id_hint(&[]), None);
     assert_eq!(decode_id_hint(&[0, 1]), None);
+}
+
+// ── KEY-06: one value encoding per collection ───────────────────────────────
+
+mod one_encoding_per_collection {
+    use prkdb::indexed_storage::IndexedStorage;
+    use prkdb::storage::WalStorageAdapter;
+    use prkdb_core::wal::WalConfig;
+    use prkdb_types::error::StorageError;
+    use prkdb_types::storage::StorageAdapter;
+    use std::sync::Arc;
+
+    /// One WAL shared by a `PrkDb` (whose `CollectionHandle` writes bincode) and an
+    /// `IndexedStorage` (JSON).
+    struct Shared(Arc<WalStorageAdapter>);
+
+    #[async_trait::async_trait]
+    impl StorageAdapter for Shared {
+        async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.0.get(key).await
+        }
+        async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+            self.0.put(key, value).await
+        }
+        async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+            self.0.delete(key).await
+        }
+        async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+            self.0.scan_prefix(p).await
+        }
+        async fn count_prefix(&self, p: &[u8]) -> Result<usize, StorageError> {
+            self.0.count_prefix(p).await
+        }
+        fn allocation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+            self.0.allocation_lock()
+        }
+        async fn flush(&self) -> Result<(), StorageError> {
+            self.0.flush().await
+        }
+        async fn event_append(
+            &self,
+            stream: &str,
+            payload: &[u8],
+        ) -> Result<prkdb_types::event::EventSeq, StorageError> {
+            self.0.event_append(stream, payload).await
+        }
+        async fn put_with_event(
+            &self,
+            key: &[u8],
+            value: &[u8],
+            stream: &str,
+            payload: &[u8],
+        ) -> Result<prkdb_types::event::EventSeq, StorageError> {
+            self.0.put_with_event(key, value, stream, payload).await
+        }
+        async fn delete_with_event(
+            &self,
+            key: &[u8],
+            stream: &str,
+            payload: &[u8],
+        ) -> Result<prkdb_types::event::EventSeq, StorageError> {
+            self.0.delete_with_event(key, stream, payload).await
+        }
+        async fn outbox_save(&self, id: &str, payload: &[u8]) -> Result<(), StorageError> {
+            self.0.outbox_save(id, payload).await
+        }
+        async fn outbox_list(&self) -> Result<Vec<(String, Vec<u8>)>, StorageError> {
+            self.0.outbox_list().await
+        }
+        async fn outbox_remove(&self, id: &str) -> Result<(), StorageError> {
+            self.0.outbox_remove(id).await
+        }
+        async fn put_with_outbox(
+            &self,
+            key: &[u8],
+            value: &[u8],
+            id: &str,
+            payload: &[u8],
+        ) -> Result<(), StorageError> {
+            self.0.put_with_outbox(key, value, id, payload).await
+        }
+        async fn delete_with_outbox(
+            &self,
+            key: &[u8],
+            id: &str,
+            payload: &[u8],
+        ) -> Result<(), StorageError> {
+            self.0.delete_with_outbox(key, id, payload).await
+        }
+    }
+
+    #[derive(
+        prkdb_macros::Collection, serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq,
+    )]
+    #[collection(name = "enc_item")]
+    struct Item {
+        #[id]
+        id: u64,
+        #[index]
+        tag: String,
+    }
+
+    fn item(id: u64) -> Item {
+        Item {
+            id,
+            tag: "t".into(),
+        }
+    }
+
+    fn wal(dir: &std::path::Path) -> WalConfig {
+        WalConfig {
+            log_dir: dir.to_path_buf(),
+            ..WalConfig::test_config()
+        }
+    }
+
+    fn apis(adapter: Arc<WalStorageAdapter>) -> (prkdb::PrkDb, IndexedStorage<Shared>) {
+        let db = prkdb::PrkDb::builder()
+            .with_storage(Shared(adapter.clone()))
+            .build()
+            .unwrap();
+        (db, IndexedStorage::new(Arc::new(Shared(adapter))))
+    }
+
+    fn refused(err: impl std::fmt::Display) {
+        let text = err.to_string();
+        assert!(
+            text.contains("enc_item") && text.contains("bincode") && text.contains("JSON"),
+            "{text}"
+        );
+    }
+
+    /// A collection `CollectionHandle` allocated (bincode) refuses `IndexedStorage` (JSON)
+    /// writes, on the first write and with the type's id cached, and after a reopen.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn indexed_storage_cannot_write_a_collection_handle_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let (db, indexed) = apis(Arc::new(WalStorageAdapter::new(wal(dir.path())).unwrap()));
+            db.collection::<Item>().put(item(1)).await.unwrap();
+            refused(indexed.insert(&item(2)).await.unwrap_err());
+            refused(indexed.insert(&item(2)).await.unwrap_err());
+            refused(indexed.delete(&item(1)).await.unwrap_err());
+            db.collection::<Item>().put(item(3)).await.unwrap();
+            db.storage().flush().await.unwrap();
+        }
+        let adapter = Arc::new(
+            WalStorageAdapter::open_async(wal(dir.path()))
+                .await
+                .unwrap(),
+        );
+        let (db, indexed) = apis(adapter);
+        refused(indexed.insert(&item(4)).await.unwrap_err());
+        assert_eq!(
+            db.collection::<Item>().get(&3).await.unwrap(),
+            Some(item(3))
+        );
+    }
+
+    /// And the other way: a collection `IndexedStorage` allocated (JSON) refuses
+    /// `CollectionHandle` (bincode) writes, warm and after a reopen.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn collection_handle_cannot_write_an_indexed_storage_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let (db, indexed) = apis(Arc::new(WalStorageAdapter::new(wal(dir.path())).unwrap()));
+            indexed.insert(&item(1)).await.unwrap();
+            refused(db.collection::<Item>().put(item(2)).await.unwrap_err());
+            refused(db.collection::<Item>().put(item(2)).await.unwrap_err());
+            indexed.insert(&item(3)).await.unwrap();
+            indexed.inner().flush().await.unwrap();
+        }
+        let adapter = Arc::new(
+            WalStorageAdapter::open_async(wal(dir.path()))
+                .await
+                .unwrap(),
+        );
+        let (db, indexed) = apis(adapter);
+        refused(db.collection::<Item>().put(item(4)).await.unwrap_err());
+        assert_eq!(indexed.get::<Item>(&3).await.unwrap(), Some(item(3)));
+    }
 }

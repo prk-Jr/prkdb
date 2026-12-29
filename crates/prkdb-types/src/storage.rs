@@ -108,6 +108,48 @@ impl WritePathHealth {
 ///     }
 /// }
 /// ```
+/// One operation of [`StorageAdapter::submit_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteOp {
+    Put {
+        key: bytes::Bytes,
+        value: bytes::Bytes,
+    },
+    Delete {
+        key: bytes::Bytes,
+    },
+}
+
+/// Resolves when a write submitted with [`StorageAdapter::submit_batch`] is acknowledged.
+/// `Done` (already acknowledged, as a synchronous adapter's always is) costs no allocation.
+pub enum WriteAck {
+    Done,
+    Pending(std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StorageError>> + Send>>),
+}
+
+impl WriteAck {
+    /// An acknowledgement still to come.
+    pub fn pending(
+        ack: impl std::future::Future<Output = Result<(), StorageError>> + Send + 'static,
+    ) -> Self {
+        Self::Pending(Box::pin(ack))
+    }
+}
+
+impl std::future::Future for WriteAck {
+    type Output = Result<(), StorageError>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match self.get_mut() {
+            WriteAck::Done => std::task::Poll::Ready(Ok(())),
+            WriteAck::Pending(ack) => ack.as_mut().poll(cx),
+        }
+    }
+}
+
 #[async_trait]
 pub trait StorageAdapter: Send + Sync + 'static {
     /// Retrieve bytes for a key.
@@ -282,6 +324,77 @@ pub trait StorageAdapter: Send + Sync + 'static {
             self.delete(&key).await?;
         }
         Ok(())
+    }
+
+    /// Submits `ops` as one write, in two steps, so a caller can fix the write's order
+    /// under its own lock and wait for durability outside it (`IndexedStorage`'s unique
+    /// indexes, KEY-02).
+    ///
+    /// When this returns `Ok(ack)`, the write is **ordered**: a write submitted after this
+    /// call returned is applied after it. `ack` must resolve eventually (an adapter bounds
+    /// it, as the WAL does with its client timeout); it resolves once the write is
+    /// acknowledged (as durable as the adapter's `put` would make it). An error from
+    /// either step means the write may or may not have happened, as for `put`; whether it
+    /// can still land later is settled by [`Self::barrier`].
+    ///
+    /// The default applies the deletes (`delete_many`) and then the puts (`put_batch`)
+    /// before returning and resolves `ack` at once: ordered, but neither atomic nor
+    /// cancel-safe (dropped between the two calls, it leaves the deletes applied without
+    /// the puts). `IndexedStorage` always drives it from a task of its own, so it is never
+    /// dropped there. `WalStorageAdapter` appends the ops as one frame and returns as soon
+    /// as the frame is queued to its writer.
+    /// Returns once every write submitted before this call has either landed or can no
+    /// longer land, so a write whose acknowledgement failed ([`Self::submit_batch`]) is
+    /// settled one way or the other. An error means the outcome remains unknown; callers
+    /// must preserve unresolved state and fence dependent operations until reopen.
+    ///
+    /// The default returns at once, which is right for an adapter whose failed writes
+    /// never land later (every synchronous one). Asynchronous overrides must bound this
+    /// settlement attempt using their configured client deadline. `WalStorageAdapter`
+    /// waits for its writer to process everything queued before the call within that bound.
+    async fn barrier(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
+        // One op (the common case) straight through the single-key call.
+        if ops.len() == 1 {
+            match &ops[0] {
+                WriteOp::Put { key, value } => self.put(key, value).await?,
+                WriteOp::Delete { key } => self.delete(key).await?,
+            }
+            return Ok(WriteAck::Done);
+        }
+        let mut deletes = Vec::new();
+        let mut puts = Vec::new();
+        for op in ops {
+            match op {
+                WriteOp::Put { key, value } => puts.push((key, value)),
+                WriteOp::Delete { key } => deletes.push(key),
+            }
+        }
+        // One op through the single-key call: no copy into an owned batch.
+        match deletes.len() {
+            0 => {}
+            1 => self.delete(&deletes[0]).await?,
+            _ => {
+                self.delete_many(deletes.into_iter().map(Vec::from).collect())
+                    .await?
+            }
+        }
+        match puts.len() {
+            0 => {}
+            1 => self.put(&puts[0].0, &puts[0].1).await?,
+            _ => {
+                self.put_batch(
+                    puts.into_iter()
+                        .map(|(k, v)| (Vec::from(k), Vec::from(v)))
+                        .collect(),
+                )
+                .await?
+            }
+        }
+        Ok(WriteAck::Done)
     }
 
     /// Optional: get changes since a specific offset/version.
