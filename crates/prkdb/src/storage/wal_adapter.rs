@@ -548,7 +548,41 @@ impl Drop for InFlight {
 }
 
 /// key -> (LSN of the frame the value was read from, value).
-type ValueCache = ShardedLruCache<Vec<u8>, (Lsn, Vec<u8>)>;
+type ValueCache = ShardedLruCache<Vec<u8>, (Lsn, CachedValue)>;
+
+/// The largest value a cache hit copies while it holds the shard's lock.
+const COPY_UNDER_LOCK_MAX: usize = 16 * 1024;
+
+/// A cached value. Cloning one happens under a shard's lock, which blocks every thread
+/// waiting for that shard, and a value can be `MAX_PAYLOAD_LEN` (64 MiB) long. So a large
+/// value is shared, and copied by `into_vec` once the lock is free. A small one is copied
+/// in place, which takes less time than sharing it would save.
+#[derive(Clone, Debug)]
+enum CachedValue {
+    Small(Vec<u8>),
+    Large(Arc<Vec<u8>>),
+}
+
+impl CachedValue {
+    #[inline]
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Small(value) => value,
+            Self::Large(value) => Arc::unwrap_or_clone(value),
+        }
+    }
+}
+
+impl From<Vec<u8>> for CachedValue {
+    #[inline]
+    fn from(value: Vec<u8>) -> Self {
+        if value.len() <= COPY_UNDER_LOCK_MAX {
+            Self::Small(value)
+        } else {
+            Self::Large(Arc::new(value))
+        }
+    }
+}
 
 struct WalStorageInner {
     config: StorageConfig,
@@ -999,7 +1033,7 @@ impl WalStorageAdapter {
         let mut written = Vec::new();
         for op in batch.ops {
             match op {
-                BatchOp::Put { key, value } => written.push((key, (loc.lsn, value))),
+                BatchOp::Put { key, value } => written.push((key, (loc.lsn, value.into()))),
                 BatchOp::Delete { key } => deleted.push(key),
                 BatchOp::OutboxPut { .. }
                 | BatchOp::OutboxRemove { .. }
@@ -1159,18 +1193,18 @@ impl WalStorageAdapter {
     #[inline]
     fn cached(&self, key: &[u8], lsn: Lsn) -> Option<Vec<u8>> {
         let metrics = &self.inner.metrics;
-        let value = self
+        let hit = self
             .inner
             .cache
             .read(key, |(at, value)| (*at == lsn).then(|| value.clone()));
-        match &value {
-            Some(value) => {
-                metrics.record_cache_hit();
-                metrics.record_read((key.len() + value.len()) as u64);
-            }
-            None => metrics.record_cache_miss(),
-        }
-        value
+        let Some(hit) = hit else {
+            metrics.record_cache_miss();
+            return None;
+        };
+        let value = hit.into_vec();
+        metrics.record_cache_hit();
+        metrics.record_read((key.len() + value.len()) as u64);
+        Some(value)
     }
 
     /// The value stored for `key` in the frame at `loc`: from the cache if it holds that
@@ -1210,7 +1244,7 @@ impl WalStorageAdapter {
         metrics.record_read((key.len() + value.len()) as u64);
         self.inner
             .cache
-            .store(key.to_vec(), (loc.lsn, value.clone()));
+            .store(key.to_vec(), (loc.lsn, value.clone().into()));
         Ok(ReadAt::Value(Some(value)))
     }
 
@@ -2418,6 +2452,46 @@ mod tests {
 
         // Clean up
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A hit clones the cached value under the shard's lock, so the clone of a large one
+    /// must not copy its bytes.
+    #[tokio::test]
+    async fn only_small_values_are_copied_under_the_shard_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WalStorageAdapter::new(WalConfig {
+            log_dir: dir.path().to_path_buf(),
+            ..WalConfig::test_config()
+        })
+        .unwrap();
+        for (len, shared) in [
+            (0, false),
+            (COPY_UNDER_LOCK_MAX, false),
+            (COPY_UNDER_LOCK_MAX + 1, true),
+        ] {
+            let key = len.to_string().into_bytes();
+            let value: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            db.put(&key, &value).await.unwrap();
+            // Cached by the write, then by a read that missed.
+            for refill in [false, true] {
+                if refill {
+                    db.inner.cache.clear().await;
+                    assert_eq!(db.get(&key).await.unwrap().unwrap(), value);
+                }
+                let (_, a) = db.inner.cache.get(&key).await.unwrap();
+                let (_, b) = db.inner.cache.get(&key).await.unwrap();
+                let same = matches!((&a, &b), (CachedValue::Large(a), CachedValue::Large(b)) if Arc::ptr_eq(a, b));
+                assert_eq!(same, shared, "{len} bytes, refill {refill}");
+                drop((a, b));
+                let hits = db.metrics().cache_hits;
+                let mut read = db.get(&key).await.unwrap().unwrap();
+                assert_eq!(db.metrics().cache_hits, hits + 1);
+                assert_eq!(read, value);
+                // What a caller gets is its own: changing it leaves the cache alone.
+                read.push(1);
+                assert_eq!(db.get(&key).await.unwrap().unwrap(), value);
+            }
+        }
     }
 
     /// `StorageAdapter::get` allocates its future on every call, hits included, so state

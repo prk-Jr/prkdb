@@ -12,8 +12,10 @@ const DEFAULT_SHARDS: usize = 16;
 /// own short lock, so an operation only ever waits for others on the same shard.
 ///
 /// Every operation holds one shard's lock for a map operation (plus the clone of a hit)
-/// and never across an await, so the locks are synchronous. The `async` methods are the
-/// public interface and complete on their first poll.
+/// and never across an await, so the locks are synchronous: a thread waiting for one is
+/// blocked. Values that are expensive to clone should therefore be shared (`Arc`), as the
+/// WAL adapter's are. The `async` methods are the public interface and complete on their
+/// first poll.
 pub struct ShardedLruCache<K, V> {
     shards: Vec<Mutex<LruCache<K, V>>>,
     /// Randomly seeded, and shared by every shard's map, so that a lookup hashes its key
@@ -109,7 +111,9 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLruCache<K, V> {
 
     pub(super) fn store(&self, key: K, value: V) {
         let hash = self.hasher.hash_one(&key);
-        self.shard(hash).lock().put(key, value);
+        // Freeing what this displaces can be slow, so it happens after the unlock.
+        let displaced = self.shard(hash).lock().insert(key, value);
+        drop(displaced);
     }
 
     /// Insert multiple entries, in order: the last value of a repeated key stays.
@@ -133,7 +137,8 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLruCache<K, V> {
 
     fn evict(&self, key: &K) {
         let hash = self.hasher.hash_one(key);
-        self.shard(hash).lock().remove(key);
+        let removed = self.shard(hash).lock().map.remove(key);
+        drop(removed);
     }
 
     /// Get total cache size across all shards
@@ -212,10 +217,18 @@ impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
     /// into a full cache evicts the least recently used entry; overwriting a key never
     /// evicts.
     pub fn put(&mut self, key: K, value: V) {
+        self.insert(key, value);
+    }
+
+    /// [`Self::put`], returning the value it replaced or the entry it evicted.
+    fn insert(&mut self, key: K, value: V) -> (Option<V>, Option<(K, V)>) {
         let replaced = self.map.insert(key, value);
-        if replaced.is_none() && self.map.len() > self.capacity {
-            self.evict_lru();
-        }
+        let evicted = if replaced.is_none() && self.map.len() > self.capacity {
+            self.evict_lru()
+        } else {
+            None
+        };
+        (replaced, evicted)
     }
 
     /// Remove a key from the cache
@@ -239,12 +252,14 @@ impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
     }
 
     /// Evict the least recently used item
-    fn evict_lru(&mut self) {
-        if self.map.pop_front().is_some() {
+    fn evict_lru(&mut self) -> Option<(K, V)> {
+        let evicted = self.map.pop_front();
+        if evicted.is_some() {
             if let Some(metrics) = self.metrics.as_ref().and_then(Weak::upgrade) {
                 metrics.record_cache_eviction();
             }
         }
+        evicted
     }
 
     /// Estimate cache size in bytes (rough approximation)
@@ -264,6 +279,7 @@ impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn test_lru_basic() {
@@ -564,6 +580,31 @@ mod tests {
         });
         cache.put(b"three".to_vec(), 3).await;
         assert_eq!(cache.read(&b"two"[..], |v| Some(*v)), None);
+    }
+
+    /// Freeing a large value takes long enough to matter to a thread blocked on the shard,
+    /// so whatever an operation displaces is freed after the lock is released.
+    #[tokio::test]
+    async fn displaced_values_are_freed_outside_the_shard_lock() {
+        struct Probe(Weak<ShardedLruCache<u32, Arc<Probe>>>, Arc<AtomicUsize>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if let Some(cache) = self.0.upgrade() {
+                    assert!(cache.shards[0].try_lock().is_some(), "freed under the lock");
+                    self.1.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let freed = Arc::new(AtomicUsize::new(0));
+        let cache = Arc::new(ShardedLruCache::with_shard_count(1, 1));
+        let probe = || Arc::new(Probe(Arc::downgrade(&cache), freed.clone()));
+        cache.put(1, probe()).await;
+        cache.put(1, probe()).await;
+        assert_eq!(freed.load(Ordering::Relaxed), 1, "replaced");
+        cache.put(2, probe()).await;
+        assert_eq!(freed.load(Ordering::Relaxed), 2, "evicted");
+        cache.remove(&2).await;
+        assert_eq!(freed.load(Ordering::Relaxed), 3, "removed");
     }
 
     /// The shard comes from hash bits the shard's own map does not use, so every shard is
