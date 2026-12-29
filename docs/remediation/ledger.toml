@@ -1341,3 +1341,18 @@ regression_tests = [
     "test:crates/prkdb/src/raft/rpc_client.rs::follower_barrier_rejects_unconfirmed_responses",
 ]
 changes = ["20a4408d536bb1a510e25a0ac0c2f5a06682f5f6", "d84b57681c72aea1476bdbb2502d069b5c2b9208"]
+
+[[finding]]
+id = "STO-28"
+title = "Failed segment replacement leaves the current compaction rewrite on disk"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["pr-107-review-fd6afa9"]
+evidence = ["crates/prkdb/src/storage/compaction.rs:772"]
+regression_tests = [
+    "test:crates/prkdb/tests/compaction_test.rs::failed_replacement_cleans_current_and_remaining_scratch_files",
+    "test:crates/prkdb/tests/compaction_test.rs::failed_replacement_sync_keeps_the_installed_segment",
+]
+changes = ["e6995f677e1f1ce0629911cba31e2893b28a5990"]
