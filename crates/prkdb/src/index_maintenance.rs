@@ -51,6 +51,8 @@
 //! collection `IndexedStorage` writes ([`adopt`]), and the name-based record API (HTTP, CLI)
 //! refuses to write a marked collection. Until then a name-based write drops the
 //! collection's loaded indexes ([`unindexed_write`]), so a query never sees stale ones.
+//! (Not without an allocation lock: such an adapter shares neither indexes nor catalog, and
+//! must be used through one handle.)
 //!
 //! # Memory
 //!
@@ -1033,8 +1035,52 @@ pub(crate) struct CollectionIndex {
     drained: tokio::sync::Notify,
     /// Rebuilds waiting in [`Self::drain`].
     draining: AtomicUsize,
-    /// The catalog's "managed by IndexedStorage" mark is known to be written.
+    /// The catalog's "managed by IndexedStorage" mark is known to be written, and every
+    /// name-based write admitted before it has finished.
     marked: std::sync::atomic::AtomicBool,
+    /// Updates that move a record from one indexed value to another ([`Self::apply`]).
+    moves: Moves,
+}
+
+/// Lets a query over many value shards tell whether a record moved between them while it
+/// looked: it would see the record in neither place, or in both. Queries scan without a
+/// lock and only fall back to holding moves off if one overlapped.
+#[derive(Debug, Default)]
+struct Moves {
+    started: AtomicUsize,
+    finished: AtomicUsize,
+    /// Shared by moves, exclusive to a scan that must not overlap one.
+    gate: RwLock<()>,
+}
+
+impl Moves {
+    fn begin(&self) -> impl Drop + '_ {
+        struct Move<'a>(
+            &'a Moves,
+            #[allow(dead_code)] parking_lot::RwLockReadGuard<'a, ()>,
+        );
+        impl Drop for Move<'_> {
+            fn drop(&mut self) {
+                self.0.finished.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let gate = self.gate.read();
+        self.started.fetch_add(1, Ordering::SeqCst);
+        Move(self, gate)
+    }
+
+    /// `scan`'s result from a run that no move overlapped.
+    fn undisturbed<R>(&self, scan: impl Fn() -> R) -> R {
+        let finished = self.finished.load(Ordering::SeqCst);
+        let found = scan();
+        // A move the scan saw any part of had started; if all that started by now had
+        // finished before the scan, it saw each of them whole.
+        if self.started.load(Ordering::SeqCst) == finished {
+            return found;
+        }
+        let _still = self.gate.write();
+        scan()
+    }
 }
 
 /// Read access to a collection's field indexes ([`CollectionIndex::read`]).
@@ -1091,6 +1137,21 @@ impl FieldIndexes<'_> {
         let Some(field) = self.0.static_field(field) else {
             return Vec::new();
         };
+        let mut entries = self
+            .0
+            .moves
+            .undisturbed(|| self.within(field, bounds, &go_on));
+        entries.sort_unstable();
+        entries.into_iter().map(|(_, pk)| pk).collect()
+    }
+
+    /// `(value, key)` pairs for [`Self::merged`], unordered, one shard at a time.
+    fn within(
+        &self,
+        field: &'static str,
+        bounds: (Bound<&[u8]>, Bound<&[u8]>),
+        go_on: &impl Fn(&[u8]) -> bool,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         for shard in self.0.values.iter() {
             let mut shard = shard.lock();
@@ -1110,8 +1171,7 @@ impl FieldIndexes<'_> {
                 }
             }
         }
-        entries.sort_unstable();
-        entries.into_iter().map(|(_, pk)| pk).collect()
+        entries
     }
 
     /// Indexed records.
@@ -1186,6 +1246,7 @@ impl CollectionIndex {
             drained: tokio::sync::Notify::new(),
             draining: AtomicUsize::new(0),
             marked: std::sync::atomic::AtomicBool::new(false),
+            moves: Moves::default(),
         }
     }
 
@@ -1492,6 +1553,8 @@ impl CollectionIndex {
             MapEntry::Occupied(o) => o.get_mut().1.take().unwrap_or_default(),
             MapEntry::Vacant(_) => Vec::new(),
         };
+        let moves = !next_values.is_empty() && prior.iter().any(|e| !next_values.contains(e));
+        let _move = moves.then(|| self.moves.begin());
         for (field, value) in prior.iter().filter(|e| !next_values.contains(e)) {
             self.values
                 .at(self.value_shard(field, value))
@@ -3307,6 +3370,8 @@ mod tests {
             key(f64::MIN),
             key(i128::MIN),
             key(i128::MIN + 1),
+            key(-(1i128 << 100) - 1), // differs from the next only past 64 bits
+            key(-(1i128 << 100)),
             key(i64::MIN),
             key(i64::MIN + 1),
             key(-10),

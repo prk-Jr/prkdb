@@ -348,7 +348,9 @@ pub trait StorageAdapter: Send + Sync + 'static {
     /// it, as the WAL does with its client timeout); it resolves once the write is
     /// acknowledged (as durable as the adapter's `put` would make it). An error from
     /// either step means the write may or may not have happened, as for `put`; whether it
-    /// can still land later is settled by [`Self::barrier`].
+    /// can still land later is settled by [`Self::barrier`]. The exceptions, which must mean
+    /// that nothing was or will be applied: `WriteBackpressure`, `WriteAbandoned`, and
+    /// `Validation` for a batch of one operation.
     ///
     /// The default applies the deletes (`delete_many`) and then the puts (`put_batch`)
     /// before returning and resolves `ack` at once: ordered, but neither atomic nor

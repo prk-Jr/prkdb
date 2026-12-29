@@ -8,9 +8,11 @@ use prkdb::PrkDb;
 use prkdb_core::wal::WalConfig;
 use prkdb_macros::Collection;
 use prkdb_types::error::StorageError;
-use prkdb_types::storage::StorageAdapter;
+use prkdb_types::storage::{StorageAdapter, WriteAck, WriteOp};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 #[derive(Collection, Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[collection(name = "members")]
@@ -142,8 +144,7 @@ async fn numeric_queries_do_not_depend_on_the_bound_type() {
     assert_eq!(ids(db.query_by::<Item>("price", &10).await.unwrap()), [2]);
 }
 
-/// Every float a record holds is found by the value read back from storage, before and
-/// after the index is rebuilt.
+/// Every float a record holds reads back unchanged and is found by its value.
 #[tokio::test]
 async fn floats_round_trip_through_storage_and_the_index() {
     let storage = Arc::new(InMemoryAdapter::new());
@@ -310,8 +311,8 @@ async fn adoption_races_with_name_writes_without_losing_index_entries() {
     }
 }
 
-/// What the typed crash harness defers to Task 2.18b: after a reopen without a clean
-/// close, postings, ranges and unique enforcement match the stored records.
+/// What the typed crash harness defers to Task 2.18b: after a reopen, postings, ranges and
+/// unique enforcement match the stored records.
 #[tokio::test(flavor = "multi_thread")]
 async fn indexes_match_storage_after_reopening_a_log_with_every_kind_of_write() {
     let dir = tempfile::tempdir().unwrap();
@@ -368,4 +369,166 @@ async fn indexes_match_storage_after_reopening_a_log_with_every_kind_of_write() 
             .await
             .expect("a freed value");
     }
+}
+
+/// Holds the catalog's ownership marker and one chosen write, as a WAL does: what was
+/// queued lands even if the caller has stopped waiting.
+#[derive(Clone)]
+struct Held {
+    inner: InMemoryAdapter,
+    marker: Arc<Gate>,
+    write: Arc<Gate>,
+}
+
+struct Gate {
+    armed: AtomicBool,
+    entered: Semaphore,
+    release: Semaphore,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            armed: AtomicBool::new(false),
+            entered: Semaphore::new(0),
+            release: Semaphore::new(0),
+        })
+    }
+
+    async fn pass(&self) {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageAdapter for Held {
+    async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.get(key).await
+    }
+    async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+        let (held, key, value) = (self.clone(), key.to_vec(), value.to_vec());
+        tokio::spawn(async move {
+            if key.windows(8).any(|w| w == b"indexed/") {
+                held.marker.pass().await;
+            }
+            held.inner.put(&key, &value).await
+        })
+        .await
+        .unwrap()
+    }
+    async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+        self.inner.delete(key).await
+    }
+    async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+        self.inner.scan_prefix(prefix).await
+    }
+    async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
+        self.write.pass().await;
+        self.inner.submit_batch(ops).await
+    }
+    fn allocation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.inner.allocation_lock()
+    }
+}
+
+/// The first typed write is cancelled while its ownership marker is queued, and a
+/// name-based write slips in before the marker lands. The retry must see that write.
+#[tokio::test]
+async fn a_retry_after_a_cancelled_adoption_sees_every_name_write() {
+    let storage = Held {
+        inner: InMemoryAdapter::new(),
+        marker: Gate::new(),
+        write: Gate::new(),
+    };
+    let typed = Arc::new(IndexedStorage::new(Arc::new(storage.clone())));
+    let names = Arc::new(
+        PrkDb::builder()
+            .with_storage(storage.clone())
+            .build()
+            .unwrap(),
+    );
+    let json = |m: &Member| serde_json::to_vec(m).unwrap();
+    names
+        .put_collection_record("members", "0", &json(&member(0, "r", "0@x")))
+        .await
+        .unwrap();
+
+    storage.marker.armed.store(true, Ordering::SeqCst);
+    let insert = |m: Member| {
+        let typed = typed.clone();
+        tokio::spawn(async move { typed.insert(&m).await })
+    };
+    let first = insert(member(2, "r", "dup@x"));
+    storage.marker.entered.acquire().await.unwrap().forget();
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    storage.write.armed.store(true, Ordering::SeqCst);
+    let name_write = {
+        let (names, json) = (names.clone(), json(&member(1, "r", "dup@x")));
+        tokio::spawn(async move { names.put_collection_record("members", "1", &json).await })
+    };
+    storage.write.entered.acquire().await.unwrap().forget();
+    let before = storage.count_prefix(b"").await.unwrap();
+    storage.marker.release.add_permits(1);
+    while storage.count_prefix(b"").await.unwrap() == before {
+        tokio::task::yield_now().await;
+    }
+
+    let retry = insert(member(2, "r", "dup@x"));
+    for _ in 0..100 {
+        tokio::task::yield_now().await; // as far as the retry gets with the name write out
+    }
+    storage.write.release.add_permits(1);
+    name_write.await.unwrap().unwrap();
+    let outcome = retry.await.unwrap();
+    assert!(
+        matches!(outcome, Err(StorageError::UniqueViolation { .. })),
+        "{outcome:?}"
+    );
+    let holders = typed.filter(|m: &Member| m.email == "dup@x").await.unwrap();
+    assert_eq!(holders, [member(1, "r", "dup@x")]);
+}
+
+/// A record whose value moves within the queried range is in the range throughout: every
+/// query returns it, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_range_query_returns_each_moving_record_exactly_once() {
+    let db = Arc::new(IndexedStorage::new(Arc::new(InMemoryAdapter::new())));
+    let rows = 8u64;
+    for id in 0..rows {
+        db.insert(&Item { id, price: 0.0 }).await.unwrap();
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let movers: Vec<_> = (0..rows)
+        .map(|id| {
+            let (db, stop) = (db.clone(), stop.clone());
+            tokio::spawn(async move {
+                let mut step = id;
+                while !stop.load(Ordering::Relaxed) {
+                    step += 1;
+                    let price = (step % 1_000) as f64;
+                    db.upsert(&Item { id, price }).await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+            })
+        })
+        .collect();
+    let mut wrong = Vec::new();
+    for _ in 0..2_000 {
+        let found = db.query_range::<Item>("price", &0, &1_000).await.unwrap();
+        let mut ids: Vec<_> = found.iter().map(|i| i.id).collect();
+        ids.sort_unstable();
+        if ids != (0..rows).collect::<Vec<_>>() {
+            wrong.push(ids);
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    for mover in movers {
+        mover.await.unwrap();
+    }
+    assert!(wrong.is_empty(), "{} of 2000: {:?}", wrong.len(), wrong[0]);
 }

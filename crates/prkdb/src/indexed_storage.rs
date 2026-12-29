@@ -3506,7 +3506,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     }
 
     /// Before a typed write to `coll`: marks it as managed by `IndexedStorage` in the
-    /// catalog unless it is ([`im::adopt`]).
+    /// catalog, once per collection and storage ([`im::adopt`]).
     async fn manage(
         &self,
         coll: CollectionId,
@@ -3516,10 +3516,8 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         if index.is_marked() {
             return Ok(());
         }
-        if self.catalog.is_indexed(&index.name).await? {
-            index.set_marked();
-            return Ok(());
-        }
+        // Not enough that the catalog has the mark: a cancelled or unconfirmed `adopt` may
+        // have written it, with a name-based write admitted before it landed still out.
         let mark = self.catalog.mark_indexed(&index.name);
         im::adopt(&*self.storage, index, coll, spec, mark).await
     }
