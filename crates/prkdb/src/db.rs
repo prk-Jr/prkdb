@@ -264,17 +264,25 @@ impl PrkDb {
         Ok(())
     }
 
-    async fn admit_raw(
-        &self,
-        key: &[u8],
-    ) -> Result<Option<crate::index_maintenance::Registered<dyn StorageAdapter>>, Error> {
-        crate::catalog::Catalog::admit_raw(
-            &self.storage,
-            std::iter::once(key),
-            "a raw write (PrkDb::put, PrkDb::delete)",
-        )
-        .await
-        .map_err(Error::Storage)
+    /// Runs `write` to the raw `key`, unless the key belongs to a collection managed by
+    /// `IndexedStorage` or to the catalog. The state for that check stays out of the future
+    /// of an ordinary key's write.
+    async fn guarded_raw_write<F>(&self, key: &[u8], write: F) -> Result<(), StorageError>
+    where
+        F: std::future::Future<Output = Result<(), StorageError>>,
+    {
+        use crate::catalog::Catalog;
+        if !Catalog::may_be_record_key(key) {
+            return write.await;
+        }
+        let api = "a raw write (PrkDb::put, PrkDb::delete)";
+        let key = std::iter::once(key);
+        let admitted = Box::pin(Catalog::admit_raw(&self.storage, key, api)).await?;
+        let written = write.await;
+        if let Some(admitted) = admitted {
+            admitted.finish(written.as_ref().err(), 1);
+        }
+        written
     }
 
     /// Put a key-value pair into the database.
@@ -308,12 +316,8 @@ impl PrkDb {
         } else {
             // Local write (legacy/single-node). (On multi-raft the partitions' storages hold
             // the data, and `IndexedStorage` works over none of them.)
-            let admitted = self.admit_raw(key).await?;
-            let written = self.storage.put(key, value).await;
-            if let Some(admitted) = admitted {
-                admitted.finish(written.as_ref().err(), 1);
-            }
-            written?;
+            self.guarded_raw_write(key, self.storage.put(key, value))
+                .await?;
         }
         Ok(())
     }
@@ -340,12 +344,8 @@ impl PrkDb {
             handle.wait_commit().await.map_err(raft_error_to_error)?;
         } else {
             // Local delete
-            let admitted = self.admit_raw(key).await?;
-            let deleted = self.storage.delete(key).await;
-            if let Some(admitted) = admitted {
-                admitted.finish(deleted.as_ref().err(), 1);
-            }
-            deleted?;
+            self.guarded_raw_write(key, self.storage.delete(key))
+                .await?;
         }
         Ok(())
     }

@@ -3412,6 +3412,18 @@ impl<'a, S: StorageAdapter> Drop for Transaction<'a, S> {
 /// Stands in for the id of a collection not allocated yet, in keys that are only measured.
 const UNALLOCATED: CollectionId = CollectionId(u32::MAX);
 
+/// The stored key `pk` with `prefix` (a [`crate::keys::collection_prefix`]) instead of its own
+/// of the same length, in place unless something else still holds the key.
+fn with_prefix(pk: bytes::Bytes, prefix: &[u8]) -> bytes::Bytes {
+    match pk.try_into_mut() {
+        Ok(mut pk) => {
+            pk[..prefix.len()].copy_from_slice(prefix);
+            pk.freeze()
+        }
+        Err(shared) => [prefix, &shared[prefix.len()..]].concat().into(),
+    }
+}
+
 /// The encoded id inside a stored key built by this module (empty namespace), without
 /// encoding it a second time.
 fn id_of(primary_key: &[u8]) -> Vec<u8> {
@@ -3799,8 +3811,9 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
                     )
                 })?;
                 writes = checked.into_iter().flat_map(|g| g.writes).collect();
+                let prefix = crate::keys::collection_prefix(&[], resolved.0);
                 for write in &mut writes {
-                    write.pk = encode_key(&[], resolved.0, &id_of(&write.pk))?.into();
+                    write.pk = with_prefix(std::mem::take(&mut write.pk), &prefix);
                 }
                 resolved
             }

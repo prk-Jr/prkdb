@@ -64,11 +64,9 @@ impl<C: Collection> CollectionHandle<C> {
         if !coll.indexable || !self.namespace().is_empty() {
             return write.await;
         }
-        let admitted = self
-            .db
-            .catalog()
-            .admit(coll.id, &C::persisted_name(), "CollectionHandle")
-            .await?;
+        let name = C::persisted_name();
+        let admission = self.db.catalog().admit(coll.id, &name, "CollectionHandle");
+        let admitted = Box::pin(admission).await?;
         let written = write.await;
         match &written {
             Ok(()) => admitted.finish(None, ops),

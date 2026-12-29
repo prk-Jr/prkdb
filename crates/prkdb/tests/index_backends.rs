@@ -271,6 +271,23 @@ async fn an_oversized_write_is_refused_before_it_is_submitted() {
     assert_eq!(seats(&db).await, named(&[(1, "a")]));
 }
 
+/// Only the last write to each record counts, also for whether a collection's first batch is
+/// refused: one record given twice is a single write.
+#[tokio::test]
+async fn a_first_batch_repeating_one_record_counts_as_one_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let segmented = SegmentedLogAdapter::new(dir.path(), 1 << 20, None, 100);
+    let db = IndexedStorage::new(Arc::new(segmented.await.unwrap()));
+    let twice = [seat(1, "a"), seat(1, "b")];
+    db.insert_batch(&twice).await.unwrap();
+    assert_eq!(seats(&db).await, named(&[(1, "b")]));
+
+    // Where all of them are accepted at once, the last one wins too.
+    let db = IndexedStorage::new(Arc::new(InMemoryAdapter::new()));
+    db.insert_batch(&twice).await.unwrap();
+    assert_eq!(seats(&db).await, named(&[(1, "b")]));
+}
+
 /// A first write the backend cannot take leaves the storage as it was: no collection id is
 /// allocated and the collection is not taken over from the other write paths.
 #[tokio::test]
