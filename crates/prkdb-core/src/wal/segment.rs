@@ -83,6 +83,21 @@ pub struct RecordLoc {
 }
 
 fn read_header(file: &dyn VfsFile, path: &Path, first_lsn: Lsn) -> Result<(), WalError> {
+    let stored_first_lsn = stored_first_lsn(file, path)?;
+    if stored_first_lsn != first_lsn {
+        return Err(WalError::CorruptSegment {
+            path: path.to_path_buf(),
+            offset: 16,
+            reason: format!(
+                "header first_lsn {stored_first_lsn} does not match the file name's {first_lsn}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Checks the header's length, magic and format, and returns the first LSN it stores.
+pub(super) fn stored_first_lsn(file: &dyn VfsFile, path: &Path) -> Result<Lsn, WalError> {
     let file_len = file.len()?;
     if file_len < SEGMENT_HEADER_LEN {
         return Err(WalError::CorruptSegment {
@@ -122,18 +137,9 @@ fn read_header(file: &dyn VfsFile, path: &Path, first_lsn: Lsn) -> Result<(), Wa
         });
     }
 
-    let stored_first_lsn = u64::from_le_bytes(header[16..24].try_into().expect("8-byte slice"));
-    if stored_first_lsn != first_lsn {
-        return Err(WalError::CorruptSegment {
-            path: path.to_path_buf(),
-            offset: 16,
-            reason: format!(
-                "header first_lsn {stored_first_lsn} does not match the file name's {first_lsn}"
-            ),
-        });
-    }
-
-    Ok(())
+    Ok(u64::from_le_bytes(
+        header[16..24].try_into().expect("8-byte slice"),
+    ))
 }
 
 /// The error for a CRC-valid frame of unknown `kind` at `offset` (STO-11).

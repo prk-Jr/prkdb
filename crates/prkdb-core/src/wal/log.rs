@@ -15,6 +15,7 @@ use crate::vfs::{OpenMode, Vfs, VfsFile};
 use crate::wal::config::{FrontRelease, SyncMode, WalConfig};
 use crate::wal::frame::{encode_frame, FrameKind, Lsn, MAX_PAYLOAD_LEN};
 use crate::wal::log_state::{LogState, Restarts, StateFile};
+use crate::wal::release;
 use crate::wal::segment::{
     read_frame, scan_segment, scan_segment_flow, scan_segment_from, segment_file_name,
     write_segment_header, RecordLoc, ScanFlowVisitor, ScanVisitor, SegmentScan, SEGMENT_HEADER_LEN,
@@ -137,12 +138,15 @@ impl SegmentHandle {
 /// damage. Every one is checked before any is removed, so a refusal changes nothing: each
 /// must end at or before the log start, and under [`FrontRelease::ElidedOnly`] be fully
 /// elided (compaction released it), without a damaged frame, and end at or before the
-/// next segment present. Under [`FrontRelease::Retention`] its frames are not read. The
+/// next segment present. A leftover that still holds live frames is accepted only if the
+/// release record of this log start covers it (see [`release`]). Under
+/// [`FrontRelease::Retention`] its frames are not read. The
 /// first removal waits for a directory sync that makes the log start itself durable.
 fn remove_leftovers_before(
     vfs: &dyn Vfs,
     dir: &Path,
     segment_lsns: Vec<Lsn>,
+    records: &[PathBuf],
     state: LogState,
     front_release: FrontRelease,
 ) -> Result<Vec<Lsn>, WalError> {
@@ -150,6 +154,7 @@ fn remove_leftovers_before(
         .iter()
         .take_while(|first| **first < state.log_start)
         .count();
+    let released = release::read(vfs, dir, state.log_start);
     for i in 0..leftovers {
         let first = segment_lsns[i];
         let path = dir.join(segment_file_name(first));
@@ -171,18 +176,23 @@ fn remove_leftovers_before(
         let file = vfs.open(&path, OpenMode::Read)?;
         let scan = scan_segment(&*file, &path, first, &mut |loc, kind, _| {
             if kind == FrameKind::Elided {
-                Ok(())
-            } else {
-                Err(WalError::CorruptSegment {
-                    path: path.clone(),
-                    offset: loc.offset,
-                    reason: format!(
-                        "segment before the log start {} (LOG_STATE) holds a live frame \
-                         (lsn {})",
-                        state.log_start, loc.lsn
-                    ),
-                })
+                return Ok(());
             }
+            let why = match &released {
+                Ok(Some(from)) if *from <= first => return Ok(()),
+                Ok(Some(from)) => format!("its release record starts at LSN {from}"),
+                Ok(None) => "it has no release record".to_string(),
+                Err(e) => format!("its release record is not valid: {e}"),
+            };
+            Err(WalError::CorruptSegment {
+                path: path.clone(),
+                offset: loc.offset,
+                reason: format!(
+                    "segment before the log start {} (LOG_STATE) holds a live frame \
+                     (lsn {}), and {why}",
+                    state.log_start, loc.lsn
+                ),
+            })
         })?;
         let next = next.expect("checked above");
         if scan.next_lsn > next {
@@ -214,15 +224,20 @@ fn remove_leftovers_before(
         );
         vfs.remove(&path)?;
     }
-    if leftovers > 0 {
+    // Also with nothing left to remove: a process killed before its own sync may have
+    // unlinked the segments a record covers.
+    if leftovers > 0 || !records.is_empty() {
         vfs.sync_dir(dir)?;
+    }
+    for record in records {
+        vfs.remove(record)?;
     }
     Ok(segment_lsns[leftovers..].to_vec())
 }
 
 /// A sealed segment's scan must have read every byte as a good frame and ended exactly
 /// where the next segment starts.
-fn check_whole(path: &Path, scan: &SegmentScan, next_lsn: Lsn) -> Result<(), WalError> {
+pub(super) fn check_whole(path: &Path, scan: &SegmentScan, next_lsn: Lsn) -> Result<(), WalError> {
     if let Some((offset, fault)) = scan.stopped {
         return Err(WalError::CorruptSegment {
             path: path.to_path_buf(),
@@ -521,8 +536,13 @@ impl Wal {
     ) -> Result<(Wal, RecoveryReport), WalError> {
         crate::vfs::create_dir_all_durable(&*vfs, dir)?;
 
-        let mut segment_lsns: Vec<Lsn> = vfs
-            .read_dir(dir)?
+        let listed = vfs.read_dir(dir)?;
+        let records: Vec<PathBuf> = listed
+            .iter()
+            .filter(|p| release::is_record(p))
+            .cloned()
+            .collect();
+        let mut segment_lsns: Vec<Lsn> = listed
             .into_iter()
             .filter_map(|p| {
                 p.file_name()
@@ -570,8 +590,14 @@ impl Wal {
                 }
             }
         }
-        let segment_lsns =
-            remove_leftovers_before(&*vfs, dir, segment_lsns, log_state, opts.front_release)?;
+        let segment_lsns = remove_leftovers_before(
+            &*vfs,
+            dir,
+            segment_lsns,
+            &records,
+            log_state,
+            opts.front_release,
+        )?;
         if let Some(&first) = segment_lsns.first() {
             if first != log_state.log_start {
                 return Err(WalError::CorruptSegment {
@@ -1431,7 +1457,8 @@ impl Wal {
 
     /// Moves the durable log start to `upto` (the first LSN of a later segment, so every
     /// segment before it is sealed) after checking, under [`FrontRelease::ElidedOnly`],
-    /// that every segment before it is fully elided. Under [`FrontRelease::Retention`]
+    /// that every segment before it is fully elided or covered by a release record
+    /// ([`Wal::record_release`]). Under [`FrontRelease::Retention`]
     /// that check is skipped: retention releases live data on purpose. Called before
     /// [`Wal::remove_leading_segments`], so a crash in between leaves segments `open`
     /// recognises as released and removes.
@@ -1454,8 +1481,9 @@ impl Wal {
             segments.range(..upto).map(|(k, _)| *k).collect()
         };
         if self.shared.front_release == FrontRelease::ElidedOnly {
+            let recorded = release::read(&*self.shared.vfs, &self.shared.dir, upto)?;
             for first in leading {
-                self.check_fully_elided(first)?;
+                self.check_released(first, recorded)?;
             }
         }
         let next = LogState {
@@ -1463,6 +1491,86 @@ impl Wal {
             ..state.log
         };
         self.update_log_state(&mut state, next)
+    }
+
+    /// Records, durably, that `dead` is about to be released without being rewritten. The
+    /// caller has established that no frame in it is live, and that everything which
+    /// superseded those frames is durable. `dead` must be exactly the oldest sealed
+    /// segments, as [`Wal::sealed_segments`] returned them (`CompactionRefused` if not).
+    /// Returns the log start that releases them: pass it to [`Wal::set_log_start`], then
+    /// call [`Wal::finish_release`]. Until the log start moves, nothing is released, and
+    /// [`Wal::discard_release`] undoes this.
+    pub fn record_release(&self, dead: &[SealedSegment]) -> Result<Lsn, WalError> {
+        let refuse = |why: &str| Err(WalError::CompactionRefused(why.to_string()));
+        if self.shared.front_release != FrontRelease::ElidedOnly {
+            return refuse("only a compacted log records releases; retention needs none");
+        }
+        let (Some(first), Some(last)) = (dead.first(), dead.last()) else {
+            return refuse("no segment to release");
+        };
+        if !self.sealed_segments()?.starts_with(dead) {
+            return refuse("only the oldest sealed segments, without a gap, can be released");
+        }
+        let upto = last.next_lsn;
+        release::write(&*self.shared.vfs, &self.shared.dir, first.first_lsn, upto)?;
+        Ok(upto)
+    }
+
+    /// Removes the record of a release that never moved the log start.
+    pub fn discard_release(&self, upto: Lsn) -> Result<(), WalError> {
+        if upto <= self.log_state().log_start {
+            return Err(WalError::CompactionRefused(format!(
+                "the release up to LSN {upto} has already moved the log start"
+            )));
+        }
+        let record = release::record_path(&self.shared.dir, upto);
+        Ok(self.shared.vfs.remove(&record)?)
+    }
+
+    /// Removes every segment before the durable log start, then the release records.
+    /// Returns how many segments it removed. Also finishes a release that an error
+    /// interrupted, so a compaction calls it before anything else.
+    pub fn finish_release(&self) -> Result<usize, WalError> {
+        let vfs = &*self.shared.vfs;
+        let dir = &self.shared.dir;
+        let records: Vec<PathBuf> = vfs
+            .read_dir(dir)?
+            .into_iter()
+            .filter(|p| release::is_record(p))
+            .collect();
+        let log_start = self.log_state().log_start;
+        let removed = self.remove_leading_segments(log_start)?;
+        if records.is_empty() {
+            return Ok(removed);
+        }
+        let current = release::record_path(dir, log_start);
+        if records.iter().any(|r| *r != current) {
+            // An update of LOG_STATE failed after its rename, so the file may already name
+            // the log start this record proves. Put the current one back first.
+            let mut state = self
+                .shared
+                .log_state
+                .lock()
+                .expect("log state lock poisoned");
+            let log = state.log;
+            self.update_log_state(&mut state, log)?;
+        } else if removed == 0 {
+            // An earlier attempt may have unlinked the segments and failed to sync.
+            vfs.sync_dir(dir)?;
+        }
+        for record in &records {
+            vfs.remove(record)?;
+        }
+        Ok(removed)
+    }
+
+    /// Whether the segment at `first_lsn` may go: covered by the release record, whose
+    /// first LSN is `recorded`, or fully elided.
+    fn check_released(&self, first_lsn: Lsn, recorded: Option<Lsn>) -> Result<(), WalError> {
+        if recorded.is_some_and(|from| from <= first_lsn) {
+            return Ok(());
+        }
+        self.check_fully_elided(first_lsn)
     }
 
     fn check_fully_elided(&self, first_lsn: Lsn) -> Result<(), WalError> {
@@ -1486,7 +1594,7 @@ impl Wal {
     /// Removes, oldest first, every segment that starts before `upto`. `upto` must not be
     /// past the durable log start ([`Wal::set_log_start`] first; `CompactionRefused`
     /// otherwise), each segment must be sealed, and under [`FrontRelease::ElidedOnly`]
-    /// each is checked fully elided again. Returns how many segments were removed.
+    /// each is checked again: fully elided, or covered by the release record. Returns how many segments were removed.
     ///
     /// One `sync_dir` covers every removal. The durable log start already excludes these
     /// segments, so their removal only reclaims space, and `open` finishes it whichever
@@ -1507,8 +1615,13 @@ impl Wal {
                  {log_start}"
             )));
         }
+        let recorded = if self.shared.front_release == FrontRelease::ElidedOnly {
+            release::read(&*self.shared.vfs, &self.shared.dir, log_start)?
+        } else {
+            None
+        };
         let mut removed = 0;
-        let result = self.unlink_leading_segments(upto, &mut removed);
+        let result = self.unlink_leading_segments(upto, recorded, &mut removed);
         let synced = if removed > 0 {
             self.shared.vfs.sync_dir(&self.shared.dir)
         } else {
@@ -1520,7 +1633,12 @@ impl Wal {
     }
 
     /// [`Wal::remove_leading_segments`]'s unlinks, counted in `removed` as they succeed.
-    fn unlink_leading_segments(&self, upto: Lsn, removed: &mut usize) -> Result<(), WalError> {
+    fn unlink_leading_segments(
+        &self,
+        upto: Lsn,
+        recorded: Option<Lsn>,
+        removed: &mut usize,
+    ) -> Result<(), WalError> {
         loop {
             let oldest = {
                 let segments = self.shared.segments.read().expect("segments lock poisoned");
@@ -1530,7 +1648,7 @@ impl Wal {
                 return Ok(());
             };
             if self.shared.front_release == FrontRelease::ElidedOnly {
-                self.check_fully_elided(first_lsn)?;
+                self.check_released(first_lsn, recorded)?;
             }
             let (_, next_lsn) = self.sealed_handle(first_lsn)?;
             self.shared.vfs.remove(&self.segment_path(first_lsn))?;
