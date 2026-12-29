@@ -3232,7 +3232,7 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
     pub fn insert<T: Indexed + Collection>(&mut self, record: &T) -> Result<(), StorageError> {
         let collection_name = T::persisted_name();
         let id = encode_id(record.id())?;
-        let data = serde_json::to_vec(record).map_err(|e| {
+        let data = crate::record_json::to_vec(record).map_err(|e| {
             StorageError::Serialization(format!("Failed to serialize record: {}", e))
         })?;
 
@@ -4194,7 +4194,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     pub async fn insert<T: Indexed + Collection>(&self, record: &T) -> Result<(), StorageError> {
         let collection_name = T::persisted_name().into_owned();
         let primary_key = self.primary_key::<T>(record.id()).await?;
-        let data = serde_json::to_vec(record).map_err(|e| {
+        let data = crate::record_json::to_vec(record).map_err(|e| {
             StorageError::Serialization(format!("Failed to serialize record: {}", e))
         })?;
 
@@ -5836,7 +5836,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             .iter()
             .map(|record| {
                 let primary_key = encode_record_key(&[], coll, record.id())?;
-                let data = serde_json::to_vec(record).map_err(|e| {
+                let data = crate::record_json::to_vec(record).map_err(|e| {
                     StorageError::Serialization(format!("Failed to serialize record: {}", e))
                 })?;
                 let index_values: Vec<(String, Vec<u8>)> = record
