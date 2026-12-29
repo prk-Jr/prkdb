@@ -19,7 +19,7 @@ A shutdown spends time on two things: work prkdb chooses to do, and syncs it mus
 
 | Part | Limit | State |
 | --- | --- | --- |
-| Operations | A Fast close does one log sync, one state create, write, sync and rename, and one directory sync, however long the log is. A Durable close does none. A compaction told to stop finishes the step in progress and starts no other. That is at most two more syncs after the one already running. | In force: `crates/prkdb/tests/shutdown_work.rs` |
+| Operations | A Fast close does one log sync, one state create, write, sync and rename, and one directory sync, however long the log is. A Durable close does none. A compaction told to stop finishes the step in progress and starts no other. That is at most three more syncs. | In force: `crates/prkdb/tests/shutdown_work.rs` |
 | Time outside those operations | Under 200 ms | Proposed, not implemented |
 | Total time | Always measured and logged | In force: the `WAL closed` log line gives `drain`, `log_sync`, `state_write` and `total` |
 
