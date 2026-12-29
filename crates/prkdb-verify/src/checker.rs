@@ -12,7 +12,7 @@
 //! broken, not that the harness is.
 
 use crate::model::{stream_rows, EventFault, EventHistory, Key, Mode, Model, Value};
-use crate::ops::{key, KEY_SPACE};
+use crate::ops::{index_tag, key, KEY_SPACE, TAGS};
 use crate::sut::{Sut, EVENT_STREAM};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -183,6 +183,65 @@ pub async fn check_after_power_loss(
             key: k,
             acceptable,
         },
+    }
+}
+
+/// How collection `a`'s secondary index disagrees with the model (Task 2.18b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexFault {
+    /// A query for `tag` returned other records than those holding it.
+    Query {
+        tag: u8,
+        expected: BTreeSet<Key>,
+        actual: BTreeSet<Key>,
+    },
+    /// The index does not hold exactly one entry per record.
+    Entries { expected: usize, actual: usize },
+}
+
+/// The result of an index check.
+#[derive(Debug)]
+pub enum IndexCheck {
+    /// `queries` index queries matched; `0` if the SUT has no index.
+    Ok {
+        queries: u64,
+    },
+    Fault(IndexFault),
+    SutError(String),
+}
+
+/// Compares every query of the SUT's index, and its size, with the model's full state.
+/// After a power loss the model must have settled on what survived first.
+pub async fn check_index(model: &Model, sut: &mut dyn Sut) -> IndexCheck {
+    let mut by_tag: BTreeMap<u8, BTreeSet<Key>> = BTreeMap::new();
+    for (k, v) in model.state() {
+        if k.first() == Some(&b'a') {
+            by_tag.entry(index_tag(&v)).or_default().insert(k);
+        }
+    }
+    let mut queries = 0;
+    for tag in 0..TAGS {
+        let expected = by_tag.get(&tag).cloned().unwrap_or_default();
+        match sut.index_query(tag).await {
+            Ok(None) => return IndexCheck::Ok { queries: 0 },
+            Ok(Some(actual)) if actual == expected => queries += 1,
+            Ok(Some(actual)) => {
+                return IndexCheck::Fault(IndexFault::Query {
+                    tag,
+                    expected,
+                    actual,
+                })
+            }
+            Err(e) => return IndexCheck::SutError(e.to_string()),
+        }
+    }
+    let expected = by_tag.values().map(BTreeSet::len).sum();
+    match sut.index_entries().await {
+        Ok(Some(actual)) if actual != expected => {
+            IndexCheck::Fault(IndexFault::Entries { expected, actual })
+        }
+        Ok(_) => IndexCheck::Ok { queries },
+        Err(e) => IndexCheck::SutError(e.to_string()),
     }
 }
 

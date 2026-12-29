@@ -10,8 +10,8 @@
 //! cannot do: a misconfigured run, not a bug in the SUT.
 
 use crate::checker::{
-    check_after_power_loss, check_durable, check_event_stream, emit_and_check, CheckOutcome,
-    EmitOutcome, EventCheck, Mismatch,
+    check_after_power_loss, check_durable, check_event_stream, check_index, emit_and_check,
+    CheckOutcome, EmitOutcome, EventCheck, IndexCheck, IndexFault, Mismatch,
 };
 use crate::model::{EventFault, EventHistory, Mode, Model, Value};
 use crate::ops::{generate, Op, Profile, OP_KIND_NAMES};
@@ -26,6 +26,10 @@ pub type OpCounts = BTreeMap<&'static str, u64>;
 /// Deliberately not `"Reopen"`: it must not satisfy the vacuity check for
 /// explicit `Reopen` ops.
 pub const FINAL_REOPEN: &str = "Reopen(final)";
+
+/// The [`OpCounts`] key for matched secondary-index queries ([`check_index`]). Not part of
+/// [`Report::checks`]: a run on a SUT without an index has none.
+pub const INDEX_QUERIES: &str = "IndexQuery";
 
 /// What happened when running a sequence of ops against a SUT.
 #[derive(Debug)]
@@ -53,6 +57,16 @@ pub enum Outcome {
         /// That op.
         after: Op,
         fault: EventFault,
+    },
+    /// The secondary index disagreed with the records (Task 2.18b), in the check after a
+    /// restart, power loss, checkpoint or compaction.
+    IndexMismatch {
+        /// Index into the op sequence of the op whose check found it, or `ops.len()`
+        /// for the implicit trailing reopen.
+        at: usize,
+        /// That op.
+        after: Op,
+        fault: IndexFault,
     },
     /// A SUT call itself returned an error: a put/delete/checkpoint failed, a
     /// reopen/crash failed to bring the SUT back up, or a post-restart get
@@ -120,11 +134,27 @@ impl Outcome {
                     ..
                 },
             ) => a.name() == b.name() && x.split(':').next() == y.split(':').next(),
+            // The text names the broken rule. The op that shows it depends on the shrink.
+            (
+                Outcome::SutError {
+                    op: Op::Index(_),
+                    error: x,
+                    ..
+                },
+                Outcome::SutError {
+                    op: Op::Index(_),
+                    error: y,
+                    ..
+                },
+            ) => x.split(':').next() == y.split(':').next(),
             (Outcome::SutError { op: a, .. }, Outcome::SutError { op: b, .. }) => {
                 std::mem::discriminant(a) == std::mem::discriminant(b)
             }
             // The same rule broken: which sequence breaks it depends on the shrink.
             (Outcome::EventMismatch { fault: a, .. }, Outcome::EventMismatch { fault: b, .. }) => {
+                std::mem::discriminant(a) == std::mem::discriminant(b)
+            }
+            (Outcome::IndexMismatch { fault: a, .. }, Outcome::IndexMismatch { fault: b, .. }) => {
                 std::mem::discriminant(a) == std::mem::discriminant(b)
             }
             _ => false,
@@ -201,9 +231,13 @@ impl Report {
                     "StreamRefill",
                     "StreamReopen(final)",
                     FINAL_REOPEN,
+                    INDEX_QUERIES,
                 ]
                 .iter(),
             )
+            .chain(crate::index_sut::KINDS)
+            .chain(crate::index_sut::EVENTS)
+            .chain([&crate::index_sut::FINAL_REOPEN])
             .filter_map(|kind| self.op_counts.get(kind).map(|n| format!("{kind}:{n}")))
             .collect::<Vec<_>>()
             .join(",")
@@ -262,6 +296,34 @@ async fn events_check(
             fault,
         })),
         EventCheck::SutError(error) => Err(Box::new(Outcome::SutError {
+            at: idx,
+            op: op.clone(),
+            error,
+        })),
+    }
+}
+
+/// Checks the SUT's secondary index against `model` after `op` at `idx`, adding the matched
+/// queries to `counts`: `Ok(())` or the finding.
+async fn index_check(
+    sut: &mut dyn Sut,
+    model: &Model,
+    op: &Op,
+    idx: usize,
+    counts: &mut OpCounts,
+) -> Result<(), Box<Outcome>> {
+    match check_index(model, sut).await {
+        IndexCheck::Ok { queries: 0 } => Ok(()),
+        IndexCheck::Ok { queries } => {
+            *counts.entry(INDEX_QUERIES).or_default() += queries;
+            Ok(())
+        }
+        IndexCheck::Fault(fault) => Err(Box::new(Outcome::IndexMismatch {
+            at: idx,
+            after: op.clone(),
+            fault,
+        })),
+        IndexCheck::SutError(error) => Err(Box::new(Outcome::SutError {
             at: idx,
             op: op.clone(),
             error,
@@ -328,6 +390,18 @@ async fn run_stream(ops: &[Op], mode: Mode, counts: &mut OpCounts) -> anyhow::Re
     Ok(crate::stream_sut::exercise(&mut stream, &sequence, mode, counts).await)
 }
 
+async fn run_index(ops: &[Op], mode: Mode, counts: &mut OpCounts) -> anyhow::Result<Outcome> {
+    let sequence = ops
+        .iter()
+        .map(|op| match op {
+            Op::Index(o) => Ok(o.clone()),
+            _ => anyhow::bail!("mixed index and other sequence"),
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut sut = crate::index_sut::IndexSut::new(mode).await?;
+    Ok(crate::index_sut::exercise(&mut sut, &sequence, mode, counts).await)
+}
+
 /// [`run_ops`], adding every executed op (including the implicit trailing
 /// reopen) to `counts`, and every segment the SUT had to `segments`.
 async fn run_ops_counted(
@@ -340,6 +414,9 @@ async fn run_ops_counted(
     if matches!(ops.first(), Some(Op::Stream(_))) {
         return run_stream(ops, mode, counts).await;
     }
+    if matches!(ops.first(), Some(Op::Index(_))) {
+        return run_index(ops, mode, counts).await;
+    }
     let mut model = Model::default();
     let mut history = EventHistory::default();
     let mut checks = 0;
@@ -350,7 +427,9 @@ async fn run_ops_counted(
         match op {
             // In Durable mode every ack is durable, so the full state stays
             // the only candidate: acked mutations simply join `pending`.
-            Op::Stream(_) => anyhow::bail!("mixed stream and keyed sequence"),
+            Op::Stream(_) | Op::Index(_) => {
+                anyhow::bail!("mixed keyed, stream or index sequence")
+            }
             // A write that publishes an event through the synced event path makes every
             // acknowledged write before it durable, in either mode (Task 2.21).
             Op::Put(k, v) => match sut.put(k, v).await {
@@ -459,6 +538,14 @@ async fn run_ops_counted(
                 }
             }
         }
+        if matches!(
+            op,
+            Op::Reopen | Op::Crash | Op::PowerLoss { .. } | Op::Checkpoint | Op::Compact
+        ) {
+            if let Err(outcome) = index_check(sut, &model, op, idx, counts).await {
+                return Ok(*outcome);
+            }
+        }
         // The SUT's own sync points (a segment roll, the close in a crash, the
         // sync on open) raise the lower bound a later power loss may not go
         // below. Without this, a WAL that lost data it had synced on its own
@@ -473,10 +560,18 @@ async fn run_ops_counted(
     *counts.entry(FINAL_REOPEN).or_default() += 1;
     let outcome = restart_and_check(sut, &Op::Reopen, &model, &history, ops.len()).await?;
     sample_segments(sut, segments);
-    match outcome {
-        Ok(n) => Ok(Outcome::Pass { checks: checks + n }),
-        Err(outcome) => Ok(*outcome),
-    }
+    let compared = match outcome {
+        Ok(n) => n,
+        Err(outcome) => return Ok(*outcome),
+    };
+    Ok(
+        match index_check(sut, &model, &Op::Reopen, ops.len(), counts).await {
+            Ok(()) => Outcome::Pass {
+                checks: checks + compared,
+            },
+            Err(outcome) => *outcome,
+        },
+    )
 }
 
 /// Runs `seeds` seeded sequences (each `len` ops long) in Durable mode against
@@ -548,6 +643,11 @@ where
                     *report.segment_rolls.get_or_insert(0) +=
                         counts.get("StreamRolled").copied().unwrap_or_default();
                 }
+                result
+            } else if profile == Profile::Index {
+                let result = run_index(&ops, config.mode, &mut counts).await?;
+                *report.segment_rolls.get_or_insert(0) +=
+                    counts.get("IndexRolled").copied().unwrap_or_default();
                 result
             } else {
                 let mut sut = make().await?;
@@ -658,6 +758,14 @@ where
             }
         ) {
             run_stream(ops, mode, &mut OpCounts::new()).await
+        } else if matches!(
+            original,
+            Outcome::SutError {
+                op: Op::Index(_),
+                ..
+            }
+        ) {
+            run_index(ops, mode, &mut OpCounts::new()).await
         } else {
             let mut sut = make().await.ok()?;
             run_ops(&mut sut, ops, mode).await

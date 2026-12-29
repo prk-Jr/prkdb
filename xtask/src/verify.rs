@@ -1,7 +1,7 @@
 //! `cargo xtask verify ...` forwards to the prkdb-verify binary so xtask stays light.
 //!
 //! Usage (see `cargo xtask verify --help` for every flag):
-//!   cargo xtask verify [--profile core|blocking|discovery|stream] [--mode durable|fast]
+//!   cargo xtask verify [--profile core|blocking|discovery|stream|index] [--mode durable|fast]
 //!                      [--sut typed|fault|std] [--seed N] [--seed-offset N] [--seeds K]
 //!                      [--ops M]
 //!
