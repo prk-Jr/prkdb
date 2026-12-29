@@ -33,3 +33,15 @@ test(/_tripwire$/)
 | binary(sigkill)
 """
 test-group = "serial-servers"
+
+# These tests time real filesystem operations during compaction. Keep other
+# cases in this nextest process idle while the internal workloads compete.
+[[profile.default.overrides]]
+filter = """
+package(prkdb) & binary(compaction_test) & (
+    test(/^a_stop_during_the_renames_keeps_the_renamed_prefix$/)
+  | test(/^compaction_does_not_stall_writers$/)
+  | test(/^dropping_the_adapter_stops_a_background_run_and_frees_the_directory$/)
+)
+"""
+threads-required = "num-test-threads"
