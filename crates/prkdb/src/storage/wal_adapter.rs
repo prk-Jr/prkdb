@@ -687,13 +687,12 @@ fn value_in_batch(ops: Vec<BatchOp>, key: &[u8]) -> Option<Vec<u8>> {
 
 /// Marks the puts and deletes that a later op of the batch overrides. Readers wait for
 /// neither the index nor the cache, so these must not reach either, not even for a moment:
-/// no commit ever held them. Empty without a delete, because repeated puts share one
-/// location and `ShardedLruCache::put_batch` keeps only the last of them.
+/// no commit ever held them. Empty unless the batch has both kinds: repeated deletes are
+/// harmless, and repeated puts share one location, with `ShardedLruCache::put_batch`
+/// keeping only the last of them.
 fn overridden_ops(ops: &[BatchOp]) -> Vec<bool> {
-    let [_, _, ..] = ops else {
-        return Vec::new();
-    };
-    if !ops.iter().any(|op| matches!(op, BatchOp::Delete { .. })) {
+    let puts = ops.iter().any(|op| matches!(op, BatchOp::Put { .. }));
+    if !(puts && ops.iter().any(|op| matches!(op, BatchOp::Delete { .. }))) {
         return Vec::new();
     }
     let mut later = std::collections::HashSet::with_capacity(ops.len());
@@ -2552,6 +2551,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_overridden_puts_and_deletes_are_marked() {
+        let put = |key: &str| BatchOp::Put {
+            key: key.into(),
+            value: Vec::new(),
+        };
+        let del = |key: &str| BatchOp::Delete { key: key.into() };
+        let remove = || BatchOp::OutboxRemove { id: "k".into() };
+        let event = || BatchOp::Event {
+            stream: "k".into(),
+            idx: 0,
+            payload: Vec::new(),
+        };
+        // The other ops take part in no override, but keep their places in the result.
+        let ops = [put("k"), event(), remove(), del("k"), put("j"), remove()];
+        assert_eq!(
+            overridden_ops(&ops),
+            [true, false, false, false, false, false]
+        );
+        let ops = [del("k"), put("k"), event(), put("k"), del("j")];
+        assert_eq!(overridden_ops(&ops), [true, true, false, false, false]);
+        for one_kind in [vec![], vec![put("k"), put("k")], vec![del("k"), del("k")]] {
+            assert!(overridden_ops(&one_kind).is_empty());
+        }
+    }
+
     /// Readers do not wait for a frame to be published, so an op that a later one in its
     /// batch overrides must not reach the index. The ops between the two keep the wrong
     /// state visible for long enough that a reader would see it.
@@ -2574,22 +2599,32 @@ mod tests {
         rt.block_on(db.put(b"kept", b"v")).unwrap();
 
         let done = AtomicBool::new(false);
+        // Reads made while a batch was being published: without any, nothing was tested.
+        let during_publish = AtomicU64::new(0);
         std::thread::scope(|scope| {
             let (started, wait) = std::sync::mpsc::channel();
-            let (db, done) = (&db, &done);
+            let (db, done, during_publish) = (&db, &done, &during_publish);
             let reader = scope.spawn(move || {
                 started.send(()).unwrap();
                 let (mut dead, mut missing) = (0, 0);
                 while !done.load(Ordering::Acquire) {
+                    let publishing = || db.inner.publish.try_read().is_none();
+                    let before = publishing();
                     let index = db.inner.index.pin();
                     dead += u32::from(index.contains_key(&b"dead"[..]));
                     missing += u32::from(!index.contains_key(&b"kept"[..]));
+                    if before && publishing() {
+                        during_publish.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 (dead, missing)
             });
             wait.recv().unwrap();
             let written = rt.block_on(async {
-                for _ in 0..5 {
+                for _ in 0..200 {
+                    if during_publish.load(Ordering::Relaxed) >= 100 {
+                        break;
+                    }
                     let mut ops = vec![put(b"dead"), del(b"kept")];
                     ops.extend(filler());
                     ops.extend([del(b"dead"), put(b"kept")]);
@@ -2600,6 +2635,7 @@ mod tests {
             done.store(true, Ordering::Release);
             written.unwrap();
             assert_eq!(reader.join().unwrap(), (0, 0), "(dead, missing) sightings");
+            assert!(during_publish.load(Ordering::Relaxed) >= 100);
         });
     }
 
