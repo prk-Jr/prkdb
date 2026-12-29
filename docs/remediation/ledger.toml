@@ -1296,6 +1296,18 @@ regression_tests = ["test:crates/prkdb/src/indexed_storage.rs::dropping_auto_syn
 changes = ["b99497f2eca44122987e9cb68d0abb34e82dc4a8"]
 
 [[finding]]
+id = "KEY-16"
+title = "Stored f64 fields can read back as the neighbouring float"
+area = "keys"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["key-02-successor-review"]
+evidence = ["Cargo.toml:39"]
+regression_tests = ["test:crates/prkdb/tests/index_integrity.rs::floats_round_trip_through_storage_and_the_index"]
+changes = ["7beb1433fbe4c12004e71932a76ae38c1b4c6e70"]
+
+[[finding]]
 id = "STO-26"
 title = "Last WAL drop can wait for queued compaction and sync abandoned scratch data"
 area = "storage"
