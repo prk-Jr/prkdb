@@ -59,7 +59,7 @@
 //!
 //! Then the leading segments that are entirely elided are released: `LOG_STATE.log_start`
 //! is moved past them first ([`Wal::set_log_start`]), then they are removed oldest first
-//! (`remove` + `sync_dir` each); `Wal::open` removes any a crash left in between. Finally,
+//! under one `sync_dir`; `Wal::open` removes whichever of them a crash left. Finally,
 //! if anything changed, a fresh checkpoint is written from the post-swap index. Never the
 //! other way round: a fresh checkpoint written before the old ones are gone would leave a
 //! loadable stale one in the window.

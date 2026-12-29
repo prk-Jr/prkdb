@@ -1446,3 +1446,53 @@ async fn failed_replacement_sync_keeps_the_installed_segment() {
     )
     .await;
 }
+
+/// Releasing the dead segments at the front of the log costs one directory sync however
+/// many there are. Each extra one competes with the writer's syncs on a journalling
+/// filesystem, and a shutdown that arrives during the release waits for all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn releasing_dead_segments_costs_one_directory_sync() {
+    use prkdb::storage::compaction::CompactionStep;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    let dir = tempfile::tempdir().unwrap();
+    let trace = Arc::new(close_trace::CloseTrace::default());
+    let config = || prkdb::storage::config::StorageConfig {
+        wal: compaction_cfg(dir.path(), 4096),
+        ..Default::default()
+    };
+    let db = WalStorageAdapter::open_with_vfs(config(), trace.clone()).unwrap();
+    for i in 0..96u8 {
+        db.put(&[i % 8], &[i; 512]).await.unwrap();
+    }
+    db.flush().await.unwrap();
+    let expected = contents(&db).await;
+    let window = Arc::new(Mutex::new((None, None)));
+    let seen = window.clone();
+    let report = db
+        .compact_with_hook(move |step| {
+            match step {
+                CompactionStep::LogStartRaised { .. } => {
+                    seen.lock().unwrap().0 = Some(Instant::now());
+                }
+                CompactionStep::SegmentsRemoved => seen.lock().unwrap().1 = Some(Instant::now()),
+                _ => {}
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(report.segments_removed > 4, "{report:?}");
+    let (start, end) = *window.lock().unwrap();
+    let (start, end) = (start.expect("log start raised"), end.expect("removed"));
+    let syncs = trace
+        .report(start)
+        .into_iter()
+        .filter(|s| s.0 == "directory sync" && s.1 <= end.duration_since(start))
+        .count();
+    assert_eq!(syncs, 1, "{report:?}");
+    assert_eq!(contents(&db).await, expected);
+    drop(db);
+    let db = WalStorageAdapter::new_with_config(config()).unwrap();
+    assert_eq!(contents(&db).await, expected);
+}

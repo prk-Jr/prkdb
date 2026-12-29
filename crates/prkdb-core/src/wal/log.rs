@@ -130,11 +130,14 @@ impl SegmentHandle {
 
 /// `Wal::open`'s log-start rule: removes, oldest first, every segment that ends at or
 /// before `state.log_start`, and returns the segments that remain. A crash between
-/// `LOG_STATE`'s write and their removal leaves them. Every one is checked before any is
-/// removed, so a refusal changes nothing: each must end at or before the log start, and
-/// under [`FrontRelease::ElidedOnly`] be whole and fully elided (compaction released
-/// it). Under [`FrontRelease::Retention`] its frames are not read: retention released it
-/// with whatever it held.
+/// `LOG_STATE`'s write and their removal leaves them, or any subset of them: the removals
+/// share one directory sync ([`Wal::remove_leading_segments`]), and a filesystem may
+/// persist unsynced unlinks in any combination. So a gap between two leftovers is not
+/// damage. Every one is checked before any is removed, so a refusal changes nothing: each
+/// must end at or before the log start, and under [`FrontRelease::ElidedOnly`] be fully
+/// elided (compaction released it), without a damaged frame, and end at or before the
+/// next segment present. Under [`FrontRelease::Retention`] its frames are not read:
+/// retention released it with whatever it held.
 fn remove_leftovers_before(
     vfs: &dyn Vfs,
     dir: &Path,
@@ -180,7 +183,20 @@ fn remove_leftovers_before(
                 })
             }
         })?;
-        check_whole(&path, &scan, next.expect("checked above"))?;
+        let next = next.expect("checked above");
+        if scan.next_lsn > next {
+            return Err(WalError::CorruptSegment {
+                path,
+                offset: scan.valid_len,
+                reason: format!(
+                    "released segment holds LSNs up to {}, but the next segment starts at \
+                     {next}",
+                    scan.next_lsn - 1
+                ),
+            });
+        }
+        // Ending short of `next` is a gap an interrupted release may leave.
+        check_whole(&path, &scan, scan.next_lsn)?;
     }
     for &first in &segment_lsns[..leftovers] {
         let path = dir.join(segment_file_name(first));
@@ -190,6 +206,8 @@ fn remove_leftovers_before(
             "removing a segment already released below the log start"
         );
         vfs.remove(&path)?;
+    }
+    if leftovers > 0 {
         vfs.sync_dir(dir)?;
     }
     Ok(segment_lsns[leftovers..].to_vec())
@@ -460,7 +478,7 @@ impl Wal {
     /// front. Segments that start before it are what a crash between writing `LOG_STATE`
     /// and removing them leaves: each must end at or before the log start and, under
     /// [`FrontRelease::ElidedOnly`], be entirely elided; all are checked, then removed
-    /// here (`remove` + `sync_dir`); one that fails a check is `CorruptSegment` and
+    /// here (one `sync_dir` after the last); one that fails a check is `CorruptSegment` and
     /// nothing is removed. Under [`FrontRelease::Retention`] (streams, Task 2.15b) their
     /// frames are not checked: retention released them live. A first segment that
     /// starts *after* the log start means segments are missing: `CorruptSegment` naming the
@@ -1453,8 +1471,13 @@ impl Wal {
     /// Removes, oldest first, every segment that starts before `upto`. `upto` must not be
     /// past the durable log start ([`Wal::set_log_start`] first; `CompactionRefused`
     /// otherwise), each segment must be sealed, and under [`FrontRelease::ElidedOnly`]
-    /// each is checked fully elided again. Each removal is `remove` + `sync_dir` before
-    /// the next. Returns how many segments were removed.
+    /// each is checked fully elided again. Returns how many segments were removed.
+    ///
+    /// One `sync_dir` covers every removal. The durable log start already excludes these
+    /// segments, so their removal only reclaims space, and `open` finishes it whichever
+    /// unlinks a crash persisted. A sync per segment bought nothing and made a compaction
+    /// compete with the writer's own syncs once per released segment. A failed removal
+    /// still syncs the ones before it, then returns its error.
     pub fn remove_leading_segments(&self, upto: Lsn) -> Result<usize, WalError> {
         let log_start = self
             .shared
@@ -1470,32 +1493,40 @@ impl Wal {
             )));
         }
         let mut removed = 0;
+        let result = self.unlink_leading_segments(upto, &mut removed);
+        let synced = if removed > 0 {
+            self.shared.vfs.sync_dir(&self.shared.dir)
+        } else {
+            Ok(())
+        };
+        result?;
+        synced.map_err(WalError::Io)?;
+        Ok(removed)
+    }
+
+    /// [`Wal::remove_leading_segments`]'s unlinks, counted in `removed` as they succeed.
+    fn unlink_leading_segments(&self, upto: Lsn, removed: &mut usize) -> Result<(), WalError> {
         loop {
             let oldest = {
                 let segments = self.shared.segments.read().expect("segments lock poisoned");
                 segments.keys().next().copied()
             };
             let Some(first_lsn) = oldest.filter(|first| *first < upto) else {
-                return Ok(removed);
+                return Ok(());
             };
             if self.shared.front_release == FrontRelease::ElidedOnly {
                 self.check_fully_elided(first_lsn)?;
             }
             let (_, next_lsn) = self.sealed_handle(first_lsn)?;
-            let path = self.segment_path(first_lsn);
-            self.shared.vfs.remove(&path)?;
-            let synced = self.shared.vfs.sync_dir(&self.shared.dir);
-            {
-                let mut segments = self
-                    .shared
-                    .segments
-                    .write()
-                    .expect("segments lock poisoned");
-                segments.remove(&first_lsn);
-                self.shared.removed_below.store(next_lsn, Ordering::Release);
-            }
-            synced.map_err(WalError::Io)?;
-            removed += 1;
+            self.shared.vfs.remove(&self.segment_path(first_lsn))?;
+            let mut segments = self
+                .shared
+                .segments
+                .write()
+                .expect("segments lock poisoned");
+            segments.remove(&first_lsn);
+            self.shared.removed_below.store(next_lsn, Ordering::Release);
+            *removed += 1;
         }
     }
 

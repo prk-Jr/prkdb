@@ -581,7 +581,8 @@ A run, under the stream's retention mutex:
    max times. The next segment's first LSN is `upto`.
 2. `wal.set_log_start(upto)`: `LOG_STATE` written atomically. **From here the floor is
    durable.** A crash leaves leftovers that the next open removes.
-3. `wal.remove_leading_segments(upto)`: `remove` + `sync_dir` per segment, oldest first.
+3. `wal.remove_leading_segments(upto)`: `remove` per segment, oldest first, then one
+   `sync_dir`. A crash may persist any subset of the removals, and `open` accepts that.
 4. Drop the removed segments' sparse-index entries.
 
 Crash points: before 2, nothing changed. Between 2 and 3, or in the middle of 3, `open`

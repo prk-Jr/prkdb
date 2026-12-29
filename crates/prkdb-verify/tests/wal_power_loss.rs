@@ -231,8 +231,8 @@ async fn a_roll_makes_the_sealed_segment_durable_in_fast_mode() {
 }
 
 /// FaultFs that loses power just before the `crash_at`-th `remove` or `sync_dir` once
-/// armed, and fails that call: the steps of `remove_leading_segments` are
-/// `remove, sync_dir` per segment.
+/// armed, and fails that call: the steps of `remove_leading_segments` are one `remove`
+/// per segment, then one `sync_dir`.
 #[derive(Clone)]
 struct CrashingFs {
     fs: FaultFs,
@@ -301,15 +301,16 @@ fn segment_files(fs: &FaultFs) -> Vec<Lsn> {
 }
 
 /// (Task 2.15b.1 h) A retention release in `FrontRelease::Retention` mode loses power
-/// after `LOG_STATE` is written: before any `remove`, between each `remove` and its
-/// `sync_dir`, or after the last. Every reopen has the same log start, no segment left
+/// after `LOG_STATE` is written: before each `remove`, before the `sync_dir` that covers
+/// them all, or after it. Every reopen has the same log start, no segment left
 /// below it, and every record at or above it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_retention_release_survives_power_loss_at_every_step() {
     let mut o = opts(SyncMode::Durable, 512);
     o.front_release = FrontRelease::Retention;
     let released = 4;
-    for crash_at in 0..=2 * released {
+    let steps = released + 1; // every `remove`, then the `sync_dir`
+    for crash_at in 0..=steps {
         for (seed, tear) in TEARS.into_iter().enumerate() {
             let fs = fs();
             let crashing = CrashingFs {
@@ -332,8 +333,9 @@ async fn a_retention_release_survives_power_loss_at_every_step() {
             wal.set_log_start(upto).unwrap();
             crashing.armed.store(true, Ordering::SeqCst);
             let removed = wal.remove_leading_segments(upto);
-            if crash_at == 2 * released {
+            if crash_at == steps {
                 assert_eq!(removed.unwrap(), released);
+                assert_eq!(crashing.steps.load(Ordering::SeqCst), steps);
                 fs.power_loss(&mut ChaCha8Rng::seed_from_u64(seed as u64), tear);
             } else {
                 assert!(removed.is_err(), "crash_at {crash_at}: {removed:?}");
