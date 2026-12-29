@@ -446,6 +446,7 @@ fn a_failed_release_reports_the_error_and_a_reopen_finishes_it() {
 /// release may leave any subset of the released segments, gaps included.
 #[test]
 fn every_subset_of_released_segments_is_recovered() {
+    let mut clean_open = 0;
     for kept in 0..1u32 << 4 {
         let dir = tempfile::tempdir().unwrap();
         let vfs = StepVfs::default();
@@ -472,23 +473,24 @@ fn every_subset_of_released_segments_is_recovered() {
         assert_eq!(seen, (upto..=60).collect::<Vec<_>>(), "kept {kept:04b}");
         assert_eq!(wal.segments().first(), Some(&upto), "kept {kept:04b}");
         assert!(firsts.iter().all(|f| !wal_path(dir.path(), *f).exists()));
-        // The leftovers go under one sync as well, before the open uses the log.
+        // Every leftover goes under one sync, before the open uses the log. Without any,
+        // the open costs nothing extra.
         let steps = vfs.steps();
-        if let Some(last) = steps.iter().rposition(|s| matches!(s, Step::Remove(_))) {
-            assert_eq!(steps[last + 1], Step::SyncDir, "{steps:?}");
-            assert_eq!(
-                last + 1 - kept.count_ones() as usize,
-                removals_start(&steps)
-            );
+        if kept == 0 {
+            clean_open = steps.len();
+            continue;
         }
+        let leftovers = kept.count_ones() as usize;
+        assert_eq!(steps.len(), clean_open + leftovers + 1, "{steps:?}");
+        let start = steps
+            .iter()
+            .position(|s| matches!(s, Step::Remove(_)))
+            .expect("a leftover was removed");
+        assert!(steps[start..start + leftovers]
+            .iter()
+            .all(|s| matches!(s, Step::Remove(_))));
+        assert_eq!(steps[start + leftovers], Step::SyncDir, "{steps:?}");
     }
-}
-
-fn removals_start(steps: &[Step]) -> usize {
-    steps
-        .iter()
-        .position(|s| matches!(s, Step::Remove(_)))
-        .unwrap()
 }
 
 /// Accepting a gap must not accept a leftover that compaction never released: a live
