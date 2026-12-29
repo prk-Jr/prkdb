@@ -10,6 +10,24 @@ use serde::Serialize;
 use serde_json::ser::{Formatter, Serializer};
 use std::io::{self, Write};
 
+/// Every byte's decimal digits, from the left: looked up, not divided out per element.
+static DECIMAL: [[u8; 3]; 256] = {
+    let mut table = [[0; 3]; 256];
+    let mut i = 0;
+    while i < 256 {
+        let hundreds = b'0' + (i / 100) as u8;
+        let tens = b'0' + (i / 10 % 10) as u8;
+        let ones = b'0' + (i % 10) as u8;
+        table[i] = match i {
+            0..=9 => [ones, 0, 0],
+            10..=99 => [tens, ones, 0],
+            _ => [hundreds, tens, ones],
+        };
+        i += 1;
+    }
+    table
+};
+
 /// Compact JSON (every method but this one is the trait's default, which is what
 /// `serde_json::ser::CompactFormatter` uses).
 struct RecordFormatter;
@@ -17,11 +35,11 @@ struct RecordFormatter;
 impl Formatter for RecordFormatter {
     #[inline]
     fn write_u8<W: ?Sized + Write>(&mut self, out: &mut W, value: u8) -> io::Result<()> {
-        let digit = |n: u8| b'0' + n % 10;
+        let [a, b, c] = DECIMAL[usize::from(value)];
         match value {
-            0..=9 => out.write_all(&[digit(value)]),
-            10..=99 => out.write_all(&[digit(value / 10), digit(value)]),
-            100..=255 => out.write_all(&[digit(value / 100), digit(value / 10), digit(value)]),
+            0..=9 => out.write_all(&[a]),
+            10..=99 => out.write_all(&[a, b]),
+            100..=255 => out.write_all(&[a, b, c]),
         }
     }
 }
