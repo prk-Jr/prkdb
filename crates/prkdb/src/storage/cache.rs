@@ -1,23 +1,24 @@
-use hashlink::LinkedHashMap;
+use hashlink::linked_hash_map::RawEntryMut;
+use hashlink::{DefaultHashBuilder, LinkedHashMap};
+use parking_lot::Mutex;
 use prkdb_metrics::storage::StorageMetrics;
 use std::borrow::Borrow;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash};
 use std::sync::{Arc, Weak};
-use tokio::sync::RwLock;
 
-/// Sharded LRU cache for high-concurrency access
+const DEFAULT_SHARDS: usize = 16;
+
+/// Sharded LRU cache for high-concurrency access: independent LRU maps, each behind its
+/// own short lock, so an operation only ever waits for others on the same shard.
 ///
-/// Uses 16 independent shards to allow concurrent reads and writes.
-/// This eliminates the bottleneck where writes block all reads.
-///
-/// Performance:
-/// - Reads: Lock-free for different shards
-/// - Writes: Only blocks the target shard (1/16 of cache)
-/// - Expected: 10-100x better read throughput under write load
+/// Every operation holds one shard's lock for a map operation (plus the clone of a hit)
+/// and never across an await, so the locks are synchronous. The `async` methods are the
+/// public interface and complete on their first poll.
 pub struct ShardedLruCache<K, V> {
-    shards: Vec<Arc<RwLock<LruCache<K, V>>>>,
-    shard_count: usize,
+    shards: Vec<Mutex<LruCache<K, V>>>,
+    /// Randomly seeded, and shared by every shard's map, so that a lookup hashes its key
+    /// once, for both the shard and the bucket.
+    hasher: DefaultHashBuilder,
     capacity_per_shard: usize,
 }
 
@@ -25,20 +26,41 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLruCache<K, V> {
     /// Create a new sharded cache with the given total capacity
     /// Capacity is distributed evenly across shards
     pub fn new(total_capacity: usize) -> Self {
-        Self::with_shard_count(total_capacity, 16)
+        Self::with_shard_count(total_capacity, DEFAULT_SHARDS)
     }
 
     /// Create a sharded cache with custom shard count
     pub fn with_shard_count(total_capacity: usize, shard_count: usize) -> Self {
+        Self::build(total_capacity, shard_count, None)
+    }
+
+    /// Create with metrics tracking
+    pub fn with_metrics(total_capacity: usize, metrics: Arc<StorageMetrics>) -> Self {
+        Self::build(
+            total_capacity,
+            DEFAULT_SHARDS,
+            Some(Arc::downgrade(&metrics)),
+        )
+    }
+
+    fn build(
+        total_capacity: usize,
+        shard_count: usize,
+        metrics: Option<Weak<StorageMetrics>>,
+    ) -> Self {
         let capacity_per_shard = (total_capacity / shard_count).max(1);
-
+        let hasher = DefaultHashBuilder::default();
         let shards = (0..shard_count)
-            .map(|_| Arc::new(RwLock::new(LruCache::new(capacity_per_shard))))
+            .map(|_| {
+                Mutex::new(LruCache {
+                    metrics: metrics.clone(),
+                    ..LruCache::with_hasher(capacity_per_shard, hasher)
+                })
+            })
             .collect();
-
         Self {
             shards,
-            shard_count,
+            hasher,
             capacity_per_shard,
         }
     }
@@ -48,162 +70,87 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLruCache<K, V> {
         self.capacity_per_shard * self.shards.len()
     }
 
-    /// Create with metrics tracking
-    pub fn with_metrics(total_capacity: usize, metrics: Arc<StorageMetrics>) -> Self {
-        let shard_count = 16;
-        let capacity_per_shard = (total_capacity / shard_count).max(1);
-
-        let shards = (0..shard_count)
-            .map(|_| {
-                Arc::new(RwLock::new(LruCache::with_metrics(
-                    capacity_per_shard,
-                    metrics.clone(),
-                )))
-            })
-            .collect();
-
-        Self {
-            shards,
-            shard_count,
-            capacity_per_shard,
-        }
-    }
-
-    /// Get the shard index for a given key
+    /// The shard for a key hash. The shard's map takes its bucket from the low bits and
+    /// its tag from the top seven, so the shard comes from the bits between them.
     #[inline]
-    fn shard_index<Q: Hash + ?Sized>(&self, key: &Q) -> usize {
-        let mut hasher = DefaultHasher::new();
-        key.hash(&mut hasher);
-        (hasher.finish() as usize) % self.shard_count
+    fn shard(&self, hash: u64) -> &Mutex<LruCache<K, V>> {
+        &self.shards[(hash >> 32) as usize % self.shards.len()]
     }
 
     /// Get a value from the cache
     pub async fn get(&self, key: &K) -> Option<V> {
-        self.get_borrowed(key).await
+        self.read(key, |value| Some(value.clone()))
     }
 
-    /// Borrow guarantees the lookup hashes like the stored key, including
-    /// when selecting the shard before taking its lock.
+    /// Marks the entry for `key` most recently used and returns what `read` takes from it,
+    /// under the shard's lock. Borrow guarantees the lookup hashes like the stored key,
+    /// for the shard as well as for its map.
     #[inline]
-    pub(super) async fn get_borrowed<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<V>
+    pub(super) fn read<Q, R>(&self, key: &Q, read: impl FnOnce(&V) -> Option<R>) -> Option<R>
     where
         K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
     {
-        let lock = &self.shards[self.shard_index(key)];
-        // Avoid constructing the async acquisition future on a quiet shard.
-        // Contended hits still queue for exclusive LRU promotion.
-        let mut shard = match lock.try_write() {
-            Ok(guard) => guard,
-            Err(_) => lock.write().await,
-        };
-        shard.map.to_back(key).cloned()
+        let hash = self.hasher.hash_one(key);
+        let mut shard = self.shard(hash).lock();
+        match shard.map.raw_entry_mut().from_key_hashed_nocheck(hash, key) {
+            RawEntryMut::Occupied(mut entry) => {
+                entry.to_back();
+                read(entry.get())
+            }
+            RawEntryMut::Vacant(_) => None,
+        }
     }
 
     /// Insert a value into the cache
     pub async fn put(&self, key: K, value: V) {
-        let shard_idx = self.shard_index(&key);
-        let mut shard = self.shards[shard_idx].write().await;
-        shard.put(key, value);
+        self.store(key, value);
     }
 
-    /// Bulk insert multiple entries (optimized)
+    pub(super) fn store(&self, key: K, value: V) {
+        let hash = self.hasher.hash_one(&key);
+        self.shard(hash).lock().put(key, value);
+    }
+
+    /// Insert multiple entries, in order: the last value of a repeated key stays.
     pub async fn put_batch(&self, entries: Vec<(K, V)>) {
-        // Group entries by shard - pre-allocating for efficiency
-        let mut shard_groups: Vec<Vec<(K, V)>> = vec![Vec::new(); self.shard_count];
-
         for (key, value) in entries {
-            let shard_idx = self.shard_index(&key);
-            shard_groups[shard_idx].push((key, value));
+            self.store(key, value);
         }
-
-        // Update all shards concurrently
-        let futures: Vec<_> = shard_groups
-            .into_iter()
-            .enumerate()
-            .filter(|(_, entries)| !entries.is_empty())
-            .map(|(shard_idx, entries)| {
-                let shard = self.shards[shard_idx].clone();
-                async move {
-                    let mut guard = shard.write().await;
-                    for (key, value) in entries {
-                        guard.put(key, value);
-                    }
-                }
-            })
-            .collect();
-
-        futures::future::join_all(futures).await;
     }
 
-    /// Bulk remove multiple keys (optimized)
+    /// Remove multiple keys
     pub async fn remove_batch(&self, keys: Vec<K>) {
-        // Group keys by shard
-        let mut shard_groups: Vec<Vec<K>> = vec![Vec::new(); self.shard_count];
-
-        for key in keys {
-            let shard_idx = self.shard_index(&key);
-            shard_groups[shard_idx].push(key);
+        for key in &keys {
+            self.evict(key);
         }
-
-        // Remove from all shards concurrently
-        let futures: Vec<_> = shard_groups
-            .into_iter()
-            .enumerate()
-            .filter(|(_, keys)| !keys.is_empty())
-            .map(|(shard_idx, keys)| {
-                let shard = self.shards[shard_idx].clone();
-                async move {
-                    let mut guard = shard.write().await;
-                    for key in keys {
-                        guard.remove(&key);
-                    }
-                }
-            })
-            .collect();
-
-        futures::future::join_all(futures).await;
     }
 
     /// Remove a key from the cache
     pub async fn remove(&self, key: &K) {
-        let shard_idx = self.shard_index(key);
-        let mut shard = self.shards[shard_idx].write().await;
-        shard.remove(key);
+        self.evict(key);
+    }
+
+    fn evict(&self, key: &K) {
+        let hash = self.hasher.hash_one(key);
+        self.shard(hash).lock().remove(key);
     }
 
     /// Get total cache size across all shards
     pub async fn len(&self) -> usize {
-        let mut total = 0;
-        for shard in &self.shards {
-            let guard = shard.read().await;
-            total += guard.len();
-        }
-        total
+        self.shards.iter().map(|shard| shard.lock().len()).sum()
     }
 
     /// Check if cache is empty
     pub async fn is_empty(&self) -> bool {
-        for shard in &self.shards {
-            let guard = shard.read().await;
-            if !guard.is_empty() {
-                return false;
-            }
-        }
-        true
+        self.shards.iter().all(|shard| shard.lock().is_empty())
     }
 
     /// Clear all shards
     pub async fn clear(&self) {
-        let futures: Vec<_> = self
-            .shards
-            .iter()
-            .map(|shard| async move {
-                let mut guard = shard.write().await;
-                guard.clear();
-            })
-            .collect();
-
-        futures::future::join_all(futures).await;
+        for shard in &self.shards {
+            shard.lock().clear();
+        }
     }
 
     /// Estimate cache size in bytes across all shards
@@ -213,12 +160,10 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLruCache<K, V> {
         K: AsRef<[u8]>,
         V: AsRef<[u8]>,
     {
-        let mut total = 0u64;
-        for shard in &self.shards {
-            let guard = shard.read().await;
-            total += guard.estimate_size_bytes();
-        }
-        total
+        self.shards
+            .iter()
+            .map(|shard| shard.lock().estimate_size_bytes())
+            .sum()
     }
 }
 
@@ -239,9 +184,13 @@ impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
     /// Create a new LRU cache with the given capacity. A capacity of 0 still holds the
     /// most recent entry, as it always has.
     pub fn new(capacity: usize) -> Self {
+        Self::with_hasher(capacity, DefaultHashBuilder::default())
+    }
+
+    fn with_hasher(capacity: usize, hasher: DefaultHashBuilder) -> Self {
         Self {
             capacity: capacity.max(1),
-            map: LinkedHashMap::with_capacity(capacity),
+            map: LinkedHashMap::with_capacity_and_hasher(capacity, hasher),
             metrics: None,
         }
     }
@@ -593,14 +542,51 @@ mod tests {
         let cache = ShardedLruCache::with_shard_count(2, 1);
         cache.put(b"one".to_vec(), 1).await;
         cache.put(b"two".to_vec(), 2).await;
-        let guard = cache.shards[0].write().await;
-        let hit = cache.get_borrowed(&b"one"[..]);
-        tokio::pin!(hit);
-        assert!(futures::poll!(&mut hit).is_pending());
-        drop(guard);
-        assert_eq!(hit.await, Some(1));
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let guard = cache.shards[0].lock();
+            let cache = &cache;
+            scope.spawn(move || {
+                sent.send(None).unwrap();
+                sent.send(Some(cache.read(&b"one"[..], |v| Some(*v))))
+                    .unwrap();
+            });
+            assert_eq!(received.recv().unwrap(), None);
+            // The reader is running and cannot answer while the shard is held.
+            assert!(received.try_recv().is_err());
+            drop(guard);
+            assert_eq!(received.recv().unwrap(), Some(Some(1)));
+        });
         cache.put(b"three".to_vec(), 3).await;
-        assert_eq!(cache.get_borrowed(&b"two"[..]).await, None);
+        assert_eq!(cache.read(&b"two"[..], |v| Some(*v)), None);
+    }
+
+    /// The shard comes from hash bits the shard's own map does not use, so every shard is
+    /// used and none receives a disproportionate share of the keys.
+    #[tokio::test]
+    async fn keys_spread_over_every_shard() {
+        let cache = ShardedLruCache::with_shard_count(1 << 20, 16);
+        for k in 0..16_000u32 {
+            cache.put(format!("key-{k}").into_bytes(), k).await;
+        }
+        for shard in &cache.shards {
+            let held = shard.lock().len();
+            // The mean is 1000 and its standard deviation 31.
+            assert!((750..1250).contains(&held), "a shard holds {held} keys");
+        }
+    }
+
+    #[tokio::test]
+    async fn sharded_caches_count_evictions_from_every_shard() {
+        let metrics = Arc::new(StorageMetrics::new());
+        let cache = ShardedLruCache::with_metrics(16, metrics.clone());
+        for k in 0..1_000u32 {
+            cache.put(k, k).await;
+        }
+        assert_eq!(
+            metrics.cache_evictions() as usize,
+            1_000 - cache.len().await
+        );
     }
 
     #[tokio::test]
@@ -608,14 +594,17 @@ mod tests {
         let cache = ShardedLruCache::with_shard_count(2, 1);
         cache.put(b"first".to_vec(), (7, vec![1])).await;
         cache.put(b"second".to_vec(), (8, vec![2])).await;
-        assert_eq!(cache.get_borrowed(&b"first"[..]).await, Some((7, vec![1])));
+        assert_eq!(
+            cache.read(&b"first"[..], |v| Some(v.clone())),
+            Some((7, vec![1]))
+        );
         cache.put(b"third".to_vec(), (9, vec![3])).await;
         assert!(cache.get(&b"second".to_vec()).await.is_none());
         assert_eq!(cache.get(&b"first".to_vec()).await, Some((7, vec![1])));
         let sharded = ShardedLruCache::with_shard_count(64, 16);
         for k in 0u8..64 {
             sharded.put(vec![k], k).await;
-            assert_eq!(sharded.get_borrowed(&[k][..]).await, Some(k));
+            assert_eq!(sharded.read(&[k][..], |v| Some(*v)), Some(k));
         }
     }
 

@@ -654,6 +654,14 @@ fn value_in_batch(ops: Vec<BatchOp>, key: &[u8]) -> Option<Vec<u8>> {
 /// How many times a read re-resolves a key whose frame compaction moved under it.
 const STALE_READ_RETRIES: usize = 3;
 
+/// A cache miss blocks on the file and never suspends, so a task reading many uncached
+/// keys in a row would keep its worker to itself. This is its yield point, taken once the
+/// task has used up its cooperative budget.
+#[inline]
+async fn yield_after_many_misses() {
+    tokio::task::coop::consume_budget().await;
+}
+
 /// One attempt at reading a key from a location (see `WalStorageAdapter::read_at`).
 enum ReadAt {
     Value(Option<Vec<u8>>),
@@ -1146,6 +1154,25 @@ impl WalStorageAdapter {
         pinned.iter().map(|(key, _)| key.to_vec()).collect()
     }
 
+    /// The cached value of `key` if it was read from the frame at `lsn`. Counts the hit or
+    /// the miss.
+    #[inline]
+    fn cached(&self, key: &[u8], lsn: Lsn) -> Option<Vec<u8>> {
+        let metrics = &self.inner.metrics;
+        let value = self
+            .inner
+            .cache
+            .read(key, |(at, value)| (*at == lsn).then(|| value.clone()));
+        match &value {
+            Some(value) => {
+                metrics.record_cache_hit();
+                metrics.record_read((key.len() + value.len()) as u64);
+            }
+            None => metrics.record_cache_miss(),
+        }
+        value
+    }
+
     /// The value stored for `key` in the frame at `loc`: from the cache if it holds that
     /// exact LSN, otherwise read from the WAL (CRC, LSN and length verified) and cached.
     ///
@@ -1154,24 +1181,17 @@ impl WalStorageAdapter {
     /// while the index has moved on from `loc`. A frame without the key that the index
     /// still points at reads as absent (a stale or corrupt entry must not answer with
     /// another key's value).
-    #[inline]
     async fn read_at(&self, key: &[u8], loc: RecordLoc) -> Result<ReadAt, StorageError> {
-        let metrics = &self.inner.metrics;
-        if let Some((lsn, value)) = self.inner.cache.get_borrowed(key).await {
-            if lsn == loc.lsn {
-                metrics.record_cache_hit();
-                metrics.record_read((key.len() + value.len()) as u64);
-                return Ok(ReadAt::Value(Some(value)));
-            }
+        if let Some(value) = self.cached(key, loc.lsn) {
+            return Ok(ReadAt::Value(Some(value)));
         }
-        metrics.record_cache_miss();
-
-        self.read_uncached(key, loc).await
+        yield_after_many_misses().await;
+        self.read_uncached(key, loc)
     }
 
     // Keep WAL reads and batch decoding out of the cache-hit path.
     #[inline(never)]
-    async fn read_uncached(&self, key: &[u8], loc: RecordLoc) -> Result<ReadAt, StorageError> {
+    fn read_uncached(&self, key: &[u8], loc: RecordLoc) -> Result<ReadAt, StorageError> {
         let metrics = &self.inner.metrics;
         let payload = match self.inner.wal.read(loc) {
             Ok(payload) => payload,
@@ -1190,8 +1210,7 @@ impl WalStorageAdapter {
         metrics.record_read((key.len() + value.len()) as u64);
         self.inner
             .cache
-            .put(key.to_vec(), (loc.lsn, value.clone()))
-            .await;
+            .store(key.to_vec(), (loc.lsn, value.clone()));
         Ok(ReadAt::Value(Some(value)))
     }
 
@@ -1203,10 +1222,22 @@ impl WalStorageAdapter {
     async fn read_value(
         &self,
         key: &[u8],
-        mut loc: RecordLoc,
+        loc: RecordLoc,
     ) -> Result<Option<Vec<u8>>, StorageError> {
+        if let Some(value) = self.cached(key, loc.lsn) {
+            return Ok(Some(value));
+        }
+        yield_after_many_misses().await;
+        self.read_missed(key, loc)
+    }
+
+    /// [`Self::read_value`] once the cache has missed at `loc`.
+    #[inline(never)]
+    fn read_missed(&self, key: &[u8], mut loc: RecordLoc) -> Result<Option<Vec<u8>>, StorageError> {
         for _ in 0..=STALE_READ_RETRIES {
-            if let ReadAt::Value(value) = self.read_at(key, loc).await? {
+            // A retry goes straight to the file too: the frame it names was just moved or
+            // just written, so the lookup it skips would rarely hit.
+            if let ReadAt::Value(value) = self.read_uncached(key, loc)? {
                 return Ok(value);
             }
             match self.inner.index.pin().get(key).copied() {
@@ -1732,14 +1763,18 @@ impl StorageAdapter for WalStorageAdapter {
 
     async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
         let loc = self.inner.index.pin().get(key).copied();
-        match loc {
-            Some(loc) => self.read_value(key, loc).await,
-            None => {
-                // Not served from the cache either: count it as a miss, as before.
-                self.inner.metrics.record_cache_miss();
-                Ok(None)
-            }
+        let Some(loc) = loc else {
+            // Not served from the cache either: count it as a miss, as before.
+            self.inner.metrics.record_cache_miss();
+            return Ok(None);
+        };
+        // Written out rather than awaiting `read_value`: the trait allocates this future
+        // on every call, and awaiting would store the key and the location in it twice.
+        if let Some(value) = self.cached(key, loc.lsn) {
+            return Ok(Some(value));
         }
+        yield_after_many_misses().await;
+        self.read_missed(key, loc)
     }
 
     /// Put a key-value pair: one frame.
@@ -2382,6 +2417,56 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// `StorageAdapter::get` allocates its future on every call, hits included, so state
+    /// that only a miss needs must stay out of it.
+    #[tokio::test]
+    async fn the_get_future_stays_small() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WalStorageAdapter::new(WalConfig {
+            log_dir: dir.path().to_path_buf(),
+            ..WalConfig::test_config()
+        })
+        .unwrap();
+        let size = std::mem::size_of_val(&*db.get(b"k"));
+        // The adapter, the key, one location and the await state.
+        assert!(size <= 96, "{size} bytes");
+    }
+
+    /// A long run of uncached reads never waits for anything, so it has to give the
+    /// worker back by itself.
+    #[tokio::test]
+    async fn a_task_reading_many_uncached_keys_yields_its_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WalStorageAdapter::new(WalConfig {
+            log_dir: dir.path().to_path_buf(),
+            ..WalConfig::test_config()
+        })
+        .unwrap();
+        db.put(b"k", b"v").await.unwrap();
+        let keys = vec![b"k".to_vec()];
+        let snapshots = async {
+            for _ in 0..1_000 {
+                db.inner.cache.clear().await;
+                assert_eq!(
+                    db.snapshot_get_many(keys.clone()).await.unwrap(),
+                    [Some(b"v".to_vec())]
+                );
+            }
+        };
+        let gets = async {
+            for _ in 0..1_000 {
+                db.inner.cache.clear().await;
+                assert_eq!(db.get(b"k").await.unwrap(), Some(b"v".to_vec()));
+            }
+        };
+        tokio::pin!(snapshots, gets);
+        assert!(futures::poll!(&mut snapshots).is_pending());
+        tokio::task::yield_now().await;
+        assert!(futures::poll!(&mut gets).is_pending());
+        snapshots.await;
+        gets.await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn stale_cached_value_is_a_single_miss_then_a_hit() {
         let dir = tempfile::tempdir().unwrap();
@@ -2389,7 +2474,7 @@ mod tests {
             .build()
             .unwrap();
         db.put(b"k", b"old").await.unwrap();
-        let stale = db.inner.cache.get_borrowed(&b"k"[..]).await.unwrap();
+        let stale = db.inner.cache.get(&b"k".to_vec()).await.unwrap();
         db.put(b"k", b"new").await.unwrap();
         db.inner.cache.put(b"k".to_vec(), stale).await;
         let before = db.metrics();
