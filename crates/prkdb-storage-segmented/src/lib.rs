@@ -174,35 +174,14 @@ impl SegmentedLogAdapter {
     async fn load_index(
         dir: &Path,
     ) -> Result<(HashMap<Vec<u8>, Option<Vec<u8>>>, usize), StorageError> {
-        // prefer checkpoint
-        let checkpoint_path = dir.join("index.snapshot");
-        if checkpoint_path.exists() {
-            if let Ok(bytes) = fs::read(&checkpoint_path) {
-                // The whole index: the decode limit scales with the file.
-                if let Ok((map, _)) = prkdb_types::codec::decode_serde_file::<
-                    HashMap<Vec<u8>, Option<Vec<u8>>>,
-                >(&bytes)
-                {
-                    // determine next_id from segments present
-                    let mut max_id = 0usize;
-                    for ent in (fs::read_dir(dir)
-                        .map_err(|e| StorageError::BackendError(format!("read_dir: {e}")))?)
-                    .flatten()
-                    {
-                        let name = ent.file_name().to_string_lossy().to_string();
-                        if let Some(id_str) = name
-                            .strip_prefix(SEGMENT_PREFIX)
-                            .and_then(|s| s.strip_suffix(&format!(".{SEGMENT_EXT}")))
-                        {
-                            if let Ok(id) = id_str.parse::<usize>() {
-                                max_id = max_id.max(id);
-                            }
-                        }
-                    }
-                    return Ok((map, max_id + 1));
-                }
-            }
-        }
+        // The snapshot is the starting point (the whole index: the decode limit scales with
+        // the file). The segments are replayed over it: every record it holds was synced to
+        // them first, and records written after it are only there.
+        let mut index: HashMap<Vec<u8>, Option<Vec<u8>>> = fs::read(dir.join("index.snapshot"))
+            .ok()
+            .and_then(|bytes| prkdb_types::codec::decode_serde_file(&bytes).ok())
+            .map(|(map, _)| map)
+            .unwrap_or_default();
 
         let mut files = fs::read_dir(dir)
             .map_err(|e| StorageError::BackendError(format!("read_dir: {e}")))?
@@ -224,7 +203,6 @@ impl SegmentedLogAdapter {
             .collect::<Vec<_>>();
         files.sort_by_key(|(id, _)| *id);
 
-        let mut index: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::new();
         let mut max_id = 0usize;
         for (id, path) in files {
             max_id = max_id.max(id);
@@ -517,6 +495,31 @@ mod tests {
     /// A write dropped while its record is being appended leaves the segment and the index
     /// possibly disagreeing, and replay stops at a partial record: nothing more is written,
     /// and `barrier` does not call it settled, until a reopen reads what is there.
+    /// A snapshot is older than the segments written after it.
+    #[tokio::test]
+    async fn reopening_replays_the_segments_written_after_a_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        // Small segments, so later writes are synced by rotation without a new snapshot.
+        let open = || SegmentedLogAdapter::new(dir.path(), 64, None, u64::MAX);
+        let db = open().await.unwrap();
+        db.put(b"changed", b"old").await.unwrap();
+        db.put(b"deleted", b"x").await.unwrap();
+        db.flush().await.unwrap();
+        db.put(b"changed", b"new").await.unwrap();
+        db.delete(b"deleted").await.unwrap();
+        for i in 0..8u8 {
+            db.put(&[i], &[i; 40]).await.unwrap();
+        }
+        drop(db);
+        let db = open().await.unwrap();
+        assert_eq!(db.get(b"changed").await.unwrap(), Some(b"new".to_vec()));
+        assert_eq!(db.get(b"deleted").await.unwrap(), None);
+        // The last record was still in the write buffer; the rest were synced.
+        for i in 0..7u8 {
+            assert_eq!(db.get(&[i]).await.unwrap(), Some(vec![i; 40]), "{i}");
+        }
+    }
+
     #[tokio::test]
     async fn an_interrupted_write_stays_unsettled_until_reopen() {
         let dir = tempdir().unwrap();
