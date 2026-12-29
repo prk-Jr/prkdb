@@ -225,13 +225,12 @@ impl<S: StorageAdapter + 'static> TtlStorage<S> {
 
     /// Deletes an expired record and then its metadata. A record its collection's
     /// `IndexedStorage` has since adopted stays in storage (deleting it here would leave its
-    /// index entries behind); it still reads as expired through this wrapper.
+    /// index entries behind); it still reads as expired through this wrapper. So does one
+    /// whose deletion failed: without its metadata it would never expire.
     async fn delete_expired(storage: &Arc<S>, key: &[u8]) {
         match Self::unless_indexed(storage, key, storage.delete(key)).await {
-            Err(StorageError::Validation(reason)) => {
-                tracing::warn!(%reason, "an expired record was not deleted");
-            }
-            _ => {
+            Err(reason) => tracing::warn!(%reason, "an expired record was not deleted"),
+            Ok(()) => {
                 let _ = storage.delete(&Self::ttl_meta_key(key)).await;
             }
         }
@@ -526,6 +525,38 @@ mod tests {
     }
 
     const T0: u64 = 1_700_000_000_000;
+
+    /// A record whose deletion failed must not lose the metadata that says it has expired.
+    #[tokio::test]
+    async fn an_expired_record_that_cannot_be_deleted_stays_expired() {
+        struct Undeletable(crate::storage::InMemoryAdapter);
+        #[async_trait::async_trait]
+        impl StorageAdapter for Undeletable {
+            async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+                self.0.get(key).await
+            }
+            async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+                self.0.put(key, value).await
+            }
+            async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+                if key == b"record" {
+                    return Err(StorageError::WriteNotConfirmed("injected".into()));
+                }
+                self.0.delete(key).await
+            }
+        }
+        let storage = Arc::new(Undeletable(crate::storage::InMemoryAdapter::new()));
+        let clock = ManualClock::starting_at(T0);
+        let writer = TtlStorage::with_clock(storage.clone(), clock.clock());
+        let ttl = Duration::from_millis(10);
+        writer.put_with_ttl(b"record", b"v", ttl).await.unwrap();
+        clock.set(T0 + 11);
+        // Without the in-memory deadline, as after a reopen.
+        let reader = TtlStorage::with_clock(storage, clock.clock());
+        for read in 0..2 {
+            assert_eq!(reader.get(b"record").await.unwrap(), None, "read {read}");
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_put_with_ttl_and_get() {

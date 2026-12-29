@@ -1137,6 +1137,7 @@ mod tests {
         struct Log {
             inner: InMemoryAdapter,
             queue: mpsc::UnboundedSender<Queued>,
+            barriers: Arc<Semaphore>,
         }
         #[async_trait::async_trait]
         impl StorageAdapter for Log {
@@ -1153,6 +1154,13 @@ mod tests {
             }
             async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
                 self.inner.delete(key).await
+            }
+            async fn barrier(&self) -> Result<(), StorageError> {
+                self.barriers.add_permits(1);
+                self.put(b"barrier", b"").await
+            }
+            fn allocation_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+                self.inner.allocation_lock()
             }
         }
         let (queue, mut queued) = mpsc::unbounded_channel::<Queued>();
@@ -1172,7 +1180,13 @@ mod tests {
                 done.send(()).ok(); // the caller may have gone
             }
         });
-        let cat = Arc::new(Catalog::new(Arc::new(Log { inner, queue }), vec![]));
+        let barriers = Arc::new(Semaphore::new(0));
+        let log: Arc<dyn StorageAdapter> = Arc::new(Log {
+            inner,
+            queue,
+            barriers: barriers.clone(),
+        });
+        let cat = Arc::new(Catalog::new(log.clone(), vec![]));
         let allocate = || {
             let cat = cat.clone();
             tokio::spawn(async move { cat.id_for_name("members").await })
@@ -1181,11 +1195,21 @@ mod tests {
         reached.acquire().await.unwrap().forget();
         abandoned.abort();
         assert!(abandoned.await.unwrap_err().is_cancelled());
+        // A raw write to the abandoned id must not take it for one nobody will have (KEY-23).
+        let raw = tokio::spawn(async move {
+            let record = crate::keys::encode_key(&[], CollectionId(1), b"k").unwrap();
+            let admitted = Catalog::admit_raw(&log, std::iter::once(&record[..]), "a test").await;
+            admitted.map(|write| write.map(|write| write.finish(None, 1)))
+        });
+        barriers.acquire().await.unwrap().forget();
+        assert!(!raw.is_finished());
         let next = allocate();
         for _ in 0..100 {
             tokio::task::yield_now().await; // past its own checks, onto its first put
         }
         release.add_permits(1);
         assert_eq!(next.await.unwrap().unwrap(), CollectionId(1));
+        let admitted_to_members = raw.await.unwrap().unwrap().is_some();
+        assert!(admitted_to_members);
     }
 }
