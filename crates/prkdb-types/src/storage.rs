@@ -265,9 +265,7 @@ pub trait StorageAdapter: Send + Sync + 'static {
 
     /// Optional: scan keys by prefix (lexicographic).
     async fn scan_prefix(&self, _prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
-        Err(StorageError::BackendError(
-            "scan_prefix not supported".into(),
-        ))
+        Err(StorageError::UnsupportedCapability("scan_prefix".into()))
     }
 
     /// How many live keys start with `prefix`, without reading their values.

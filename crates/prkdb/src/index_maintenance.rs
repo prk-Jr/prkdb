@@ -1932,8 +1932,9 @@ pub(crate) struct IndexRegistry {
 }
 
 /// Ids that no collection has but raw keys written since the storage was opened look like
-/// records of (KEY-23). An allocation never returns one: those keys would become records
-/// without index entries, possibly second owners of a unique value.
+/// records of (KEY-23). An allocation never returns one, even while the write is in flight:
+/// those keys would become records without index entries, possibly second owners of a unique
+/// value. For keys written earlier it counts what is stored.
 #[derive(Debug, Default)]
 pub(crate) struct RawIds {
     pub(crate) ids: DashMap<CollectionId, ()>,

@@ -279,6 +279,53 @@ async fn a_raw_key_of_an_unallocated_collection_never_joins_it() {
     assert_eq!(members(&reopened).await, [(2, "a".into())]);
 }
 
+/// KEY-23: the same for keys that an earlier process wrote, also a long run of them.
+#[tokio::test]
+async fn a_raw_key_written_before_a_reopen_never_joins_a_collection() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Arc::new(WalStorageAdapter::new(wal(dir.path())).unwrap());
+    let stray = |id| key(CollectionId(id), 1);
+    {
+        let ttl = TtlStorage::new(open());
+        for id in 1..=40 {
+            ttl.put(&stray(id), &json(1, "a")).await.unwrap();
+        }
+    }
+    let storage = open();
+    let db = IndexedStorage::new(storage.clone());
+    db.insert(&member(2, "a")).await.unwrap();
+    assert_eq!(members(&db).await, [(2, "a".into())]);
+    for id in 1..=40 {
+        let kept = storage.get(&stray(id)).await.unwrap();
+        assert_eq!(kept, Some(json(1, "a")), "{id}");
+    }
+}
+
+/// An adapter with only the required methods cannot count keys; it still gets collections.
+#[tokio::test]
+async fn an_adapter_without_prefix_scans_can_create_collections() {
+    struct Required(InMemoryAdapter);
+    #[async_trait::async_trait]
+    impl StorageAdapter for Required {
+        async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.0.get(key).await
+        }
+        async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+            self.0.put(key, value).await
+        }
+        async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+            self.0.delete(key).await
+        }
+    }
+    let names = PrkDb::builder()
+        .with_storage(Required(InMemoryAdapter::new()))
+        .build()
+        .unwrap();
+    names.put_collection_record("a", "1", b"{}").await.unwrap();
+    let stored = names.get_collection_record("a", "1").await.unwrap();
+    assert_eq!(stored, Some(b"{}".to_vec()));
+}
+
 /// KEY-23: the same while the raw write is still on its way to storage.
 #[tokio::test]
 async fn an_allocation_avoids_the_id_of_a_raw_write_in_flight() {

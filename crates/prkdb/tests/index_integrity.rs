@@ -10,7 +10,7 @@ use prkdb_macros::Collection;
 use prkdb_types::error::StorageError;
 use prkdb_types::storage::{StorageAdapter, WriteAck, WriteOp};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -480,11 +480,12 @@ impl StorageAdapter for Held {
     }
 }
 
-/// Counting or scanning a prefix walks every key in the database, so a write to a
-/// collection it has just created must not do either.
+/// Counting a prefix walks every key in the database, and scanning one also reads values.
+/// Creating a collection counts once, to see that no stored key is in its range already
+/// (KEY-23), and never scans; a write to a collection just created does neither.
 #[tokio::test]
-async fn creating_a_collection_does_not_scan_the_database() {
-    struct NoScans(InMemoryAdapter);
+async fn creating_a_collection_counts_keys_once_and_never_scans() {
+    struct NoScans(InMemoryAdapter, AtomicUsize);
     #[async_trait::async_trait]
     impl StorageAdapter for NoScans {
         async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
@@ -499,6 +500,10 @@ async fn creating_a_collection_does_not_scan_the_database() {
         async fn scan_prefix(&self, _: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
             Err(StorageError::Internal("scanned the database".into()))
         }
+        async fn count_prefix(&self, prefix: &[u8]) -> Result<usize, StorageError> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.count_prefix(prefix).await
+        }
         fn atomic_batches(&self) -> bool {
             true
         }
@@ -509,8 +514,11 @@ async fn creating_a_collection_does_not_scan_the_database() {
             self.0.allocation_lock()
         }
     }
-    let db = IndexedStorage::new(Arc::new(NoScans(InMemoryAdapter::new())));
+    let storage = Arc::new(NoScans(InMemoryAdapter::new(), AtomicUsize::new(0)));
+    let counts = || storage.1.load(Ordering::SeqCst);
+    let db = IndexedStorage::new(storage.clone());
     db.insert(&member(1, "r", "a@x")).await.unwrap();
+    assert_eq!(counts(), 1);
     let err = db.insert(&member(2, "r", "a@x")).await.unwrap_err();
     assert!(matches!(err, StorageError::UniqueViolation { .. }), "{err}");
     let mut tx = db.transaction();
@@ -518,6 +526,7 @@ async fn creating_a_collection_does_not_scan_the_database() {
     tx.insert(&Item { id: 2, price: 2.0 }).unwrap();
     tx.commit().await.unwrap();
     assert_eq!(db.query_by::<Item>("price", &2).await.unwrap().len(), 1);
+    assert_eq!(counts(), 2, "two collections");
 }
 
 /// The first typed write is cancelled while its ownership marker is queued, and a

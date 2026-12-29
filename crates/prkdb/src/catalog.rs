@@ -340,6 +340,37 @@ impl Catalog {
         }
     }
 
+    /// An id from `next` on that no stored key looks like a record of. `raw` knows the ids of
+    /// keys written since the storage was opened; for the others this counts the id's keys,
+    /// once per collection ever created (KEY-23). On the WAL and in-memory backends a count
+    /// looks at every key, but at no value.
+    async fn unused_id(
+        &self,
+        mut next: u32,
+        raw: &crate::index_maintenance::RawIds,
+    ) -> Result<u32, StorageError> {
+        let mut step = 1;
+        loop {
+            let id = CollectionId(next);
+            if raw.ids.contains_key(&id) {
+                next = next.checked_add(1).ok_or_else(exhausted)?;
+                continue;
+            }
+            let range = crate::keys::collection_prefix(&[], id);
+            match self.storage.count_prefix(&range).await {
+                Ok(0) => return Ok(next),
+                Ok(_) => {}
+                // Such an adapter cannot say, nor could it ever load an index.
+                Err(StorageError::UnsupportedCapability(_)) => return Ok(next),
+                Err(e) => return Err(e),
+            }
+            // Ids need not be dense: longer and longer steps pass a long run of used ones in
+            // a few counts.
+            next = next.checked_add(step).ok_or_else(exhausted)?;
+            step = step.saturating_mul(2);
+        }
+    }
+
     fn indexes(&self) -> &IndexRegistry {
         self.indexes
             .get_or_init(|| indexes_for(self.storage.allocation_lock(), &self.ns))
@@ -604,8 +635,8 @@ impl Catalog {
             Some(raw) => Some(raw.deciding.lock().await),
             None => None,
         };
-        while raw.is_some_and(|raw| raw.ids.contains_key(&CollectionId(next))) {
-            next = next.checked_add(1).ok_or_else(exhausted)?;
+        if let Some(raw) = raw {
+            next = self.unused_id(next, raw).await?;
         }
         let after = next.checked_add(1).ok_or_else(exhausted)?;
         let id = CollectionId(next);
