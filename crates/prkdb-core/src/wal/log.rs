@@ -26,10 +26,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
 /// Options the writer thread runs under. Constructed from [`WalConfig`] with
@@ -236,11 +236,12 @@ fn check_whole(path: &Path, scan: &SegmentScan, next_lsn: Lsn) -> Result<(), Wal
     Ok(())
 }
 
+/// Milliseconds on a monotonic clock, for the stall times in [`Shared`]. Setting the
+/// system clock must neither report a working writer as stalled nor hide a stalled one.
+/// Starts at 1, because `oldest_enqueued_ms` uses 0 for an empty queue.
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    1 + ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 /// State shared between `Wal` (and its clones' callers) and the writer thread.
@@ -1730,14 +1731,10 @@ fn writer_body(
                     Some(t) => match rx.recv_timeout(t) {
                         Ok(r) => r,
                         Err(RecvTimeoutError::Timeout) => {
-                            if let Err(e) = active.file.sync_data() {
-                                poison(shared, format!("periodic Fast sync failed: {e}"));
+                            if !catch_up_sync(shared, active, last_written_lsn) {
                                 drain_after_poison(shared, rx);
                                 return;
                             }
-                            shared
-                                .durable_lsn
-                                .store(last_written_lsn, Ordering::Release);
                             unsynced_since = None;
                             continue;
                         }
@@ -2107,9 +2104,44 @@ fn writer_body(
                         }
                     }
                 }
+                // H1: under saturation the writer never reaches the idle `recv_timeout`
+                // branch above, so the interval is checked here too. A busy writer starts
+                // a sync at its next batch boundary after `sync_interval` has passed since
+                // the first unsynced batch was written. The target does not bound the
+                // sync's completion or what a power cut can lose.
+                //
+                // This comes after the batch is answered (Fast acknowledges after the
+                // write, STO-30) and after its stall marker is cleared, so a request
+                // arriving during the sync is timed from its own arrival.
+                if unsynced_since.is_some_and(|since| since.elapsed() >= opts.sync_interval) {
+                    if !catch_up_sync(shared, active, last_written_lsn) {
+                        if let Some(p) = pending.take() {
+                            answer_poisoned(shared, p);
+                        }
+                        drain_after_poison(shared, rx);
+                        return;
+                    }
+                    unsynced_since = None;
+                }
             }
         }
     }
+}
+
+/// Syncs the writes Fast mode has already acknowledged. A failure poisons the log for
+/// everything from here on, per fsyncgate, without failing what was acknowledged, and
+/// returns `false`.
+fn catch_up_sync(shared: &Arc<Shared>, active: &ActiveSegment, last_written_lsn: Lsn) -> bool {
+    if let Err(e) = active.file.sync_data() {
+        poison(shared, format!("periodic Fast sync failed: {e}"));
+        return false;
+    }
+    shared
+        .durable_lsn
+        .store(last_written_lsn, Ordering::Release);
+    // A finished sync is progress: what queued up behind it gets the full stall bound.
+    shared.last_progress_ms.store(now_ms(), Ordering::Release);
+    true
 }
 
 fn request_payload_len(req: &Request) -> usize {
@@ -2250,13 +2282,6 @@ fn commit_batch(
     shared.next_lsn.store(lsn, Ordering::Release);
     *last_written_lsn = lsn - 1;
 
-    // H1: under saturation, batches keep draining via `try_recv` inside the Append arm and
-    // the writer never reaches the idle `recv_timeout` branch that would otherwise run the
-    // periodic Fast sync. Checking the interval here too means a continuously busy writer
-    // starts a sync at its next batch boundary after the `sync_interval` target passes
-    // since the first unsynced batch finished writing, whether idle or busy. The
-    // target does not bound fsync completion or the amount lost on a power cut.
-    let mut poison_reason: Option<String> = None;
     if sync_before_publish {
         if let Err(e) = active.file.sync_data() {
             fail_batch(shared, items, format!("sync_data failed: {e}"));
@@ -2266,37 +2291,15 @@ fn commit_batch(
             .durable_lsn
             .store(*last_written_lsn, Ordering::Release);
         *unsynced_since = None;
-    } else {
-        if unsynced_since.is_none() {
-            *unsynced_since = Some(Instant::now());
-        }
-        if unsynced_since.is_some_and(|since| since.elapsed() >= opts.sync_interval) {
-            match active.file.sync_data() {
-                Ok(()) => {
-                    shared
-                        .durable_lsn
-                        .store(*last_written_lsn, Ordering::Release);
-                    *unsynced_since = None;
-                }
-                Err(e) => {
-                    // This batch's own writes are already answered under Fast
-                    // semantics (ack-after-write, never ack-after-sync); a failed
-                    // *catch-up* sync poisons the log for everything from here on,
-                    // per fsyncgate, without retroactively failing what was already
-                    // acked.
-                    poison_reason = Some(format!("periodic Fast sync failed: {e}"));
-                }
-            }
-        }
+    } else if unsynced_since.is_none() {
+        // The writer loop starts the catch-up sync once this batch is answered.
+        *unsynced_since = Some(Instant::now());
     }
 
     shared
         .queued_bytes
         .fetch_sub(total_queued, Ordering::AcqRel);
     shared.last_progress_ms.store(now_ms(), Ordering::Release);
-    if let Some(reason) = poison_reason {
-        poison(shared, reason);
-    }
 
     // M1: a hook is caller code running on the writer thread; a panic in it must not take
     // the whole writer thread down (that would also lose every later-in-batch item's
@@ -2401,6 +2404,22 @@ mod tests {
             append_kind: FrameKind::Batch,
             lsn_limit: None,
         }
+    }
+
+    /// Stall times must not move when the system clock is set. A reading taken from the
+    /// wall clock is decades of milliseconds; a monotonic one is this process's age.
+    #[test]
+    fn stall_times_do_not_come_from_the_wall_clock() {
+        let before = now_ms();
+        assert_ne!(before, 0, "0 marks an empty queue");
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(5) {
+            std::thread::yield_now();
+        }
+        let after = now_ms();
+        assert!(after >= before + 4, "{before} then {after}");
+        let year_ms = 365 * 24 * 3_600 * 1_000;
+        assert!(after < year_ms, "{after} ms is not a process age");
     }
 
     #[test]
