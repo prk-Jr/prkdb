@@ -124,6 +124,49 @@ async fn integers_beyond_64_bits_are_indexed_exactly() {
 }
 
 #[derive(Collection, Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Route {
+    #[id]
+    id: u64,
+    #[index(unique)]
+    path: (String, Vec<u128>),
+    #[index]
+    span: [i128; 2],
+}
+
+/// Integers past 64 bits stay exact inside tuples and sequences too: neighbours are two
+/// unique values, and ranges and exact lookups tell them apart, also after a reopen.
+#[tokio::test]
+async fn wide_integers_nested_in_index_values_are_exact() {
+    let base = 1u128 << 100;
+    let low = -(1i128 << 100);
+    let route = |id, last: u128, span| Route {
+        id,
+        path: ("a".into(), vec![7, last]),
+        span,
+    };
+    let storage = Arc::new(InMemoryAdapter::new());
+    let db = IndexedStorage::new(storage.clone());
+    db.insert(&route(1, base, [low - 1, 5])).await.unwrap();
+    db.insert(&route(2, base + 1, [low, 1])).await.unwrap();
+    db.insert(&route(3, base + 2, [low, 2])).await.unwrap();
+    let error = db.insert(&route(4, base + 1, [0, 0])).await.unwrap_err();
+    assert!(
+        matches!(error, StorageError::UniqueViolation { .. }),
+        "{error}"
+    );
+    for db in [db, IndexedStorage::new(storage)] {
+        let ids = |found: Vec<Route>| found.iter().map(|r| r.id).collect::<Vec<_>>();
+        let path = ("a".to_string(), vec![7, base + 1]);
+        assert_eq!(ids(db.query_by("path", &path).await.unwrap()), [2]);
+        let found = db
+            .query_range("span", &[low, i128::MIN], &[low, 2])
+            .await
+            .unwrap();
+        assert_eq!(ids(found), [2]);
+    }
+}
+
+#[derive(Collection, Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct Item {
     #[id]
     id: u64,

@@ -72,9 +72,10 @@
 //! An index key is the field's value in an order-preserving, self-delimiting encoding of
 //! its JSON form (see [`encode_json_value`]): numbers sort by value whatever their type,
 //! width or sign (so `query_by("age", &30)` finds a `u32` field, as the JSON encoding did,
-//! and integer bounds select from an `f64` field), exactly for integers up to 128 bits
-//! (64 inside a sequence or map, where `serde_json` reads larger ones as floats), strings
-//! bytewise, sequences and maps element by element. The JSON
+//! and integer bounds select from an `f64` field), exactly for integers up to 128 bits at any
+//! depth, strings bytewise, sequences element by element, maps entry by entry in the byte
+//! order of their keys (JSON keys are strings, so an integer key sorts as its digits). A
+//! wider integer or a number beyond `f64` is refused, never rounded. The JSON
 //! text it replaced sorted `9` after `10` and `-1` after `5`, so range queries were wrong
 //! across digit counts. A string's encoding without its terminator is a byte prefix of the
 //! encoding of every string it prefixes, which is what `query_prefix` scans.
@@ -117,9 +118,173 @@ pub(crate) fn encode_json_value(json: &[u8]) -> Result<Vec<u8>, StorageError> {
     if let Some(key) = encode_simple_json(json) {
         return Ok(key);
     }
-    let value: serde_json::Value = serde_json::from_slice(json)
+    // Checks syntax, string escapes and nesting depth, so the walk below only has to walk.
+    serde_json::from_slice::<serde_json::Value>(json)
         .map_err(|e| StorageError::Serialization(format!("index value is not JSON: {e}")))?;
-    Ok(encode_value(&value))
+    let text = std::str::from_utf8(json)
+        .map_err(|e| StorageError::Serialization(format!("index value is not UTF-8: {e}")))?;
+    let mut out = Vec::with_capacity(json.len() + 16);
+    let mut walk = JsonWalk { text, at: 0 };
+    walk.value(&mut out)?;
+    Ok(out)
+}
+
+/// Encodes one JSON value straight from its text. `serde_json::Value` would read an integer
+/// over 64 bits inside a sequence or map as the nearest `f64`, merging neighbours (so two
+/// different values would share a unique index's key) and misplacing range bounds.
+struct JsonWalk<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> JsonWalk<'a> {
+    fn malformed(&self) -> StorageError {
+        StorageError::Serialization(format!("index value is not JSON at byte {}", self.at))
+    }
+
+    /// The next byte that is not whitespace, not consumed.
+    fn peek(&mut self) -> Result<u8, StorageError> {
+        let bytes = self.text.as_bytes();
+        while let Some(b' ' | b'\t' | b'\n' | b'\r') = bytes.get(self.at) {
+            self.at += 1;
+        }
+        bytes.get(self.at).copied().ok_or_else(|| self.malformed())
+    }
+
+    fn value(&mut self, out: &mut Vec<u8>) -> Result<(), StorageError> {
+        match self.peek()? {
+            b'n' => self.word(4, TAG_NULL, out),
+            b't' => self.word(4, TAG_TRUE, out),
+            b'f' => self.word(5, TAG_FALSE, out),
+            b'"' => {
+                out.push(TAG_STR);
+                write_str_body(self.string()?.as_bytes(), out);
+                out.extend_from_slice(&[0x00, 0x01]);
+                Ok(())
+            }
+            b'[' => {
+                out.push(TAG_SEQ);
+                self.at += 1;
+                while self.peek()? != b']' {
+                    self.value(out)?;
+                    if self.peek()? == b',' {
+                        self.at += 1;
+                    }
+                }
+                self.at += 1;
+                out.push(END);
+                Ok(())
+            }
+            b'{' => {
+                self.at += 1;
+                // Sorted, with the last of equal keys kept, as `serde_json::Value` has them.
+                let mut entries = BTreeMap::new();
+                while self.peek()? != b'}' {
+                    let key = self.string()?;
+                    self.peek()?;
+                    self.at += 1; // ':'
+                    let mut value = Vec::new();
+                    self.value(&mut value)?;
+                    entries.insert(key, value);
+                    if self.peek()? == b',' {
+                        self.at += 1;
+                    }
+                }
+                self.at += 1;
+                out.push(TAG_MAP);
+                for (key, value) in entries {
+                    out.push(ENTRY);
+                    write_str_body(key.as_bytes(), out);
+                    out.extend_from_slice(&[0x00, 0x01]);
+                    out.extend_from_slice(&value);
+                }
+                out.push(END);
+                Ok(())
+            }
+            _ => {
+                let rest = &self.text[self.at..];
+                let len = rest
+                    .find(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
+                    .unwrap_or(rest.len());
+                if len == 0 {
+                    return Err(self.malformed());
+                }
+                self.at += len;
+                write_number_text(&rest[..len], out)
+            }
+        }
+    }
+
+    fn word(&mut self, len: usize, tag: u8, out: &mut Vec<u8>) -> Result<(), StorageError> {
+        self.at += len;
+        out.push(tag);
+        Ok(())
+    }
+
+    /// The string starting here, unescaped.
+    fn string(&mut self) -> Result<std::borrow::Cow<'a, str>, StorageError> {
+        if self.peek()? != b'"' {
+            return Err(self.malformed());
+        }
+        let bytes = self.text.as_bytes();
+        let start = self.at;
+        let mut escaped = false;
+        let mut end = start + 1;
+        loop {
+            match bytes.get(end) {
+                Some(b'"') => break,
+                Some(b'\\') => {
+                    escaped = true;
+                    end += 2;
+                }
+                Some(_) => end += 1,
+                None => return Err(self.malformed()),
+            }
+        }
+        self.at = end + 1;
+        if !escaped {
+            return Ok(self.text[start + 1..end].into());
+        }
+        serde_json::from_str::<String>(&self.text[start..=end])
+            .map(Into::into)
+            .map_err(|e| StorageError::Serialization(format!("index value is not JSON: {e}")))
+    }
+}
+
+/// A JSON number, exactly: an integer up to 128 bits, or an `f64`.
+fn write_number_text(text: &str, out: &mut Vec<u8>) -> Result<(), StorageError> {
+    if let Some((negative, magnitude)) = integer(text) {
+        write_number(negative, magnitude, 0, out);
+        return Ok(());
+    }
+    let float = text.contains(['.', 'e', 'E']);
+    match text.parse::<f64>() {
+        // `-0` is an integer literal with no integer value of its own.
+        Ok(f) if f.is_finite() && (float || f == 0.0) => {
+            write_float(f, out);
+            Ok(())
+        }
+        Ok(_) => Err(StorageError::Validation(format!(
+            "index value {text} has no exact place in an index: integers are supported from \
+             i128::MIN to u128::MAX and other numbers within the range of f64; nothing was \
+             written or queried"
+        ))),
+        Err(e) => Err(StorageError::Serialization(format!(
+            "index value {text} is not a number: {e}"
+        ))),
+    }
+}
+
+/// An integer literal of at most 128 bits as its sign and magnitude.
+fn integer(text: &str) -> Option<(bool, u128)> {
+    if let Ok(u) = text.parse::<u64>() {
+        return Some((false, u.into()));
+    }
+    if let Ok(u) = text.parse::<u128>() {
+        return Some((false, u));
+    }
+    let i = text.parse::<i128>().ok().filter(|i| *i < 0)?;
+    Some((true, i.unsigned_abs()))
 }
 
 /// [`encode_json_value`] without building a `serde_json::Value`, for the common field
@@ -138,15 +303,7 @@ fn encode_simple_json(json: &[u8]) -> Option<Vec<u8>> {
             Some(out)
         }
         b'-' | b'0'..=b'9' => {
-            let text = std::str::from_utf8(json).ok()?;
-            let (negative, magnitude) = if let Ok(u) = text.parse::<u64>() {
-                (false, u.into())
-            } else if let Ok(u) = text.parse::<u128>() {
-                (false, u)
-            } else {
-                let i = text.parse::<i128>().ok().filter(|i| *i < 0)?;
-                (true, i.unsigned_abs())
-            };
+            let (negative, magnitude) = integer(std::str::from_utf8(json).ok()?)?;
             let mut out = Vec::with_capacity(number_len(magnitude));
             write_number(negative, magnitude, 0, &mut out);
             Some(out)
@@ -189,51 +346,6 @@ pub(crate) fn encode_string_prefix(prefix: &str) -> Vec<u8> {
     let mut out = vec![TAG_STR];
     write_str_body(prefix.as_bytes(), &mut out);
     out
-}
-
-fn encode_value(value: &serde_json::Value) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16);
-    write_value(value, &mut out);
-    out
-}
-
-fn write_value(value: &serde_json::Value, out: &mut Vec<u8>) {
-    use serde_json::Value;
-    match value {
-        Value::Null => out.push(TAG_NULL),
-        Value::Bool(b) => out.push(if *b { TAG_TRUE } else { TAG_FALSE }),
-        Value::Number(n) => {
-            if let Some(u) = n.as_u64() {
-                write_number(false, u.into(), 0, out);
-            } else if let Some(i) = n.as_i64() {
-                write_number(i < 0, i.unsigned_abs().into(), 0, out);
-            } else {
-                write_float(n.as_f64().unwrap_or(f64::NAN), out);
-            }
-        }
-        Value::String(s) => {
-            out.push(TAG_STR);
-            write_str_body(s.as_bytes(), out);
-            out.extend_from_slice(&[0x00, 0x01]);
-        }
-        Value::Array(items) => {
-            out.push(TAG_SEQ);
-            for item in items {
-                write_value(item, out);
-            }
-            out.push(END);
-        }
-        Value::Object(map) => {
-            out.push(TAG_MAP);
-            for (key, item) in map {
-                out.push(ENTRY);
-                write_str_body(key.as_bytes(), out);
-                out.extend_from_slice(&[0x00, 0x01]);
-                write_value(item, out);
-            }
-            out.push(END);
-        }
-    }
 }
 
 /// A string's bytes with each `0x00` escaped as `0x00 0xFF`; the terminator `0x00 0x01`
@@ -3145,6 +3257,167 @@ mod tests {
         assert!(!key("ac").starts_with(&p));
     }
 
+    /// The encoding defined on parsed values: what [`JsonWalk`] must produce for every value
+    /// that `serde_json::Value` holds exactly.
+    fn by_value(value: &serde_json::Value) -> Vec<u8> {
+        fn write(value: &serde_json::Value, out: &mut Vec<u8>) {
+            use serde_json::Value;
+            match value {
+                Value::Null => out.push(TAG_NULL),
+                Value::Bool(b) => out.push(if *b { TAG_TRUE } else { TAG_FALSE }),
+                Value::Number(n) => {
+                    if let Some(u) = n.as_u64() {
+                        write_number(false, u.into(), 0, out);
+                    } else if let Some(i) = n.as_i64() {
+                        write_number(i < 0, i.unsigned_abs().into(), 0, out);
+                    } else {
+                        write_float(n.as_f64().unwrap(), out);
+                    }
+                }
+                Value::String(s) => {
+                    out.push(TAG_STR);
+                    write_str_body(s.as_bytes(), out);
+                    out.extend_from_slice(&[0x00, 0x01]);
+                }
+                Value::Array(items) => {
+                    out.push(TAG_SEQ);
+                    items.iter().for_each(|item| write(item, out));
+                    out.push(END);
+                }
+                Value::Object(map) => {
+                    out.push(TAG_MAP);
+                    for (key, item) in map {
+                        out.push(ENTRY);
+                        write_str_body(key.as_bytes(), out);
+                        out.extend_from_slice(&[0x00, 0x01]);
+                        write(item, out);
+                    }
+                    out.push(END);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        write(value, &mut out);
+        out
+    }
+
+    #[test]
+    fn encoding_from_text_matches_the_encoding_of_the_parsed_value() {
+        for json in [
+            "null",
+            " true ",
+            "false",
+            "-0",
+            "-0.0",
+            "1e2",
+            "5e-324",
+            "0.1",
+            "[]",
+            "{}",
+            "[ 1 , [ -2 , 1.5 ] , \"a\" , null ]",
+            r#"{"b": 1, "a": [true, {"z": -9223372036854775808}], "": 18446744073709551615}"#,
+            r#"{"a": 1, "b": 2, "a": 3}"#,
+            r#""a\"b\\""#,
+            r#"["\u0000", "\ud83d\ude00", "caf\u00e9\n", "]", "}", ","]"#,
+            r#"{"\u0061\"": {"]": "\\"}}"#,
+        ] {
+            let value = serde_json::from_str(json).unwrap();
+            assert_eq!(
+                encode_json_value(json.as_bytes()).unwrap(),
+                by_value(&value),
+                "{json}"
+            );
+        }
+    }
+
+    /// Unique ownership and range bounds are decided on these bytes, so neighbours past 64
+    /// bits must stay distinct and ordered inside a compound value as well.
+    #[test]
+    fn wide_integers_nested_in_compound_values_keep_their_exact_order() {
+        let ascending = [
+            i128::MIN,
+            i128::MIN + 1,
+            -(1i128 << 64) - 1,
+            -(1i128 << 64),
+            i128::from(i64::MIN) - 1,
+            i128::from(i64::MIN),
+            -1,
+            0,
+            i128::from(u64::MAX),
+            i128::from(u64::MAX) + 1,
+            i128::from(u64::MAX) + 2,
+            i128::MAX - 1,
+            i128::MAX,
+        ];
+        let map = |n: i128| std::collections::BTreeMap::from([("k", n)]);
+        for pair in ascending.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            assert!(key(vec![a]) < key(vec![b]), "sequence {a} {b}");
+            assert!(key(("x", a, 9)) < key(("x", b, 0)), "tuple {a} {b}");
+            assert!(key(map(a)) < key(map(b)), "map {a} {b}");
+            assert!(
+                key(vec![(1, map(a))]) < key(vec![(1, map(b))]),
+                "nested {a} {b}"
+            );
+        }
+        assert!(key([u128::MAX - 1]) < key([u128::MAX]));
+        assert!(key([i128::MAX as u128]) < key([i128::MAX as u128 + 1]));
+        // Integers and floats share one order at any depth.
+        assert_eq!(key([1u128 << 100]), key([(1u128 << 100) as f64]));
+        assert!(key([(1u128 << 100) as f64]) < key([(1u128 << 100) + 1]));
+        assert!(key([-(1i128 << 100) - 1]) < key([-((1u128 << 100) as f64)]));
+        assert_eq!(
+            key((7u8, -3i8)),
+            key((7u128, -3i128)),
+            "width does not matter"
+        );
+    }
+
+    #[test]
+    fn numbers_without_an_exact_place_are_refused_not_rounded() {
+        let wide = "340282366920938463463374607431768211456"; // u128::MAX + 1
+        let low = "-170141183460469231731687303715884105729"; // i128::MIN - 1
+        for json in [
+            wide.to_string(),
+            low.to_string(),
+            format!("[{wide}]"),
+            format!(r#"{{"k": [1, {low}]}}"#),
+        ] {
+            let error = encode_json_value(json.as_bytes()).unwrap_err();
+            assert!(
+                matches!(&error, StorageError::Validation(m) if m.contains("i128::MIN")),
+                "{json}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_or_too_deep_index_json_is_an_error() {
+        let deep = "[".repeat(100_000);
+        let closed = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        for json in [
+            deep.as_bytes(),
+            closed.as_bytes(),
+            b"[\"\xff\"]",
+            br#"["\ud800"]"#,
+            br#"["\q"]"#,
+            b"[1 2]",
+            b"[1,]",
+            b"{\"a\" 1}",
+            b"[1] 2",
+            b"[01]",
+            b"[1e999]",
+        ] {
+            assert!(
+                matches!(encode_json_value(json), Err(StorageError::Serialization(_))),
+                "{:?}",
+                &json[..json.len().min(20)]
+            );
+        }
+        let allowed = format!("{}{}", "[".repeat(100), "]".repeat(100));
+        assert!(encode_json_value(allowed.as_bytes()).is_ok());
+    }
+
     #[test]
     fn the_simple_json_fast_path_matches_the_general_encoder() {
         for json in [
@@ -3159,11 +3432,7 @@ mod tests {
         ] {
             let json = json.as_bytes();
             let value: serde_json::Value = serde_json::from_slice(json).unwrap();
-            assert_eq!(
-                encode_simple_json(json),
-                Some(encode_value(&value)),
-                "{json:?}"
-            );
+            assert_eq!(encode_simple_json(json), Some(by_value(&value)), "{json:?}");
         }
         for json in ["1.5", r#""a\nb""#, "true", "null", "[1]", "-0"] {
             let json = json.as_bytes();
