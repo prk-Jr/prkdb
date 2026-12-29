@@ -5,14 +5,19 @@
 //! - Query/filter performance
 //! - Aggregation performance
 //! - Batch operation performance
+//! - Indexed reads and writes on a filled database, in memory and on the WAL
+//! - Concurrent updates that change an indexed value
 //!
 //! Run with: cargo bench --bench query_bench
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use prkdb::indexed_storage::IndexedStorage;
-use prkdb::storage::InMemoryAdapter;
+use prkdb::storage::{InMemoryAdapter, WalStorageAdapter};
+use prkdb_core::wal::{SyncMode, WalConfig};
 use prkdb_macros::Collection;
+use prkdb_types::storage::StorageAdapter;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 // =============================================================================
@@ -302,6 +307,129 @@ fn bench_batch_ops(c: &mut Criterion) {
 }
 
 // =============================================================================
+// INDEXED OPERATIONS ON A FILLED DATABASE
+// =============================================================================
+
+const FILLED: u64 = 10_000;
+const WRITERS: u64 = 8;
+
+/// Runs `run` on a database of [`FILLED`] users in memory and on the WAL in both modes.
+macro_rules! on_each_backend {
+    ($rt:expr, $run:expr) => {{
+        $run("memory", filled($rt, InMemoryAdapter::new()));
+        for (name, sync_mode) in [
+            ("wal_durable", SyncMode::Durable),
+            ("wal_fast", SyncMode::Fast),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = WalConfig {
+                log_dir: dir.path().to_path_buf(),
+                sync_mode,
+                ..WalConfig::benchmark_config()
+            };
+            let wal = $rt.block_on(async { WalStorageAdapter::new(config).unwrap() });
+            $run(name, filled($rt, wal));
+        }
+    }};
+}
+
+fn filled<S: StorageAdapter + 'static>(
+    rt: &tokio::runtime::Runtime,
+    storage: S,
+) -> Arc<IndexedStorage<S>> {
+    let db = Arc::new(IndexedStorage::new(Arc::new(storage)));
+    let users: Vec<_> = (0..FILLED).map(create_user).collect();
+    rt.block_on(db.insert_batch(&users)).unwrap();
+    db
+}
+
+fn bench_indexed<S: StorageAdapter + 'static>(
+    c: &mut Criterion,
+    rt: &tokio::runtime::Runtime,
+    backend: &str,
+    db: &Arc<IndexedStorage<S>>,
+) {
+    let next = AtomicU64::new(FILLED);
+    let fresh = || create_user(next.fetch_add(1, Ordering::Relaxed));
+    let mut group = c.benchmark_group("indexed");
+
+    // Reads first, while every backend holds the same records.
+    group.bench_function(BenchmarkId::new("query_by", backend), |b| {
+        b.iter(|| {
+            let found = rt
+                .block_on(db.query_by::<User>("name", &"User_5000"))
+                .unwrap();
+            assert_eq!(found.len(), 1);
+            black_box(found)
+        })
+    });
+    group.bench_function(BenchmarkId::new("query_range", backend), |b| {
+        b.iter(|| {
+            let found = rt
+                .block_on(db.query_range::<User>("name", &"User_500", &"User_501"))
+                .unwrap();
+            assert_eq!(found.len(), 11);
+            black_box(found)
+        })
+    });
+    group.bench_function(BenchmarkId::new("insert", backend), |b| {
+        b.iter(|| rt.block_on(db.insert(&fresh())).unwrap())
+    });
+    group.bench_function(BenchmarkId::new("transaction_10", backend), |b| {
+        b.iter(|| {
+            let mut tx = db.transaction();
+            for _ in 0..10 {
+                tx.insert(&fresh()).unwrap();
+            }
+            rt.block_on(tx.commit()).unwrap()
+        })
+    });
+    group.finish();
+}
+
+/// [`WRITERS`] tasks, each moving its own record to a new indexed value.
+fn concurrent_index_updates<S: StorageAdapter + 'static>(
+    c: &mut Criterion,
+    rt: &tokio::runtime::Runtime,
+    backend: &str,
+    db: &Arc<IndexedStorage<S>>,
+) {
+    let round = AtomicU64::new(0);
+    let mut group = c.benchmark_group("concurrent_index_updates");
+    group.throughput(Throughput::Elements(WRITERS));
+    group.bench_function(backend, |b| {
+        b.iter(|| {
+            let round = round.fetch_add(1, Ordering::Relaxed);
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|id| {
+                    let db = db.clone();
+                    rt.spawn(async move {
+                        db.update::<User, _>(&id, |u| u.name = format!("Moved_{id}_{round}"))
+                            .await
+                            .unwrap()
+                            .unwrap()
+                    })
+                })
+                .collect();
+            rt.block_on(async {
+                for writer in writers {
+                    black_box(writer.await.unwrap());
+                }
+            })
+        })
+    });
+    group.finish();
+}
+
+fn bench_filled(c: &mut Criterion) {
+    let rt = &tokio::runtime::Runtime::new().unwrap();
+    on_each_backend!(rt, |backend, db| {
+        bench_indexed(c, rt, backend, &db);
+        concurrent_index_updates(c, rt, backend, &db);
+    });
+}
+
+// =============================================================================
 // CRITERION MAIN
 // =============================================================================
 
@@ -310,6 +438,7 @@ criterion_group!(
     bench_insert,
     bench_query,
     bench_aggregation,
-    bench_batch_ops
+    bench_batch_ops,
+    bench_filled
 );
 criterion_main!(benches);
