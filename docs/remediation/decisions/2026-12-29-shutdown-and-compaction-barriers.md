@@ -32,9 +32,13 @@ The log start is durable before the first unlink, so no acknowledged data depend
 
 In the same ext4 model, the release phase took 2.5 to 4.6 ms instead of 191 to 214 ms on an idle disk. Writer p99 over a whole compaction run did not improve consistently, so no p99 gain is claimed.
 
+A stop request is not polled during the release. Once the log start has moved, the release only checks and unlinks dead segments and then syncs once. Stopping part-way would leave that cleanup to the next open.
+
 ## The writer liveness failure was a real stall
 
-In run 52454236549, shard 8, unrelated tests in separate processes and directories stalled together. One took 30.9 s against a median of 0.18 s, another 6.3 s against 0.02 s. The put waited more than 3.2 s for a Durable sync. The writer had made no progress for over a second, so reporting it unhealthy was correct. Neither the detector nor its limits changed.
+In run 52454236549, shard 8, unrelated tests in separate processes and directories stalled together. One took 30.9 s against a median of 0.18 s, another 6.3 s against 0.02 s. The put waited more than 3.2 s for a Durable sync. The writer had made no progress for over a second, so reporting it unhealthy was correct. The limits did not change.
+
+The review did find two defects nearby. They do not explain that failure. The detector read the system clock, so setting the clock could cause a false report or hide a real one (STO-31). And a Fast put waited for the periodic sync that its batch triggered, although Fast acknowledges after the write (STO-30). Both are fixed.
 
 ## Decisions needed
 

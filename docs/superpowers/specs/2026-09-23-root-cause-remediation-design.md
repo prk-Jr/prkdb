@@ -111,6 +111,9 @@ Sources: **A** = 2026-09-23 correctness audit (A#n), **R** = 2026-09-07 senior r
 | STO-27 | MED | The backup snapshot reader silently accepted EOF partway through a key length. Require all four bytes once a new entry starts. Clean EOF between entries remains valid because concurrent deletes can reduce the entry count. | `storage/snapshot.rs:152` at 09ba70e | Reproduced in plain and gzip snapshots. | 2 |
 | STO-28 | MED | Compaction lost track of the current scratch file when replacement failed before rename. Keep it pending until the segment generation changes. If directory sync fails after rename, relocate the installed segment and clean up only the remaining rewrites. | `storage/compaction.rs:772` at fd6afa9 | Injected rename and directory sync failures and checked cleanup, live outbox offsets and reopen. | 2 |
 | STO-29 | MED | Compaction and retention synced the directory after every released segment, competing with the writer and lengthening a shutdown during the release. The durable log start already excludes those segments. Sync once after the last removal, and accept gaps between released segments on recovery. | core `wal/log.rs:1485` at 1baf1cb | Counted 12 syncs for 12 segments, now 1. Reopened every subset of released segments. Effect on the Linux p99 failure unproven. | 2 |
+| STO-30 | MED | In Fast mode, a batch that came due for the periodic sync waited for it before its callers were answered, although Fast acknowledges after the write. Answer first, then sync. A failed sync still poisons only later writes. | core `wal/log.rs:2272` at 8dfc0fc | Held the sync and saw the append blocked, now answered. | 2 |
+| STO-31 | MED | Writer stall times came from the system clock, so setting it could report a working writer as stalled or hide a stalled one. Use a monotonic clock. | core `wal/log.rs:239` at 8dfc0fc | Read. | 2 |
+| STO-32 | LOW | `session()` and `cursor_diverged()` take the log state lock, which `LOG_STATE` updates hold across their syncs. A reader waits for them. Acceptance test: `session_reads_do_not_wait_for_a_state_sync`. | core `wal/log.rs` | Read. | 2 |
 
 ### 3.2 Keys, indexes, partitioning (KEY)
 
@@ -559,6 +562,7 @@ No unrelated refactoring.
 
 | Rev | Date | Change |
 |---|---|---|
+| 47 | 2026-12-29 | Added STO-30 (Fast replies waited for the catch-up sync), STO-31 (stall times on the system clock) and STO-32 (log state reads wait for syncs, open). |
 | 46 | 2026-12-29 | Added STO-29 for the directory sync per released segment. |
 | 45 | 2026-12-29 | PR #107 review added STO-28 for scratch files left by failed segment replacement. |
 | 44 | 2026-12-28 | PR #107 review added RFT-12. A follower requires a successful same-term ReadIndex with a positive index and one `x-prkdb-read-quorum: v1` response header after quorum confirmation. It waits for local application within the same five-second budget. Older leaders omit this header, so follower reads fail until the leader upgrades. This leaves RFT-06 open. |

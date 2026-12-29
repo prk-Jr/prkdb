@@ -1373,3 +1373,40 @@ regression_tests = [
     "test:crates/prkdb/tests/compaction_test.rs::releasing_dead_segments_costs_one_directory_sync",
 ]
 changes = ["22b1f37a964c98e168feddce24fec91cc3fbc6eb"]
+
+[[finding]]
+id = "STO-30"
+title = "A Fast append waits for the periodic sync its batch triggers before it is answered"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["pr-107-storage-review-2026-12-29"]
+evidence = ["crates/prkdb-core/src/wal/log.rs:2272"]
+regression_tests = [
+    "test:crates/prkdb-core/tests/wal_shutdown.rs::a_held_catch_up_sync_does_not_delay_the_fast_reply",
+    "test:crates/prkdb-core/tests/wal_shutdown.rs::a_failed_catch_up_sync_keeps_the_ack_and_poisons_the_next_write",
+]
+changes = ["c1af8089a5d0444dde3560f0bc462f95368c82f0"]
+
+[[finding]]
+id = "STO-31"
+title = "Writer stall detection uses the system clock, so setting it misreports health"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["pr-107-storage-review-2026-12-29"]
+evidence = ["crates/prkdb-core/src/wal/log.rs:239"]
+regression_tests = ["test:crates/prkdb-core/src/wal/log.rs::stall_times_do_not_come_from_the_wall_clock"]
+changes = ["c1af8089a5d0444dde3560f0bc462f95368c82f0"]
+
+[[finding]]
+id = "STO-32"
+title = "Log state reads wait for a LOG_STATE sync, because its lock is held across the write"
+area = "storage"
+severity = "low"
+phase = 2
+status = "open"
+sources = ["pr-107-storage-review-2026-12-29"]
+evidence = ["crates/prkdb-core/src/wal/log.rs:1420"]
