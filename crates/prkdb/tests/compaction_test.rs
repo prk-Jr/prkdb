@@ -1554,3 +1554,64 @@ async fn releasing_dead_segments_costs_one_directory_sync() {
     let db = WalStorageAdapter::new_with_config(config()).unwrap();
     assert_eq!(contents(&db).await, expected);
 }
+
+/// The first pass sees one live key after a dead prefix. Supersede it after
+/// releasing that prefix, before the second pass writes the replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_releases_a_newly_dead_prefix_unless_stopped() {
+    use prkdb::storage::compaction::CompactionStep;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    for stop_after_swap in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = || no_retention(compaction_cfg(dir.path(), 4096));
+        let db = WalStorageAdapter::new_with_config(config()).unwrap();
+        // Two frames per segment. Only the middle segment needs a rewrite,
+        // so a stop after its rename reaches the final release check.
+        for i in 0..5u8 {
+            let key = if i == 2 { b"live" } else { b"dead" };
+            db.put(key, &[i; 1500]).await.unwrap();
+        }
+        db.flush().await.unwrap();
+        let releases = Arc::new(AtomicUsize::new(0));
+        let observed = releases.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let writer = db.clone();
+        let report = db
+            .compact_with_hook_until(
+                move |step| {
+                    match step {
+                        CompactionStep::SegmentsRemoved
+                            if observed.fetch_add(1, Ordering::SeqCst) == 0 =>
+                        {
+                            tokio::runtime::Handle::current()
+                                .block_on(writer.put(b"live", b"new"))
+                                .unwrap();
+                        }
+                        CompactionStep::SegmentReplaced { .. } if stop_after_swap => {
+                            flag.store(true, Ordering::Release);
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                },
+                stop,
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.segments_rewritten, 1);
+        assert_eq!(
+            releases.load(Ordering::SeqCst),
+            if stop_after_swap { 1 } else { 2 }
+        );
+        db.flush().await.unwrap();
+        drop(db);
+        let reopened = WalStorageAdapter::new_with_config(config()).unwrap();
+        assert_eq!(
+            reopened.get(b"live").await.unwrap().as_deref(),
+            Some(&b"new"[..])
+        );
+        assert_eq!(reopened.get(b"dead").await.unwrap(), Some(vec![4; 1500]));
+    }
+}
