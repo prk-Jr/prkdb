@@ -3971,8 +3971,11 @@ mod tests {
                 write.await,
                 Err(StorageError::WriteNotConfirmed(_))
             ));
-            settlement_entered
+            // If settlement skips the WAL, the observer stays registered forever.
+            // Bound the observation with the same paused clock as the write.
+            tokio::time::timeout(bound, settlement_entered)
                 .await
+                .expect("settlement did not enter the WAL barrier")
                 .expect("one settlement timer was registered");
             let configured_deadline = tokio::time::sleep(bound);
             tokio::pin!(configured_deadline);
@@ -4391,6 +4394,36 @@ mod adapter_boundary_tests {
         assert!(db.inner.cache.get(&key).await.is_some());
         db.write(vec![del]).await.unwrap();
         assert!(db.inner.cache.get(&key).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn submit_batch_counts_put_keys_values_and_delete_keys() {
+        use prkdb_types::storage::WriteOp;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        db.put(b"gone", b"old").await.unwrap();
+        let before = db.metrics();
+        db.submit_batch(vec![
+            WriteOp::Put {
+                key: bytes::Bytes::from_static(b"abc"),
+                value: bytes::Bytes::from_static(b"12345"),
+            },
+            WriteOp::Delete {
+                key: bytes::Bytes::from_static(b"gone"),
+            },
+        ])
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+        let after = db.metrics();
+        assert_eq!(after.write_batches_total - before.write_batches_total, 1);
+        assert_eq!(after.writes_total - before.writes_total, 2);
+        assert_eq!(
+            after.write_bytes_total - before.write_bytes_total,
+            3 + 5 + 4
+        );
     }
 
     #[tokio::test]
