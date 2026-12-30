@@ -89,7 +89,7 @@ exclude_re = [
     # At equality, n > 0 and start + n = event_limit. The additional scan
     # sees only positions start through event_limit - 1, so it extracts
     # nothing and leaves the batch, replies and allocation order unchanged.
-    '^crates/prkdb-core/src/wal/log\.rs:2411:46: replace < with <= in commit_batch$',
+    '^crates/prkdb-core/src/wal/log\.rs:2416:46: replace < with <= in commit_batch$',
 
     # Category 1. balanced() consists solely of Self::default(). The return
     # type resolves Default::default() to that very same implementation.

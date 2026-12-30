@@ -295,7 +295,12 @@ pub(super) fn check_whole(path: &Path, scan: &SegmentScan, next_lsn: Lsn) -> Res
 /// Starts at 1, because `oldest_enqueued_ms` uses 0 for an empty queue.
 fn now_ms() -> u64 {
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
-    1 + ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
+    stall_timestamp_ms(ORIGIN.get_or_init(Instant::now).elapsed())
+}
+
+#[inline]
+fn stall_timestamp_ms(elapsed: Duration) -> u64 {
+    1 + elapsed.as_millis() as u64
 }
 
 /// State shared between `Wal` (and its clones' callers) and the writer thread.
@@ -2596,6 +2601,18 @@ mod tests {
             front_release: crate::wal::config::FrontRelease::ElidedOnly,
             append_kind: FrameKind::Batch,
             lsn_limit: None,
+        }
+    }
+
+    #[test]
+    fn stall_clock_reserves_zero_for_an_empty_queue() {
+        for (elapsed, expected) in [
+            (Duration::ZERO, 1),
+            (Duration::from_nanos(999_999), 1),
+            (Duration::from_millis(1), 2),
+            (Duration::from_millis(1234), 1235),
+        ] {
+            assert_eq!(stall_timestamp_ms(elapsed), expected, "{elapsed:?}");
         }
     }
 
