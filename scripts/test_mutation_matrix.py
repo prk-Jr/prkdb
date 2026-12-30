@@ -12,6 +12,21 @@ import mutation_matrix as matrix
 
 
 class MatrixTests(unittest.TestCase):
+    def test_batch_duplicate_guards_match_exact_mutation_pins(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        source = root / "crates/prkdb-core/src/wal/batch.rs"
+        lines = source.read_text().splitlines()
+        rules = (root / ".cargo/mutants.toml").read_text().splitlines()
+        for ops, function in (("ops", "decode_ops"), ("self.ops", "Batch::encode")):
+            with self.subTest(function=function):
+                guard = f"if {ops}.len() > 1 {{"
+                [line] = [i for i, text in enumerate(lines) if text.strip() == guard]
+                self.assertEqual(lines[line + 1].strip(), f"check_event_indices(&{ops})?;")
+                column = lines[line].index(">") + 1
+                pin = (rf"^crates/prkdb-core/src/wal/batch\.rs:{line + 1}:{column}: "
+                       rf"replace > with >= in {function}$")
+                self.assertTrue(any(rule.strip() == f"'{pin}'," for rule in rules), pin)
+
     def test_shard_counts(self):
         for n, expected in [(0,1),(1,1),(12,1),(13,2),(2836,237),(2849,238),(3072,256),(3073,256)]:
             plan = matrix.plan([str(i) for i in range(n)])
