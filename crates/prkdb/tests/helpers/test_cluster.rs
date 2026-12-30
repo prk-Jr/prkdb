@@ -30,6 +30,20 @@ pub struct TestNode {
     pub log_file: PathBuf,
 }
 
+impl TestNode {
+    fn new_log(&mut self) -> std::io::Result<std::fs::File> {
+        // read_node_log always follows the current process. Older generations
+        // remain separate so their leadership messages cannot affect assertions.
+        let file = tempfile::Builder::new()
+            .prefix(&format!("node{}-", self.node_id))
+            .suffix(".log")
+            .tempfile_in(self.log_file.parent().expect("cluster log directory"))?;
+        let (file, path) = file.keep()?;
+        self.log_file = path;
+        Ok(file)
+    }
+}
+
 impl TestCluster {
     /// Create a new test cluster with N nodes
     pub async fn new(num_nodes: usize) -> anyhow::Result<Self> {
@@ -124,7 +138,7 @@ impl TestCluster {
         num_partitions: usize,
         chaos_config_path: &std::path::Path,
     ) -> anyhow::Result<()> {
-        let log_file = std::fs::File::create(&node.log_file)?;
+        let log_file = node.new_log()?;
 
         // Find the binary by checking current dir and parent dirs
         // Find the binary by checking likely locations
@@ -313,26 +327,34 @@ impl TestCluster {
     }
 }
 
+/// The workflow uploads this tree recursively. Use a visible, unique directory
+/// per cluster so that parallel tests and subsequent clusters cannot overwrite it.
+fn save_logs(src: &std::path::Path, root: &std::path::Path) -> std::io::Result<Option<PathBuf>> {
+    let mut destination = None;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() || entry.path().extension().is_none_or(|e| e != "log") {
+            continue;
+        }
+        if destination.is_none() {
+            std::fs::create_dir_all(root)?;
+            destination = Some(
+                tempfile::Builder::new()
+                    .prefix("cluster-")
+                    .tempdir_in(root)?
+                    .keep(),
+            );
+        }
+        if let Some(dir) = &destination {
+            std::fs::copy(entry.path(), dir.join(entry.file_name()))?;
+        }
+    }
+    Ok(destination)
+}
+
 impl Drop for TestCluster {
     fn drop(&mut self) {
-        let temp_path = self.base_dir.path();
-        println!("TestCluster temp dir: {:?}", temp_path);
-
-        // Copy log files to /tmp for post-mortem analysis
-        let debug_dir = std::path::PathBuf::from("/tmp/prkdb_test_logs");
-        let _ = std::fs::create_dir_all(&debug_dir);
-
-        for i in 1..=3 {
-            let src = temp_path.join(format!("node{}.log", i));
-            let dst = debug_dir.join(format!("node{}.log", i));
-            if src.exists() {
-                let _ = std::fs::copy(&src, &dst);
-                println!("Copied {} to {}", src.display(), dst.display());
-            }
-        }
-        println!("Log files saved to: {}", debug_dir.display());
-
-        // Clean up all processes
+        // Reap first so the archived logs include the final lines.
         for node in self.nodes.values_mut() {
             if let Some(mut process) = node.process.take() {
                 let _ = process.kill();
@@ -340,16 +362,53 @@ impl Drop for TestCluster {
             }
         }
 
-        // Prevent TempDir from being dropped (and auto-deleted)
-        // This leaks memory but allows us to examine log files
-        let base_dir_ptr = &self.base_dir as *const _;
-        std::mem::forget(unsafe { std::ptr::read(base_dir_ptr) });
+        let source = self.base_dir.path();
+        match save_logs(source, std::path::Path::new("/tmp/prkdb_test_logs")) {
+            Ok(Some(path)) => println!(
+                "Cluster {} logs saved to {}",
+                source.display(),
+                path.display()
+            ),
+            Ok(None) => {}
+            Err(err) => eprintln!("Could not archive logs from {}: {err}", source.display()),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cluster_archives_preserve_every_node_without_overwriting_other_runs() {
+        let root = TempDir::new().unwrap();
+        let source = TempDir::new().unwrap();
+        let src = source.path();
+        assert!(save_logs(src, root.path()).unwrap().is_none());
+        std::fs::write(src.join("node1.log"), "first").unwrap();
+        std::fs::write(src.join("node5.log"), "fifth").unwrap();
+        std::fs::write(src.join("chaos_rules.json"), "private").unwrap();
+        let first = save_logs(src, root.path()).unwrap().unwrap();
+        std::fs::write(src.join("node1.log"), "later").unwrap();
+        let second = save_logs(src, root.path()).unwrap().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(first.join("node1.log")).unwrap(), b"first");
+        assert_eq!(std::fs::read(first.join("node5.log")).unwrap(), b"fifth");
+        assert_eq!(std::fs::read(second.join("node1.log")).unwrap(), b"later");
+        assert!(!first.join("chaos_rules.json").exists());
+    }
+
+    #[tokio::test]
+    async fn restart_keeps_the_previous_node_log() {
+        use std::io::Write;
+        let mut cluster = TestCluster::new(5).await.unwrap();
+        let node = cluster.nodes.get_mut(&5).unwrap();
+        node.new_log().unwrap().write_all(b"before").unwrap();
+        let previous = node.log_file.clone();
+        node.new_log().unwrap().write_all(b"after").unwrap();
+        assert_eq!(std::fs::read(previous).unwrap(), b"before");
+        assert_eq!(cluster.read_node_log(5).unwrap(), "after");
+    }
 
     #[tokio::test]
     async fn test_cluster_creation() {
