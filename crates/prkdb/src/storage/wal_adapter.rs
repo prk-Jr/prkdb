@@ -4406,6 +4406,34 @@ mod adapter_boundary_tests {
         assert!(db.inner.cache.get(&key).await.is_none());
     }
 
+    #[tokio::test]
+    async fn distinct_prefixes_yields_once_per_full_turn_of_live_keys() {
+        use std::task::Poll;
+
+        // Poll the scan directly so neither wall time nor another task's scheduling
+        // can obscure an early, missing or repeated cooperative yield.
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        db.put_batch(
+            (0..16_383u16)
+                .map(|key| (key.to_be_bytes().to_vec(), vec![1]))
+                .collect(),
+        )
+        .await
+        .unwrap();
+        {
+            let mut short = db.distinct_prefixes(&[0xff], 1);
+            assert!(matches!(futures::poll!(&mut short), Poll::Ready(Ok(v)) if v.is_empty()));
+        }
+        db.put(&[0xff, 0], b"v").await.unwrap();
+        let mut full = db.distinct_prefixes(&[0xff], 1);
+        assert!(futures::poll!(&mut full).is_pending());
+        assert!(matches!(
+            futures::poll!(&mut full),
+            Poll::Ready(Ok(v)) if v == [vec![0xff]]
+        ));
+    }
+
     #[test]
     fn atomic_frame_limits_reject_overflowing_counts_and_payloads() {
         let dir = tempfile::tempdir().unwrap();
