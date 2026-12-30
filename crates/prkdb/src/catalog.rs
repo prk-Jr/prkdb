@@ -395,31 +395,39 @@ impl Catalog {
     }
 
     /// [`Self::unused_id`] for an adapter that can only count the keys of one id: once if
-    /// `next` is free, and once more for every used id it tries.
-    async fn count_unused_id(&self, mut next: u32, raw: &RawIds) -> Result<u32, StorageError> {
-        let mut step = 1;
-        loop {
+    /// `first` is free, and once more for every used id it tries.
+    async fn count_unused_id(&self, first: u32, raw: &RawIds) -> Result<u32, StorageError> {
+        // Steps that double pass a long run of used ids in few counts. They stay short,
+        // because the allocations after this one never go back to the ids passed over.
+        const LONGEST_STEP: u32 = 1024;
+        let (mut next, mut step, mut longest) = (first, 1, LONGEST_STEP);
+        while next < u32::MAX {
             let id = CollectionId(next);
             if raw.ids.contains_key(&id) {
-                next = next.checked_add(1).ok_or_else(exhausted)?;
-                continue;
+                next += 1;
+            } else if self.has_stored_keys(id).await? {
+                next = next.saturating_add(step);
+                step = (step * 2).min(longest);
+            } else {
+                return Ok(next);
             }
-            let range = crate::keys::collection_prefix(&[], id);
-            match self.storage.count_prefix(&range).await {
-                Ok(0) => return Ok(next),
-                Ok(_) => {}
-                // Such an adapter cannot say. Refusing would leave it without collections, so
-                // KEY-23 stays open there for keys written before the open.
-                Err(StorageError::UnsupportedCapability(_)) => return Ok(next),
-                Err(e) => return Err(e),
+            if next == u32::MAX && longest > 1 {
+                // Out of ids, unless one that was passed over is free: try each of them.
+                (next, step, longest) = (first, 1, 1);
             }
-            // Ids need not be dense: longer and longer steps pass a long run of used ones in
-            // a few counts. A step past the last id starts over with short ones,
-            // because the ids it would have passed over may be free.
-            (next, step) = match next.checked_add(step) {
-                Some(further) => (further, step.saturating_mul(2)),
-                None => (next.checked_add(1).ok_or_else(exhausted)?, 2),
-            };
+        }
+        Err(exhausted())
+    }
+
+    /// Whether a stored key looks like a record of `id`. An adapter without prefix scans
+    /// cannot say. Refusing would leave it without collections, so KEY-23 stays open there
+    /// for keys written before the open.
+    async fn has_stored_keys(&self, id: CollectionId) -> Result<bool, StorageError> {
+        let range = crate::keys::collection_prefix(&[], id);
+        match self.storage.count_prefix(&range).await {
+            Ok(keys) => Ok(keys > 0),
+            Err(StorageError::UnsupportedCapability(_)) => Ok(false),
+            Err(e) => Err(e),
         }
     }
 
@@ -908,6 +916,34 @@ fn decode_u32(bytes: &[u8], what: &str) -> Result<u32, StorageError> {
 mod tests {
     use super::*;
     use crate::storage::InMemoryAdapter;
+
+    /// KEY-23: near the last id, the search by counts still finds the free ids that its
+    /// steps passed over, and reports exhaustion only when there are none.
+    #[tokio::test]
+    async fn counting_finds_every_free_id_up_to_the_last() {
+        let first = u32::MAX - 12;
+        let used = |ids: &[u32]| {
+            let ids = ids.to_vec();
+            async move {
+                let storage = Arc::new(InMemoryAdapter::new());
+                let cat = Catalog::new(storage.clone(), vec![]);
+                for id in ids {
+                    let stray = encode_key(&[], CollectionId(id), b"x").unwrap();
+                    storage.put(&stray, b"old").await.unwrap();
+                }
+                cat.count_unused_id(first, &cat.indexes().raw_ids).await
+            }
+        };
+        assert_eq!(used(&[]).await.unwrap(), first);
+        let stepped_on = [0, 1, 3, 7].map(|offset| first + offset);
+        assert_eq!(used(&stepped_on).await.unwrap(), first + 2);
+        let last = u32::MAX - 1;
+        let all_but_last: Vec<u32> = (first..last).collect();
+        assert_eq!(used(&all_but_last).await.unwrap(), last);
+        let all: Vec<u32> = (first..=last).collect();
+        let err = used(&all).await.unwrap_err();
+        assert_eq!(err.to_string(), exhausted().to_string());
+    }
 
     #[tokio::test]
     async fn typed_registration_does_not_read_back_its_own_publication() {

@@ -301,21 +301,60 @@ async fn a_raw_key_written_before_a_reopen_never_joins_a_collection() {
     }
 }
 
-/// KEY-23: used ids that the growing steps all land on do not use up the ids between them.
+/// KEY-23: used ids placed where the search for a free one steps do not use up the ids
+/// between them, whether the adapter lists the used ids or counts the keys of each.
 #[tokio::test]
 async fn sparse_raw_keys_never_exhaust_the_collection_ids() {
-    let storage = Arc::new(InMemoryAdapter::new());
-    // Beneath the raw write path, which would remember the ids: as if from before the open.
-    for bit in 0..u32::BITS {
-        let stray = key(CollectionId(1 << bit), 1);
-        storage.put(&stray, &json(1, "a")).await.unwrap();
+    async fn check<S: StorageAdapter>(backend: &str, storage: S) {
+        let storage = Arc::new(storage);
+        // Where doubling steps from 1 land, and again from the last of those.
+        let powers = (0..u32::BITS).map(|bit| 1 << bit);
+        let top = (1..u32::BITS).map(|bit| (1 << 31) + ((1 << bit) - 1));
+        for id in powers.chain(top) {
+            // Beneath the raw write path, which would remember the ids: as if from before
+            // the open.
+            let stray = key(CollectionId(id), 1);
+            storage.put(&stray, &json(1, "a")).await.unwrap();
+        }
+        let db = IndexedStorage::new(storage.clone());
+        db.insert(&member(2, "a")).await.expect(backend);
+        assert_eq!(members(&db).await, [(2, "a".into())], "{backend}");
+        // Ids never go back, so a long jump would use up everything it passed.
+        let catalog = Catalog::new(storage, Vec::new());
+        let id = catalog.id_for_name("other").await.unwrap();
+        assert!(id.0 < 10_000, "{backend}: {id:?}");
     }
-    let db = IndexedStorage::new(storage.clone());
-    db.insert(&member(2, "a")).await.unwrap();
-    assert_eq!(members(&db).await, [(2, "a".into())]);
-    // Ids go on from there.
-    let catalog = Catalog::new(storage, Vec::new());
-    catalog.id_for_name("other").await.unwrap();
+    check("listed", InMemoryAdapter::new()).await;
+    check("counted", NoLock(InMemoryAdapter::new())).await;
+}
+
+/// Memory storage without an `allocation_lock`, so an allocation counts the keys of each id
+/// it tries.
+struct NoLock(InMemoryAdapter);
+#[async_trait::async_trait]
+impl StorageAdapter for NoLock {
+    async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        self.0.get(key).await
+    }
+    async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+        self.0.put(key, value).await
+    }
+    async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+        self.0.delete(key).await
+    }
+    async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+        self.0.scan_prefix(prefix).await
+    }
+    async fn count_prefix(&self, prefix: &[u8]) -> Result<usize, StorageError> {
+        self.0.count_prefix(prefix).await
+    }
+    async fn distinct_prefixes(
+        &self,
+        prefix: &[u8],
+        len: usize,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        self.0.distinct_prefixes(prefix, len).await
+    }
 }
 
 /// Memory storage that counts how often an allocation walks the stored keys, and can fail
@@ -431,29 +470,6 @@ async fn an_unfinished_walk_over_the_stored_keys_is_repeated() {
 /// what another wrote since its first look: it looks at the stored keys every time.
 #[tokio::test]
 async fn an_adapter_without_an_allocation_lock_is_asked_for_every_collection() {
-    struct NoLock(InMemoryAdapter);
-    #[async_trait::async_trait]
-    impl StorageAdapter for NoLock {
-        async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
-            self.0.get(key).await
-        }
-        async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
-            self.0.put(key, value).await
-        }
-        async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
-            self.0.delete(key).await
-        }
-        async fn count_prefix(&self, prefix: &[u8]) -> Result<usize, StorageError> {
-            self.0.count_prefix(prefix).await
-        }
-        async fn distinct_prefixes(
-            &self,
-            prefix: &[u8],
-            len: usize,
-        ) -> Result<Vec<Vec<u8>>, StorageError> {
-            self.0.distinct_prefixes(prefix, len).await
-        }
-    }
     let storage = Arc::new(NoLock(InMemoryAdapter::new()));
     let catalog = Catalog::new(storage.clone(), Vec::new());
     assert_eq!(catalog.id_for_name("a").await.unwrap(), CollectionId(1));
@@ -588,6 +604,41 @@ async fn raw_writers_racing_an_allocation_never_reach_the_collection() {
             writer.await.unwrap();
         }
         assert_eq!(members(&db).await, [(1, "a".into())], "round {round}");
+    }
+}
+
+/// KEY-23 on the real WAL: ordinary writes that grow its key map during the walk over the
+/// stored keys hide none of them from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_walk_sees_every_stored_key_while_other_writes_grow_the_map() {
+    let ordinary = |n: u32| (format!("ordinary/{n}").into_bytes(), vec![1]);
+    for round in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(WalStorageAdapter::new(wal(dir.path())).unwrap());
+        // Enough keys that the walk also gives way to other tasks.
+        let mut stored: Vec<_> = (0..40_000).map(ordinary).collect();
+        stored.extend((1..=200).map(|id| (key(CollectionId(id), 1), json(1, "a"))));
+        storage.put_batch(stored).await.unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(Semaphore::new(0));
+        let writer = tokio::spawn({
+            let (storage, done, started) = (storage.clone(), done.clone(), started.clone());
+            async move {
+                let mut next = 40_000;
+                while !done.load(Ordering::SeqCst) {
+                    let more = (next..next + 5_000).map(ordinary).collect();
+                    storage.put_batch(more).await.unwrap();
+                    next += 5_000;
+                    started.add_permits(1);
+                }
+            }
+        });
+        started.acquire().await.unwrap().forget();
+        let id = allocate(&storage).await;
+        done.store(true, Ordering::SeqCst);
+        writer.await.unwrap();
+        assert_eq!(id, CollectionId(201), "round {round}");
     }
 }
 

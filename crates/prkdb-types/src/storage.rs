@@ -120,36 +120,6 @@ impl std::future::Future for WriteAck {
     }
 }
 
-/// Async storage adapter port for the hexagonal architecture.
-///
-/// Implement this trait to plug-in any storage backend (SQLite, Postgres, RocksDB, sled, in-memory, ...).
-///
-/// # Example
-/// ```ignore
-/// use prkdb_types::{StorageAdapter, StorageError};
-/// use async_trait::async_trait;
-///
-/// struct InMemoryAdapter {
-///     data: std::collections::HashMap<Vec<u8>, Vec<u8>>,
-/// }
-///
-/// #[async_trait]
-/// impl StorageAdapter for InMemoryAdapter {
-///     async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
-///         Ok(self.data.get(key).cloned())
-///     }
-///     
-///     async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
-///         // ... implementation
-///         Ok(())
-///     }
-///     
-///     async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
-///         // ... implementation
-///         Ok(())
-///     }
-/// }
-/// ```
 /// [`StorageAdapter::distinct_prefixes`] over the live keys of an adapter that has them in
 /// memory in no useful order.
 #[derive(Debug)]
@@ -184,6 +154,36 @@ impl<'a> DistinctPrefixes<'a> {
     }
 }
 
+/// Async storage adapter port for the hexagonal architecture.
+///
+/// Implement this trait to plug-in any storage backend (SQLite, Postgres, RocksDB, sled, in-memory, ...).
+///
+/// # Example
+/// ```ignore
+/// use prkdb_types::{StorageAdapter, StorageError};
+/// use async_trait::async_trait;
+///
+/// struct InMemoryAdapter {
+///     data: std::collections::HashMap<Vec<u8>, Vec<u8>>,
+/// }
+///
+/// #[async_trait]
+/// impl StorageAdapter for InMemoryAdapter {
+///     async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+///         Ok(self.data.get(key).cloned())
+///     }
+///     
+///     async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+///         // ... implementation
+///         Ok(())
+///     }
+///     
+///     async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+///         // ... implementation
+///         Ok(())
+///     }
+/// }
+/// ```
 #[async_trait]
 pub trait StorageAdapter: Send + Sync + 'static {
     /// Retrieve bytes for a key.

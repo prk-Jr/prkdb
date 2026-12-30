@@ -36,8 +36,7 @@ TRAIT="crates/prkdb-types/src/storage.rs"
 # defect, and a check that cries wolf gets muted.
 dangerous=$(awk '/pub trait StorageAdapter/{t=1} t' "$TRAIT" \
   | awk '/^}/{exit} {print}' \
-  | grep -B1 -A6 'async fn ' \
-  | awk '/async fn /{name=$0; body=""} {body=body $0} /not supported|Err\(StorageError::UnsupportedCapability/{if (name!="") {print name; name=""}}' \
+  | awk '/^    async fn /{name=$0} name!="" && /not supported|Err\(StorageError::UnsupportedCapability/{print name; name=""} /^    }/{name=""}' \
   | grep -oE 'fn [a-z_]+' | awk '{print $2}' | sort -u)
 
 # Methods the inner adapter implements as part of the trait.
