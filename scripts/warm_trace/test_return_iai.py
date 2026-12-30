@@ -63,6 +63,12 @@ class ProbeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 probe.report(root)
 
+    def test_existing_probe_is_still_isolated(self):
+        from test_paired_iai import ProbeTests as ExistingProbe
+        existing = ExistingProbe().iai_job()
+        self.assertNotIn("probe-return-iai:", existing)
+        self.assertNotIn("return_iai.sh", existing)
+
     def test_manual_probe(self):
         workflow = (probe.REPO / ".github/workflows/remediation-gate.yml").read_text()
         self.assertIn("iai, return-iai,", workflow)
