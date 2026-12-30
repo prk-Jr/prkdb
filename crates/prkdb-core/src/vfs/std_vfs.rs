@@ -1,9 +1,9 @@
 use super::{LockGuard, OpenMode, Vfs, VfsFile};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StdVfs;
@@ -140,11 +140,18 @@ impl LockKey {
 /// Every lock file this process holds a [`StdLock`] on. The OS lock alone is not enough
 /// within one process wherever `flock` is emulated with per-process `fcntl` locks (Linux
 /// NFS): there a second open by the same process would succeed, and closing either
-/// descriptor would drop the lock for both. Checking this set first makes an in-process
+/// descriptor would drop the lock for both. Checking this registry first makes an in-process
 /// double lock fail everywhere.
 struct ProcessLocks;
 
-static PROCESS_LOCKS: Mutex<Option<HashSet<LockKey>>> = Mutex::new(None);
+enum Ownership {
+    Held,
+    // Allocate a condition variable only if someone waits for this identity.
+    Retiring(Option<Arc<Condvar>>),
+}
+
+static PROCESS_LOCKS: LazyLock<Mutex<HashMap<LockKey, Ownership>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[cfg(test)]
 #[derive(Debug)]
@@ -152,74 +159,68 @@ enum AcquireObservation {
     Acquired,
     Contended,
 }
+
 #[cfg(test)]
 thread_local! {
-    // Only the regression's contender observes acquisition. Other test threads
-    // and all production acquisitions retain the ordinary blocking lock path.
     static ACQUIRE_OBSERVER: std::cell::RefCell<Option<std::sync::mpsc::Sender<AcquireObservation>>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+fn observe_acquisition(event: AcquireObservation) {
+    ACQUIRE_OBSERVER.with(|slot| {
+        if let Some(observer) = slot.take() {
+            observer.send(event).expect("acquisition observer dropped");
+        }
+    });
+}
+
 impl ProcessLocks {
-    fn table() -> std::sync::MutexGuard<'static, Option<HashSet<LockKey>>> {
-        #[cfg(test)]
-        if let Some(observer) = ACQUIRE_OBSERVER.with(|slot| slot.borrow().clone()) {
-            match PROCESS_LOCKS.try_lock() {
-                Ok(table) => {
-                    #[allow(
-                        clippy::let_underscore_must_use,
-                        reason = "The test observer may already have finished"
-                    )]
-                    let _ = observer.send(AcquireObservation::Acquired);
-                    return table;
+    fn table() -> std::sync::MutexGuard<'static, HashMap<LockKey, Ownership>> {
+        PROCESS_LOCKS.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Refuse a duplicate live owner immediately. During retirement the old
+    /// inode may already have been reused, so wait and check the registry again.
+    fn acquire(key: &LockKey) -> bool {
+        let mut table = Self::table();
+        loop {
+            match table.get_mut(key) {
+                Some(Ownership::Held) => return false,
+                Some(Ownership::Retiring(slot)) => {
+                    let retired = slot.get_or_insert_with(Default::default).clone();
+                    #[cfg(test)]
+                    observe_acquisition(AcquireObservation::Contended);
+                    table = retired.wait(table).unwrap_or_else(|p| p.into_inner());
                 }
-                Err(std::sync::TryLockError::Poisoned(error)) => {
-                    let table = error.into_inner();
-                    #[allow(
-                        clippy::let_underscore_must_use,
-                        reason = "The test observer may already have finished"
-                    )]
-                    let _ = observer.send(AcquireObservation::Acquired);
-                    return table;
-                }
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    #[allow(
-                        clippy::let_underscore_must_use,
-                        reason = "The test observer may already have finished"
-                    )]
-                    let _ = observer.send(AcquireObservation::Contended);
+                None => {
+                    table.insert(key.clone(), Ownership::Held);
+                    #[cfg(test)]
+                    observe_acquisition(AcquireObservation::Acquired);
+                    return true;
                 }
             }
         }
-        PROCESS_LOCKS.lock().unwrap_or_else(|p| p.into_inner())
-    }
-    /// `false` if this process already holds `key`.
-    fn acquire(key: &LockKey) -> bool {
-        let mut set = Self::table();
-        set.get_or_insert_with(HashSet::new).insert(key.clone())
     }
 
     fn release_after<T>(key: &LockKey, retire: impl FnOnce() -> T) -> T {
-        // The final close can make an unlinked inode available for reuse. Do not
-        // let a new owner inspect its identity until the old entry is removed.
-        let mut set = Self::table();
+        // Reserve this identity across both unlock and close. The registry
+        // mutex must be free during filesystem calls on unrelated directories.
+        *Self::table().get_mut(key).expect("registered lock owner") = Ownership::Retiring(None);
         let result = retire();
-        if let Some(set) = set.as_mut() {
-            set.remove(key);
-        }
+        Self::release(key);
         result
     }
 
     fn release(key: &LockKey) {
-        let mut set = PROCESS_LOCKS.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(set) = set.as_mut() {
-            set.remove(key);
+        let owner = Self::table().remove(key);
+        if let Some(Ownership::Retiring(Some(retired))) = owner {
+            retired.notify_all();
         }
     }
 
     #[cfg(test)]
     fn holds(key: &LockKey) -> bool {
-        let set = PROCESS_LOCKS.lock().unwrap_or_else(|p| p.into_inner());
-        set.as_ref().is_some_and(|set| set.contains(key))
+        Self::table().contains_key(key)
     }
 }
 
@@ -443,8 +444,7 @@ mod tests {
                 ACQUIRE_OBSERVER.with(|slot| *slot.borrow_mut() = None);
                 acquired
             });
-            // Acquired carries a retained table guard; Contended precedes its blocking
-            // acquisition. Either marker fixes the schedule before retirement ends.
+            // The contender must see the retiring identity before the close ends.
             // Even a contender that skips the registry must release the
             // retiring thread before the scope can report the missing marker.
             let observation = observed_rx.recv();
@@ -453,10 +453,93 @@ mod tests {
             let acquired = contender.join().unwrap();
             ProcessLocks::release(&key);
             let observation = observation.expect("contender never consulted the lock registry");
+            assert!(matches!(observation, AcquireObservation::Contended));
             assert!(
                 acquired,
                 "fresh lock identity spuriously refused during retirement: {observation:?}"
             );
         });
+    }
+
+    #[test]
+    fn retiring_a_lock_wakes_all_waiters_but_admits_only_one_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("LOCK");
+        let file = File::create(&path).unwrap();
+        let key = LockKey::of(&file, &path).unwrap();
+        assert!(ProcessLocks::acquire(&key));
+        let (observed, first_checks) = std::sync::mpsc::channel();
+        let (finished, results) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            let wake = ProcessLocks::release_after(&key, || {
+                for _ in 0..3 {
+                    let seen = observed.clone();
+                    let done = finished.clone();
+                    let identity = &key;
+                    threads.spawn(move || {
+                        ACQUIRE_OBSERVER.with(|slot| *slot.borrow_mut() = Some(seen));
+                        done.send(ProcessLocks::acquire(identity)).unwrap();
+                    });
+                }
+                drop(observed);
+                drop(finished);
+                for _ in 0..3 {
+                    assert!(matches!(
+                        first_checks.recv(),
+                        Ok(AcquireObservation::Contended)
+                    ));
+                }
+                drop(file);
+                let table = ProcessLocks::table();
+                let Some(Ownership::Retiring(Some(waiters))) = table.get(&key) else {
+                    panic!("missing retirement waiters");
+                };
+                waiters.clone()
+            });
+            let mut owners = 0;
+            for _ in 0..3 {
+                match results.recv_timeout(std::time::Duration::from_secs(5)) {
+                    Ok(acquired) => owners += usize::from(acquired),
+                    Err(e) => {
+                        // Release any stranded threads before the scope joins them.
+                        wake.notify_all();
+                        panic!("retirement did not wake all contenders: {e}");
+                    }
+                }
+            }
+            ProcessLocks::release(&key);
+            assert_eq!(owners, 1);
+        });
+    }
+
+    #[test]
+    fn an_unrelated_directory_can_close_while_another_lock_retires() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let first = a.path().join("LOCK");
+        let second = b.path().join("LOCK");
+        let file = File::create(&first).unwrap();
+        let key = LockKey::of(&file, &first).unwrap();
+        let other = lock_file(&second).unwrap();
+        assert_ne!(key, other.key);
+        assert!(ProcessLocks::acquire(&key));
+
+        // Park the first close inside retirement. The second owner must finish
+        // closing before we let the first one return, regardless of I/O latency.
+        let (done, finished) = std::sync::mpsc::channel();
+        let closed = std::thread::scope(|threads| {
+            ProcessLocks::release_after(&key, || {
+                threads.spawn(move || {
+                    drop(other);
+                    done.send(()).unwrap();
+                });
+                let observed = finished.recv_timeout(std::time::Duration::from_secs(5));
+                drop(file);
+                observed
+            })
+        });
+        closed.expect("an unrelated directory was blocked behind file retirement");
+        drop(lock_file(&first).unwrap());
+        drop(lock_file(&second).unwrap());
     }
 }
