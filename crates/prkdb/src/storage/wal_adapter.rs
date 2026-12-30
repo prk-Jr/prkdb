@@ -4435,6 +4435,30 @@ mod adapter_boundary_tests {
     }
 
     #[test]
+    fn atomic_frame_limit_reports_encoded_bytes_when_payload_alone_fills_the_limit() {
+        use prkdb_core::wal::{frame::MAX_PAYLOAD_LEN, CompressionType};
+
+        for (compression, header) in [
+            (CompressionType::None, Batch::HEADER_LEN),
+            (CompressionType::Lz4, 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = WalConfig::test_config();
+            config.log_dir = dir.path().to_path_buf();
+            config.compression.compression_type = compression;
+            let db = WalStorageAdapter::new(config).unwrap();
+            // At the input bound the diagnostic still knows the exact length
+            // checked, including the header only for uncompressed writes.
+            let encoded = Batch::raw_len(1, 0, MAX_PAYLOAD_LEN) + header;
+            let Err(StorageError::Validation(message)) = db.check_batch_size(1, 0, MAX_PAYLOAD_LEN)
+            else {
+                panic!("a full payload cannot leave space for framing");
+            };
+            assert!(message.contains(&format!("{encoded} bytes")), "{message}");
+        }
+    }
+
+    #[test]
     fn atomic_frame_limits_reject_overflowing_counts_and_payloads() {
         let dir = tempfile::tempdir().unwrap();
         let db = adapter(&dir);
