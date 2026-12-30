@@ -10,7 +10,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 |---|---|---|---|
 | 0 | Honesty and tracking | gate_passed | 6/6 |
 | 1 | Harness and baseline | gate_passed | 2/2 |
-| 2 | Format v2 and single-node root fixes | in_progress | 0/68 |
+| 2 | Format v2 and single-node root fixes | in_progress | 0/69 |
 | 3 | Semantics | not_started | 0/9 |
 | 4 | Raft | not_started | 0/16 |
 | 5 | Documentation and release | not_started | 0/9 |
@@ -104,6 +104,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | STO-31 | medium | 2 | fixed | Writer stall detection uses the system clock, so setting it misreports health |
 | STO-33 | medium | 2 | fixed | Recovery unlinks released segments before the log start that releases them is durable |
 | STO-34 | medium | 2 | fixed | Compaction writes and syncs an empty copy of every fully dead segment before deleting it |
+| STO-38 | medium | 2 | fixed | Closing one data directory blocks unrelated directory locks during filesystem calls |
 | TST-02 | medium | 4 | open | Linearizability workloads use 1 writer, 1 reader, ~25 ops; failed reads dropped |
 | TST-05 | medium | 2 | fixed | No power-loss (unsynced-data) testing; needs the WAL routed through Vfs |
 | TST-06 | medium | 4 | open | No deterministic simulation of the cluster |

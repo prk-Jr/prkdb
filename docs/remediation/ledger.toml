@@ -1475,6 +1475,22 @@ changes = [
 ]
 
 [[finding]]
+id = "STO-38"
+title = "Closing one data directory blocks unrelated directory locks during filesystem calls"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["pr-107-lock-review-2026-12-30"]
+evidence = ["crates/prkdb-core/src/vfs/std_vfs.rs:201-210 at a3725ba"]
+regression_tests = [
+  "test:crates/prkdb-core/src/vfs/std_vfs.rs::an_unrelated_directory_can_close_while_another_lock_retires",
+  "test:crates/prkdb-core/src/vfs/std_vfs.rs::retiring_a_lock_wakes_all_waiters_but_admits_only_one_owner",
+  "test:crates/prkdb-core/src/vfs/std_vfs.rs::a_reused_file_identity_is_not_refused_while_the_old_guard_retires",
+]
+changes = ["41187dd1d0e05a4c93a9ce799cff335cf936a987"]
+
+[[finding]]
 id = "STO-37"
 title = "A stopped compaction unlinks up to 64 unused rewrites while the closing adapter waits"
 area = "storage"
