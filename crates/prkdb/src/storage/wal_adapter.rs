@@ -2046,6 +2046,16 @@ impl StorageAdapter for WalStorageAdapter {
         } else {
             0
         };
+        // These are caller-supplied counts, not necessarily lengths of real
+        // buffers. Each contributes at least one byte. Bounding them first
+        // keeps 4 + 9*puts + 5*deletes + bytes + header safe even on 32 bits.
+        if puts.max(deletes).max(bytes) > MAX_PAYLOAD_LEN {
+            return Err(StorageError::Validation(format!(
+                "a write of {puts} puts, {deletes} deletes and {bytes} data bytes exceeds the \
+                 {MAX_PAYLOAD_LEN}-byte (64 MiB) limit of one atomic write; nothing was written; \
+                 split it into smaller writes"
+            )));
+        }
         let len = Batch::raw_len(puts, deletes, bytes) + header;
         if len <= MAX_PAYLOAD_LEN {
             return Ok(());
@@ -4394,6 +4404,24 @@ mod adapter_boundary_tests {
         assert!(db.inner.cache.get(&key).await.is_some());
         db.write(vec![del]).await.unwrap();
         assert!(db.inner.cache.get(&key).await.is_none());
+    }
+
+    #[test]
+    fn atomic_frame_limits_reject_overflowing_counts_and_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(&dir);
+        for (puts, deletes, bytes) in [
+            (1, 0, usize::MAX),
+            (usize::MAX, 0, 0),
+            (0, usize::MAX, 0),
+            (usize::MAX, 1, 0),
+            (1, 1, usize::MAX - 18),
+        ] {
+            assert!(matches!(
+                db.check_batch_size(puts, deletes, bytes),
+                Err(StorageError::Validation(_))
+            ));
+        }
     }
 
     #[tokio::test]
