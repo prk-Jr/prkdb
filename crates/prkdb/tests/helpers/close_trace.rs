@@ -7,6 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+const CLEANUP: &[&str] = &[
+    "WAL file drop",
+    "state file drop",
+    "other file drop",
+    "directory unlock",
+];
 /// A sync of a rewrite, a release record or a checkpoint: not part of a close.
 const OTHER_SYNC: &str = "other sync";
 
@@ -104,12 +110,33 @@ impl CloseTrace {
             #[cfg(feature = "chaos")]
             thread: std::thread::current().id(),
             // Keep the original barrier report independent of diagnostic detail.
-            timeline_only: matches!(operation, "state create" | "state write" | OTHER_SYNC),
+            timeline_only: CLEANUP.contains(&operation)
+                || matches!(operation, "state create" | "state write" | OTHER_SYNC),
             operation,
             start,
             end,
             ok,
         });
+    }
+
+    pub fn cleanup(
+        &self,
+        since: Instant,
+        returned: Instant,
+    ) -> Vec<(&'static str, Duration, Duration)> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| CLEANUP.contains(&s.operation) && s.start >= since && s.end <= returned)
+            .map(|s| {
+                (
+                    s.operation,
+                    s.start.duration_since(since),
+                    s.end.duration_since(s.start),
+                )
+            })
+            .collect()
     }
 
     pub fn report(&self, since: Instant) -> Vec<(&'static str, Duration, Duration, bool)> {
@@ -213,7 +240,7 @@ impl CloseTrace {
             OTHER_SYNC
         };
         Arc::new(TimedFile {
-            file,
+            file: Some(file),
             trace: self.clone(),
             operation,
         })
@@ -221,9 +248,28 @@ impl CloseTrace {
 }
 
 struct TimedFile {
-    file: Arc<dyn VfsFile>,
+    file: Option<Arc<dyn VfsFile>>,
     trace: CloseTrace,
     operation: &'static str,
+}
+
+impl TimedFile {
+    fn file(&self) -> &dyn VfsFile {
+        self.file.as_deref().expect("file held until drop")
+    }
+}
+
+impl Drop for TimedFile {
+    fn drop(&mut self) {
+        let label = match self.operation {
+            "WAL sync" => "WAL file drop",
+            "state sync" => "state file drop",
+            _ => "other file drop",
+        };
+        let start = Instant::now();
+        drop(self.file.take());
+        self.trace.add(label, start, Instant::now(), true);
+    }
 }
 
 impl VfsFile for TimedFile {
@@ -232,34 +278,37 @@ impl VfsFile for TimedFile {
         if self.operation == "state sync" {
             return self
                 .trace
-                .record("state write", || self.file.write_at(offset, buf));
+                .record("state write", || self.file().write_at(offset, buf));
         }
-        self.file.write_at(offset, buf)
+        self.file().write_at(offset, buf)
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        self.file.read_at(offset, buf)
+        self.file().read_at(offset, buf)
     }
     fn set_len(&self, len: u64) -> io::Result<()> {
-        self.file.set_len(len)
+        self.file().set_len(len)
     }
     fn len(&self) -> io::Result<u64> {
-        self.file.len()
+        self.file().len()
     }
     fn sync_data(&self) -> io::Result<()> {
-        self.trace.record(self.operation, || self.file.sync_data())
+        self.trace
+            .record(self.operation, || self.file().sync_data())
     }
 }
 
-#[cfg(feature = "chaos")]
 struct TracedLock(Option<Box<dyn LockGuard>>, CloseTrace);
-#[cfg(feature = "chaos")]
 impl LockGuard for TracedLock {}
-#[cfg(feature = "chaos")]
 impl Drop for TracedLock {
     fn drop(&mut self) {
+        #[cfg(feature = "chaos")]
         self.1.shutdown_event("unlock started");
+        let start = Instant::now();
         drop(self.0.take());
+        let end = Instant::now();
+        #[cfg(feature = "chaos")]
         self.1.shutdown_event("unlock completed");
+        self.1.add("directory unlock", start, end, true);
     }
 }
 
@@ -339,13 +388,10 @@ impl Vfs for CloseTrace {
         self.record("directory sync", || StdVfs.sync_dir(p))
     }
     fn lock_exclusive(&self, p: &Path) -> io::Result<Box<dyn LockGuard>> {
-        #[cfg(feature = "chaos")]
-        return Ok(Box::new(TracedLock(
+        Ok(Box::new(TracedLock(
             Some(StdVfs.lock_exclusive(p)?),
             self.clone(),
-        )));
-        #[cfg(not(feature = "chaos"))]
-        StdVfs.lock_exclusive(p)
+        )))
     }
 }
 
@@ -516,4 +562,25 @@ mod timeline {
         duplicate.push(steps[3].clone());
         assert!(validate(&duplicate).is_err());
     }
+}
+
+#[test]
+fn final_file_and_lock_drops_are_diagnostics_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = CloseTrace::default();
+    let lock_path = dir.path().join("LOCK");
+    let lock = trace.lock_exclusive(&lock_path).unwrap();
+    let file = trace.create(&dir.path().join("1.wal")).unwrap();
+    let other = file.clone();
+    let start = Instant::now();
+    drop(file);
+    assert!(trace.cleanup(start, Instant::now()).is_empty());
+    drop(other);
+    drop(lock);
+    let end = Instant::now();
+    let labels: Vec<_> = trace.cleanup(start, end).into_iter().map(|s| s.0).collect();
+    assert_eq!(labels, ["WAL file drop", "directory unlock"]);
+    assert!(trace.report(start).is_empty());
+    assert_eq!(trace.outside_syncs(start, end), end.duration_since(start));
+    drop(StdVfs.lock_exclusive(&lock_path).unwrap());
 }

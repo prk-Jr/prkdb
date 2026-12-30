@@ -877,6 +877,10 @@ async fn dropping_the_adapter_stops_a_background_run_and_frees_the_directory() {
     // After the reopen, which must directly follow the drop.
     let kernel_after = close_trace::kernel_io();
     let spans = trace.report(started);
+    println!(
+        "Shutdown cleanup (operation, offset, duration) {:?}",
+        trace.cleanup(started, returned)
+    );
     #[cfg(feature = "chaos")]
     let timeline = trace.timeline(started, returned);
     #[cfg(feature = "chaos")]
