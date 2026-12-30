@@ -221,6 +221,16 @@ fn decode_ops(raw: &[u8]) -> Result<Batch, WalError> {
 }
 
 impl Batch {
+    /// Bytes an encoded batch adds before its (possibly compressed) ops.
+    pub const HEADER_LEN: usize = 6;
+
+    /// The uncompressed encoded length of `puts` puts and `deletes` deletes whose keys and
+    /// values total `bytes`; [`Self::encode`] refuses more than [`MAX_PAYLOAD_LEN`].
+    pub fn raw_len(puts: usize, deletes: usize, bytes: usize) -> usize {
+        // Op count; a tag and key length per op; a value length per put.
+        4 + 5 * (puts + deletes) + 4 * puts + bytes
+    }
+
     pub fn encode(&self, compression: &CompressionConfig) -> Result<Vec<u8>, WalError> {
         if self.ops.len() > 1 {
             check_event_indices(&self.ops)?;
@@ -254,7 +264,7 @@ impl Batch {
             (CompressionType::None, raw)
         };
 
-        let mut out = Vec::with_capacity(1 + 1 + 4 + body.len());
+        let mut out = Vec::with_capacity(Self::HEADER_LEN + body.len());
         out.push(BATCH_VERSION);
         out.push(codec as u8);
         out.extend_from_slice(&raw_len.to_le_bytes());
@@ -320,6 +330,28 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_len_is_the_encoded_length_of_the_ops() {
+        for (puts, deletes) in [(0, 0), (1, 0), (0, 1), (3, 2)] {
+            let mut ops = Vec::new();
+            for i in 0..puts {
+                ops.push(BatchOp::Put {
+                    key: vec![1; i],
+                    value: vec![2; 10 * i],
+                });
+            }
+            for i in 0..deletes {
+                ops.push(BatchOp::Delete { key: vec![3; i] });
+            }
+            let bytes = (0..puts).map(|i| 11 * i).sum::<usize>() + (0..deletes).sum::<usize>();
+            assert_eq!(
+                encode_ops(&ops).len(),
+                Batch::raw_len(puts, deletes, bytes),
+                "{puts} puts, {deletes} deletes"
+            );
+        }
+    }
 
     #[test]
     fn outbox_codec_checks_ids_and_lengths() {

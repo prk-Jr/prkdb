@@ -981,7 +981,6 @@ evidence = ["crates/prkdb-core/src/wal/log.rs:688-697"]
 regression_tests = ["test:crates/prkdb-core/tests/wal_log.rs::an_empty_record_is_refused_before_queueing_and_later_writes_survive_a_reopen"]
 changes = ["095a58b", "b746113"]
 
-
 [[finding]]
 id = "STO-19"
 title = "WAL short reads expose fabricated bytes and recovery truncates acknowledged Durable frames"
@@ -1123,6 +1122,7 @@ regression_tests = ["test:crates/prkdb/src/storage/migrations.rs::migration_mark
 changes = ["6e9c783f1288917a53754ca201bba1641dea7e2e"]
 
 # PR #96 landed the three fixes below as 9c4345a (original commit bcdddca367c58bcd120f4c45663c143946204d76).
+
 [[finding]]
 id = "EVT-09"
 title = "WebSocket client announces readiness before the server captures the latest offset"
@@ -1240,7 +1240,6 @@ sources = ["stream-format-review-b107521"]
 evidence = ["crates/prkdb/src/stream_log/partitioned.rs", "crates/prkdb/src/stream_log/manifest.rs"]
 regression_tests = ["test:crates/prkdb/tests/stream_partitions.rs::raw_byte_routing_golden_vectors_survive_reopen", "test:crates/prkdb/tests/stream_partitions.rs::legacy_routing_manifest_is_refused_before_partition_recovery"]
 changes = ["d3ae8c98b748b26c2af9d2828beb05c63cf80a15"]
-
 
 [[finding]]
 id = "EVT-08"
@@ -1486,3 +1485,169 @@ sources = ["pr-107-storage-review-2026-12-29"]
 evidence = ["crates/prkdb/src/storage/compaction.rs:215"]
 regression_tests = ["test:crates/prkdb/tests/shutdown_work.rs::a_stop_leaves_a_bounded_number_of_scratch_files_to_remove"]
 changes = ["aa2bcb964789299ecd8ff197dc0bd055df61401a"]
+
+[[finding]]
+id = "KEY-16"
+title = "Stored f64 fields can read back as the neighbouring float"
+area = "keys"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["key-02-successor-review"]
+evidence = ["Cargo.toml:39"]
+regression_tests = ["test:crates/prkdb/tests/index_integrity.rs::floats_round_trip_through_storage_and_the_index"]
+changes = ["7beb1433fbe4c12004e71932a76ae38c1b4c6e70"]
+
+[[finding]]
+id = "KEY-17"
+title = "An abandoned collection allocation that lands late gives one name two ids"
+area = "keys"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["key-02-successor-review"]
+evidence = ["crates/prkdb/src/catalog.rs:419"]
+regression_tests = ["test:crates/prkdb/src/catalog.rs::an_abandoned_allocation_that_lands_keeps_the_name"]
+changes = ["dbc090bac13f44775429f7684ef14228cec17b8c"]
+
+[[finding]]
+id = "KEY-18"
+title = "CollectionHandle deletes bypass the indexes of an IndexedStorage collection"
+area = "keys"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["key-02-successor-review"]
+evidence = ["crates/prkdb/src/collection_handle.rs:607"]
+regression_tests = ["test:crates/prkdb/tests/key_codec.rs::collection_handle_cannot_write_an_indexed_storage_collection"]
+changes = ["90a27f8c598ceba610189200cd833902dab96625"]
+
+[[finding]]
+id = "KEY-19"
+title = "Raw, by-name, TTL and handle writes bypass the indexes of an IndexedStorage collection"
+area = "keys"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["key-02-maintainer-review-2026-12-29"]
+evidence = ["crates/prkdb/src/collection_handle.rs", "crates/prkdb/src/transaction.rs", "crates/prkdb/src/ttl.rs", "crates/prkdb/src/catalog.rs", "crates/prkdb/src/storage/collection_partitioned_adapter.rs"]
+regression_tests = [
+    "test:crates/prkdb/tests/index_bypass.rs::collection_handle_writes_respect_an_adoption",
+    "test:crates/prkdb/tests/index_bypass.rs::by_name_writes_of_the_partitioned_adapter_respect_an_adoption",
+    "test:crates/prkdb/tests/index_bypass.rs::raw_keys_of_a_managed_collection_are_refused",
+    "test:crates/prkdb/tests/index_bypass.rs::a_raw_transaction_touching_a_managed_collection_writes_nothing",
+    "test:crates/prkdb/tests/index_bypass.rs::ttl_writes_and_expiry_respect_an_adoption",
+    "test:crates/prkdb/tests/index_bypass.rs::the_catalog_hands_out_no_write_id_for_a_managed_collection",
+    "test:crates/prkdb/tests/index_bypass.rs::raw_writers_racing_an_adoption_leave_no_unindexed_record",
+]
+changes = ["df5b5ffc080d26bb5c5c43a6870f91d53b8f403f"]
+
+[[finding]]
+id = "KEY-20"
+title = "A batch failing part way on sled, SQLite or segmented storage leaves partial unique ownership"
+area = "keys"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["key-02-maintainer-review-2026-12-29"]
+evidence = ["crates/prkdb-storage-sled/src/lib.rs", "crates/prkdb-storage-sql/src/lib.rs", "crates/prkdb-storage-segmented/src/lib.rs"]
+regression_tests = [
+    "test:crates/prkdb/tests/index_backends.rs::a_batch_failing_halfway_in_sqlite_changes_nothing",
+    "test:crates/prkdb/tests/index_backends.rs::backends_without_atomic_batches_refuse_them_for_unique_collections",
+    "test:crates/prkdb/tests/index_backends.rs::atomic_backends_keep_unique_values_through_batches",
+    "test:crates/prkdb/tests/index_backends.rs::an_oversized_write_is_refused_before_it_is_submitted",
+    "test:crates/prkdb-storage-sql/src/lib.rs::a_cancelled_batch_never_keeps_the_write_lock",
+    "test:crates/prkdb/tests/index_backends.rs::a_refused_first_write_does_not_adopt_the_collection",
+]
+changes = ["0aa5e5324b2afa50600ddc692f63401913bff05e", "da669176c13df09a6433e9099d49d33304c4107f", "6c3a6546ba123d1ee82b3ca144702d197e7c74cb"]
+
+[[finding]]
+id = "KEY-21"
+title = "A runtime dropped during an indexed write strands its unique claims"
+area = "keys"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["key-02-maintainer-review-2026-12-29"]
+evidence = ["crates/prkdb/src/index_maintenance.rs"]
+regression_tests = [
+    "test:crates/prkdb/tests/index_abandoned.rs::an_abandoned_write_keeps_its_claims_until_the_barrier_then_frees_them",
+    "test:crates/prkdb/tests/index_abandoned.rs::an_abandoned_write_that_cannot_be_settled_quarantines_the_collection",
+    "test:crates/prkdb/tests/index_abandoned.rs::a_waiter_on_another_runtime_is_woken_by_the_settlement",
+    "test:crates/prkdb/tests/index_abandoned.rs::an_adoption_sees_an_abandoned_name_write",
+    "test:crates/prkdb/tests/index_abandoned.rs::an_abandoned_write_is_settled_for_a_handle_over_another_adapter_clone",
+    "test:crates/prkdb/tests/index_abandoned.rs::an_unsettled_name_write_stops_adoption_but_not_name_writes",
+    "test:crates/prkdb/tests/index_abandoned.rs::a_name_write_completes_although_its_caller_is_cancelled",
+    "test:crates/prkdb/tests/index_bypass.rs::a_partly_refused_handle_write_does_not_leave_stale_indexes",
+    "test:crates/prkdb/src/index_maintenance.rs::a_write_dropped_with_the_last_handle_quarantines_instead_of_settling",
+    "test:crates/prkdb-storage-sql/src/lib.rs::no_abandoned_single_write_lands_after_the_barrier",
+    "test:crates/prkdb-storage-segmented/src/lib.rs::a_write_completes_although_its_caller_is_cancelled",
+    "test:crates/prkdb-storage-segmented/src/lib.rs::a_cancelled_write_stops_when_the_adapter_is_dropped",
+]
+changes = ["0aa5e5324b2afa50600ddc692f63401913bff05e", "c74beadd94e7413006e08adf2e820951139cf843", "a43892393c9676601ac53d560e825bd5a0aefc87", "6c3a6546ba123d1ee82b3ca144702d197e7c74cb", "1173f8a9eedfce946f5a7fd94e1409c415b74bd9"]
+
+[[finding]]
+id = "KEY-22"
+title = "Integers over 64 bits nested in compound index values are ordered and compared as floats"
+area = "keys"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["key-02-maintainer-review-2026-12-29"]
+evidence = ["crates/prkdb/src/index_maintenance.rs"]
+regression_tests = [
+    "test:crates/prkdb/tests/index_integrity.rs::wide_integers_nested_in_index_values_are_exact",
+    "test:crates/prkdb/src/index_maintenance.rs::numbers_without_an_exact_place_are_refused_not_rounded",
+]
+changes = ["11323a078a262e0c0343fcaca0f72a701adf6211"]
+
+[[finding]]
+id = "KEY-23"
+title = "A raw key joins the collection that is later allocated the id it looks like"
+area = "keys"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["key-02-independent-review-2026-12-29"]
+evidence = ["crates/prkdb/src/catalog.rs"]
+regression_tests = [
+    "test:crates/prkdb/tests/index_bypass.rs::a_raw_key_written_before_a_reopen_never_joins_a_collection",
+    "test:crates/prkdb/tests/index_bypass.rs::a_raw_key_of_an_unallocated_collection_never_joins_it",
+    "test:crates/prkdb/tests/index_bypass.rs::an_allocation_avoids_the_id_of_a_raw_write_in_flight",
+    "test:crates/prkdb/tests/index_bypass.rs::raw_writers_racing_an_allocation_never_reach_the_collection",
+    "test:crates/prkdb/tests/index_bypass.rs::sparse_raw_keys_never_exhaust_the_collection_ids",
+    "test:crates/prkdb/tests/index_bypass.rs::creating_collections_walks_the_stored_keys_once_per_open",
+    "test:crates/prkdb/tests/index_bypass.rs::an_unfinished_walk_over_the_stored_keys_is_repeated",
+    "test:crates/prkdb/tests/index_bypass.rs::an_adapter_without_an_allocation_lock_is_asked_for_every_collection",
+    "test:crates/prkdb/tests/index_bypass.rs::a_walk_sees_every_stored_key_while_other_writes_grow_the_map",
+    "test:crates/prkdb/src/catalog.rs::counting_finds_every_free_id_up_to_the_last",
+]
+changes = ["462da4c537a420efc33a9cb41d20c818ddf1011e", "44ab1b9d2558a8883146d94638b7b44e5326de84", "62654e765f590fc7a91b800dd8ebeef8ec1888fc", "91276ac5abf82e8f82ce996b894e2585a7fcb10c", "281b0664f6d3a166edc032edecf17871e862a91d"]
+
+[[finding]]
+id = "KEY-24"
+title = "An expired record whose deletion fails loses its TTL metadata and reads as permanent"
+area = "keys"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["key-02-independent-review-2026-12-29"]
+evidence = ["crates/prkdb/src/ttl.rs"]
+regression_tests = [
+    "test:crates/prkdb/src/ttl.rs::an_expired_record_that_cannot_be_deleted_stays_expired",
+]
+changes = ["31c5181966784e0167335b32440a621ea5f4ebc6"]
+
+[[finding]]
+id = "STO-36"
+title = "Reopening a segmented store ignores records synced after its last index snapshot"
+area = "storage"
+severity = "high"
+phase = 2
+status = "fixed"
+sources = ["key-02-maintainer-review-2026-12-29"]
+evidence = ["crates/prkdb-storage-segmented/src/lib.rs"]
+regression_tests = [
+    "test:crates/prkdb-storage-segmented/src/lib.rs::reopening_replays_the_segments_written_after_a_snapshot",
+]
+changes = ["4d87fbb5e07224f21ba73754b66643f561e9a0f1"]

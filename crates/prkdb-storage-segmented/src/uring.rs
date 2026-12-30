@@ -51,6 +51,10 @@ impl StorageAdapter for UringSegmentedAdapter {
         self.inner.delete(key).await
     }
 
+    async fn barrier(&self) -> Result<(), StorageError> {
+        self.inner.barrier().await
+    }
+
     async fn event_append(&self, stream: &str, payload: &[u8]) -> Result<EventSeq, StorageError> {
         self.inner.event_append(stream, payload).await
     }
@@ -115,6 +119,14 @@ impl StorageAdapter for UringSegmentedAdapter {
 
     async fn count_prefix(&self, prefix: &[u8]) -> Result<usize, StorageError> {
         self.inner.count_prefix(prefix).await
+    }
+
+    async fn distinct_prefixes(
+        &self,
+        prefix: &[u8],
+        len: usize,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        self.inner.distinct_prefixes(prefix, len).await
     }
 
     async fn scan_range(

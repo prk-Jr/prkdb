@@ -312,11 +312,6 @@ fn blocking_profile_includes_power_loss() {
 /// takes, what survives is one prefix of the acknowledged writes, no shorter
 /// than the last point the model knows was synced.
 ///
-/// On `FaultSut`, like the Fast gates. `TypedSut`'s Fast run is not green on this base
-/// (its two-frame `IndexedStorage::upsert`, pinned by
-/// `typed_upsert_torn_by_power_loss_loses_the_record_tripwire`), so a typed run here would
-/// pass only on which seeds happen to avoid it. Switch it to `TypedSut` when Task 2.17
-/// merges.
 #[tokio::test(flavor = "multi_thread")]
 async fn blocking_profile_is_green_in_fast_mode() {
     let cfg = RunConfig {
@@ -327,6 +322,12 @@ async fn blocking_profile_is_green_in_fast_mode() {
         mode: Mode::Fast,
         repro_attempts: 1,
     };
+    let typed = run(|| TypedSut::new(Mode::Fast), &cfg)
+        .await
+        .expect("typed harness error");
+    assert!(typed.failure.is_none(), "{:?}", typed.failure);
+    assert_blocking_kinds_ran(&typed);
+
     let report = run(|| FaultSut::new(Mode::Fast), &cfg)
         .await
         .expect("harness error");
@@ -534,16 +535,11 @@ async fn typed_sut_restarts_release_the_lock_deterministically() {
     }
 }
 
-/// Tripwire for KEY-02's write path (Task 2.17): on this base `IndexedStorage::upsert`
-/// overwrites a record as a delete and a separate insert, so a Fast power cut that tears
-/// between them loses a record whose previous value was already durable (here made
-/// durable by collection `b`'s synced event). No prefix of the acknowledged writes
-/// explains a missing record. Found by `cargo xtask verify --profile blocking --mode fast
-/// --seed 16` (minimized). Task 2.17's single-frame `IndexedStorage` writes
-/// (`every_indexed_write_is_one_wal_frame`) remove the loss: this test then fails, and
-/// becomes the regression test asserting `is_pass()`.
+/// KEY-02, minimized from typed Fast seed 16. The event in collection b
+/// makes the original value durable. Tearing a replacement must leave
+/// either the old or the new value, never a missing key.
 #[tokio::test(flavor = "multi_thread")]
-async fn typed_upsert_torn_by_power_loss_loses_the_record_tripwire() {
+async fn typed_upsert_preserves_the_record_after_power_loss() {
     let a7 = prkdb_verify::ops::key(7);
     let ops = vec![
         Op::Put(a7.clone(), b"v16-23".to_vec()),
@@ -558,20 +554,7 @@ async fn typed_upsert_torn_by_power_loss_loses_the_record_tripwire() {
     let outcome = prkdb_verify::runner::run_ops(&mut sut, &ops, Mode::Fast)
         .await
         .expect("harness error");
-    match &outcome {
-        Outcome::Mismatch { mismatch, .. } => {
-            assert_eq!(mismatch.key, a7);
-            assert_eq!(mismatch.actual, None, "{mismatch:?}");
-            assert!(
-                mismatch.acceptable.iter().all(Option::is_some),
-                "{mismatch:?}"
-            );
-        }
-        other => panic!(
-            "the torn two-frame upsert no longer loses the record: if Task 2.17 merged, \
-             turn this tripwire into a regression test asserting a pass ({other:?})"
-        ),
-    }
+    assert!(outcome.is_pass(), "{outcome:?}");
 }
 
 mod streams {

@@ -48,7 +48,7 @@ pub const TAGS: u8 = 4;
 
 /// The indexed `tag` of a collection `a` record holding `v`: its last byte modulo
 /// [`TAGS`]. Writing it keeps `IndexedStorage`'s index maintenance on the write path;
-/// querying it is Task 2.18b.
+/// [`crate::checker::check_index`] queries it (Task 2.18b).
 pub fn index_tag(v: &Value) -> u8 {
     v.last().copied().unwrap_or(0) % TAGS
 }
@@ -56,6 +56,7 @@ pub fn index_tag(v: &Value) -> u8 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
     Stream(crate::stream_sut::StreamOp),
+    Index(crate::index_sut::IndexOp),
     Put(Key, Value),
     Delete(Key),
     /// Write an event record ([`event_key`]) and publish exactly one event for it, in one
@@ -82,6 +83,7 @@ impl Op {
     pub fn kind_name(&self) -> &'static str {
         match self {
             Op::Stream(op) => op.name(),
+            Op::Index(op) => op.name(),
             Op::Put(..) => Kind::Put.name(),
             Op::Delete(_) => Kind::Delete.name(),
             Op::Emit(..) => Kind::Emit.name(),
@@ -118,6 +120,9 @@ pub const OP_KIND_NAMES: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
     Stream,
+    /// Secondary indexes and unique values across crashes and power loss (Task 2.18b), a
+    /// workload of its own ([`crate::index_sut`]).
+    Index,
     /// The Phase 1 blocking table, frozen: the self-tests were tuned on its
     /// seeds and keep reproducing exactly, whatever `Blocking` later becomes.
     Core,
@@ -137,6 +142,7 @@ impl Profile {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "stream" => Some(Self::Stream),
+            "index" => Some(Self::Index),
             "core" => Some(Self::Core),
             "blocking" => Some(Self::Blocking),
             "discovery" => Some(Self::Discovery),
@@ -147,6 +153,7 @@ impl Profile {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Stream => "stream",
+            Self::Index => "index",
             Self::Core => "core",
             Self::Blocking => "blocking",
             Self::Discovery => "discovery",
@@ -158,6 +165,9 @@ impl Profile {
     pub fn op_kinds(self) -> Vec<&'static str> {
         if self == Self::Stream {
             return crate::stream_sut::KINDS.to_vec();
+        }
+        if self == Self::Index {
+            return [crate::index_sut::KINDS, crate::index_sut::EVENTS].concat();
         }
         let table = weights(self);
         OP_KIND_NAMES
@@ -240,7 +250,7 @@ const FAULT_STREAM: u64 = 0xFA17_FA17_FA17_FA17;
 
 fn weights(profile: Profile) -> &'static [(Kind, u32)] {
     match profile {
-        Profile::Stream => &[],
+        Profile::Stream | Profile::Index => &[],
         Profile::Core => CORE_WEIGHTS,
         Profile::Blocking => BLOCKING_WEIGHTS,
         Profile::Discovery => DISCOVERY_WEIGHTS,
@@ -252,6 +262,12 @@ pub fn generate(seed: u64, len: usize, profile: Profile) -> Vec<Op> {
         return crate::stream_sut::generate(seed, len)
             .into_iter()
             .map(Op::Stream)
+            .collect();
+    }
+    if profile == Profile::Index {
+        return crate::index_sut::generate(seed, len)
+            .into_iter()
+            .map(Op::Index)
             .collect();
     }
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
@@ -365,6 +381,7 @@ mod tests {
             Profile::Blocking,
             Profile::Discovery,
             Profile::Stream,
+            Profile::Index,
         ] {
             assert_eq!(Profile::parse(p.as_str()), Some(p));
         }

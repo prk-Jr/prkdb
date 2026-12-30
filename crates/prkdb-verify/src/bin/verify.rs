@@ -1,11 +1,11 @@
 //! `verify` — model-based crash/restart harness driver (spec §7).
 //!
 //! Usage:
-//!   verify [--profile core|blocking|discovery|stream] [--mode durable|fast]
+//!   verify [--profile core|blocking|discovery|stream|index] [--mode durable|fast]
 //!          [--sut typed|fault|std] [--seed N] [--seed-offset N] [--seeds K] [--ops M] [--help]
 //!
 //! Flags (when a flag is given more than once, the later occurrence wins):
-//!   --profile <core|blocking|discovery|stream>  op-generation profile (default: blocking)
+//!   --profile <core|blocking|discovery|stream|index>  op-generation profile (default: blocking)
 //!   --mode <durable|fast>           the WAL's sync mode (default: durable); fast needs
 //!                                   --sut typed or fault
 //!   --sut <typed|fault|std>         typed: the typed collection API (an indexed upsert
@@ -30,16 +30,17 @@
 use anyhow::{bail, Context, Result};
 use prkdb_verify::model::Mode;
 use prkdb_verify::ops::Profile;
-use prkdb_verify::runner::{run, Failure, Outcome, Report, RunConfig};
+use prkdb_verify::runner::{run, Failure, Outcome, Report, RunConfig, INDEX_QUERIES};
 use prkdb_verify::sut::{FaultSut, TypedSut, WalSut};
 
-const USAGE: &str = "verify [--profile core|blocking|discovery|stream] [--mode durable|fast] [--sut typed|fault|std] [--seed N] [--seed-offset N] [--seeds K] [--ops M] [--help]
+const USAGE: &str = "verify [--profile core|blocking|discovery|stream|index] [--mode durable|fast] [--sut typed|fault|std] [--seed N] [--seed-offset N] [--seeds K] [--ops M] [--help]
 
 Flags (later flags override earlier ones):
-  --profile <core|blocking|discovery|stream>  op-generation profile (default: blocking)
+  --profile <core|blocking|discovery|stream|index>  op-generation profile (default: blocking)
                                   core: the frozen Phase 1 table; blocking: the gate
                                   (keyed PowerLoss, Checkpoint, Compact plus streams);
-                                  stream: stream harness only; discovery: everything
+                                  stream: stream harness only; index: secondary indexes
+                                  and unique values (typed only); discovery: everything
                                   implemented (findings, not gates)
   --mode <durable|fast>           the WAL's sync mode (default: durable); fast needs
                                   --sut typed or fault
@@ -93,6 +94,7 @@ impl SutKind {
     fn default_for(profile: Profile) -> Self {
         match profile {
             Profile::Core => Self::Std,
+            Profile::Index => Self::Typed,
             // The gates run the default. `typed` stays opt-in until its Fast run is green,
             // which needs Task 2.17's single-frame `IndexedStorage` writes.
             Profile::Stream | Profile::Blocking | Profile::Discovery => Self::Fault,
@@ -142,7 +144,9 @@ fn parse_args(args: &[String]) -> Result<Option<Args>> {
             "--profile" => {
                 let v = val()?;
                 config.profile = Profile::parse(&v).ok_or_else(|| {
-                    anyhow::anyhow!("bad profile {v:?} (expected core|blocking|discovery|stream)")
+                    anyhow::anyhow!(
+                        "bad profile {v:?} (expected core|blocking|discovery|stream|index)"
+                    )
                 })?;
             }
             "--mode" => {
@@ -176,6 +180,9 @@ fn parse_args(args: &[String]) -> Result<Option<Args>> {
     let sut = sut.unwrap_or_else(|| SutKind::default_for(config.profile));
     if sut == SutKind::Std && config.profile == Profile::Stream {
         bail!("--profile stream needs --sut fault");
+    }
+    if sut != SutKind::Typed && config.profile == Profile::Index {
+        bail!("--profile index needs --sut typed");
     }
     if sut == SutKind::Std && config.mode == Mode::Fast {
         // `WalSut` always runs the WAL in Durable mode and cannot lose power,
@@ -227,6 +234,10 @@ fn print_failure(args: &Args, report: &Report, f: &Failure) {
         }
         Outcome::EventMismatch { at, after, fault } => {
             eprintln!("event stream mismatch at op {at} (after {after:?}):");
+            eprintln!("  fault: {fault:?}");
+        }
+        Outcome::IndexMismatch { at, after, fault } => {
+            eprintln!("secondary index mismatch at op {at} (after {after:?}):");
             eprintln!("  fault: {fault:?}");
         }
         Outcome::Pass { .. } => unreachable!("a Pass outcome is never a failure"),
@@ -296,6 +307,12 @@ fn main() -> Result<()> {
     }
     if report.segment_rolls == Some(0) {
         bail!("vacuous for segment rolls: no sequence ever crossed a segment boundary");
+    }
+    if args.sut == SutKind::Typed
+        && !matches!(config.profile, Profile::Stream | Profile::Index)
+        && report.op_counts.get(INDEX_QUERIES).copied().unwrap_or(0) == 0
+    {
+        bail!("vacuous for secondary indexes: no query was compared");
     }
     let missing = report.missing_op_kinds(config.profile);
     if !missing.is_empty() {

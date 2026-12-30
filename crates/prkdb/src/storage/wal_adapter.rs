@@ -19,7 +19,7 @@ use prkdb_core::wal::{
 use prkdb_metrics::storage::StorageMetrics;
 use prkdb_types::error::StorageError;
 use prkdb_types::replication::Change;
-use prkdb_types::storage::{ChangeCursor, StorageAdapter, WritePathHealth};
+use prkdb_types::storage::{ChangeCursor, DistinctPrefixes, StorageAdapter, WritePathHealth};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -102,7 +102,7 @@ impl WalStorageAdapterBuilder {
 #[cfg(test)]
 pub(crate) mod fault_injection {
     use prkdb_core::vfs::{LockGuard, OpenMode, Vfs, VfsFile};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -208,11 +208,49 @@ pub(crate) mod fault_injection {
         disarm(Fault::WriterStall, dir);
     }
 
+    fn writer_entries() -> &'static Mutex<HashMap<PathBuf, std::sync::mpsc::Sender<()>>> {
+        static ENTRIES: OnceLock<Mutex<HashMap<PathBuf, std::sync::mpsc::Sender<()>>>> =
+            OnceLock::new();
+        ENTRIES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn barrier_entries() -> &'static Mutex<HashMap<PathBuf, tokio::sync::oneshot::Sender<()>>> {
+        static ENTRIES: OnceLock<Mutex<HashMap<PathBuf, tokio::sync::oneshot::Sender<()>>>> =
+            OnceLock::new();
+        ENTRIES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn observe_barrier(dir: &Path) -> tokio::sync::oneshot::Receiver<()> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        barrier_entries()
+            .lock()
+            .unwrap()
+            .insert(dir.to_owned(), sender);
+        receiver
+    }
+
+    pub fn barrier_entered(dir: &Path) {
+        if let Some(sender) = barrier_entries().lock().unwrap().remove(dir) {
+            // The observer can be cancelled while the fault is still armed.
+            if sender.send(()).is_err() {
+                tracing::debug!("barrier observer already dropped");
+            }
+        }
+    }
+
     /// Blocks while a stall is armed for `dir`.
     fn wait_while_stalled(dir: &Path) {
         let stalled = registry(Fault::WriterStall)
             .lock()
             .expect("fault registry lock");
+        if stalled.contains(dir) {
+            if let Some(sender) = writer_entries().lock().unwrap().remove(dir) {
+                // The observer can be cancelled while the fault is still armed.
+                if sender.send(()).is_err() {
+                    tracing::debug!("writer observer already dropped");
+                }
+            }
+        }
         let _released = stall_cleared()
             .wait_while(stalled, |set| set.contains(dir))
             .expect("fault registry lock");
@@ -223,6 +261,15 @@ pub(crate) mod fault_injection {
     pub struct StallGuard(PathBuf);
 
     impl StallGuard {
+        pub fn new_observed(dir: &Path) -> (Self, std::sync::mpsc::Receiver<()>) {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            writer_entries()
+                .lock()
+                .unwrap()
+                .insert(dir.to_owned(), sender);
+            (Self::new(dir), receiver)
+        }
+
         pub fn new(dir: impl Into<PathBuf>) -> Self {
             let dir = dir.into();
             stall_writer_at(dir.clone());
@@ -233,6 +280,8 @@ pub(crate) mod fault_injection {
     impl Drop for StallGuard {
         fn drop(&mut self) {
             clear_writer_stall(&self.0);
+            writer_entries().lock().unwrap().remove(&self.0);
+            barrier_entries().lock().unwrap().remove(&self.0);
         }
     }
 
@@ -586,6 +635,38 @@ impl From<Vec<u8>> for CachedValue {
         } else {
             Self::Large(Arc::new(value))
         }
+    }
+}
+
+/// Refreshes `cache` from a committed frame's ops (see [`WalStorageAdapter::write`]).
+async fn refresh_cache(cache: &ValueCache, mut ops: Vec<BatchOp>, loc: RecordLoc) {
+    if ops.len() == 1 {
+        match ops.pop().expect("one operation") {
+            BatchOp::Put { key, value } => cache.put(key, (loc.lsn, value.into())).await,
+            BatchOp::Delete { key } => cache.remove(&key).await,
+            BatchOp::Event { .. } | BatchOp::OutboxPut { .. } | BatchOp::OutboxRemove { .. } => {}
+        }
+        return;
+    }
+    let overridden = overridden_ops(&ops);
+    let mut deleted = Vec::new();
+    let mut written = Vec::new();
+    for (i, op) in ops.into_iter().enumerate() {
+        if overridden.get(i) == Some(&true) {
+            continue;
+        }
+        match op {
+            BatchOp::Put { key, value } => written.push((key, (loc.lsn, value.into()))),
+            BatchOp::Delete { key } => deleted.push(key),
+            BatchOp::Event { .. } | BatchOp::OutboxPut { .. } | BatchOp::OutboxRemove { .. } => {}
+        }
+    }
+    if !deleted.is_empty() {
+        cache.remove_batch(deleted).await;
+    }
+    if !written.is_empty() {
+        // In op order, so the last put of a key in this batch is what stays cached.
+        cache.put_batch(written).await;
     }
 }
 
@@ -947,6 +1028,20 @@ impl WalStorageAdapter {
     /// (nothing was queued), no answer after the request was queued is
     /// `WriteNotConfirmed` (the write is with the writer and may still land).
     async fn commit(&self, batch: &Batch) -> Result<RecordLoc, StorageError> {
+        self.enqueue(batch).await?.await
+    }
+
+    /// The first half of [`Self::commit`]: returns as soon as the frame is queued to the
+    /// writer thread, which appends frames in queue order, so the frame's place in the log
+    /// is fixed when this returns. The returned future is the second half: the wait for
+    /// the writer's answer (`StorageAdapter::submit_batch`).
+    async fn enqueue(
+        &self,
+        batch: &Batch,
+    ) -> Result<
+        impl std::future::Future<Output = Result<RecordLoc, StorageError>> + Send + 'static,
+        StorageError,
+    > {
         let inner = &self.inner;
         let payload = batch
             .encode(&inner.config.wal.compression)
@@ -1043,16 +1138,15 @@ impl WalStorageAdapter {
             inner.wal.append_reserved(reservation, payload, Some(hook))
         }
         .map_err(wal_err)?;
-        let loc = match tokio::time::timeout(bound, pending).await {
-            Ok(r) => r.map_err(queued_wal_err)?,
-            Err(_) => {
-                return Err(StorageError::WriteNotConfirmed(format!(
+        Ok(async move {
+            match tokio::time::timeout(bound, pending).await {
+                Ok(r) => r.map_err(queued_wal_err),
+                Err(_) => Err(StorageError::WriteNotConfirmed(format!(
                     "no result from the WAL writer within {}ms",
                     bound.as_millis()
-                )))
+                ))),
             }
-        };
-        Ok(loc)
+        })
     }
 
     /// Commits `ops` as one frame, then refreshes the cache from them. The cache is only
@@ -1061,29 +1155,7 @@ impl WalStorageAdapter {
     async fn write(&self, ops: Vec<BatchOp>) -> Result<RecordLoc, StorageError> {
         let batch = Batch { ops };
         let loc = self.commit(&batch).await?;
-
-        let overridden = overridden_ops(&batch.ops);
-        let mut deleted = Vec::new();
-        let mut written = Vec::new();
-        for (i, op) in batch.ops.into_iter().enumerate() {
-            if overridden.get(i) == Some(&true) {
-                continue;
-            }
-            match op {
-                BatchOp::Put { key, value } => written.push((key, (loc.lsn, value.into()))),
-                BatchOp::Delete { key } => deleted.push(key),
-                BatchOp::OutboxPut { .. }
-                | BatchOp::OutboxRemove { .. }
-                | BatchOp::Event { .. } => {}
-            }
-        }
-        if !deleted.is_empty() {
-            self.inner.cache.remove_batch(deleted).await;
-        }
-        if !written.is_empty() {
-            // In op order, so the last put of a key in this batch is what stays cached.
-            self.inner.cache.put_batch(written).await;
-        }
+        refresh_cache(&self.inner.cache, batch.ops, loc).await;
         Ok(loc)
     }
 
@@ -1935,6 +2007,102 @@ impl StorageAdapter for WalStorageAdapter {
         self.delete_many_impl(keys).await
     }
 
+    /// Waits for the writer to process every request queued before this call: a `Sync`
+    /// request, which the writer handles only after committing (and publishing) the
+    /// appends ahead of it. A poisoned or closed log publishes nothing more, so those
+    /// answers settle the earlier writes too.
+    async fn barrier(&self) -> Result<(), StorageError> {
+        #[cfg(test)]
+        fault_injection::barrier_entered(&self.inner.config.wal.log_dir);
+        let bound = self.inner.bounds.client_bound;
+        match tokio::time::timeout(bound, self.inner.wal.sync()).await {
+            Ok(Ok(_) | Err(WalError::Poisoned(_)) | Err(WalError::Closed)) => Ok(()),
+            Ok(Err(error)) => Err(wal_err(error)),
+            Err(_) => Err(StorageError::WriteNotConfirmed(format!(
+                "WAL settlement was not confirmed within {}ms; earlier writes may still land",
+                bound.as_millis()
+            ))),
+        }
+    }
+
+    /// A batch is one frame.
+    fn atomic_batches(&self) -> bool {
+        true
+    }
+
+    /// The limits [`Batch::encode`] (the uncompressed ops) and the WAL (the frame payload)
+    /// enforce. Without compression the payload is the ops and a header; with it, only a
+    /// batch just under the limit that does not compress can still be refused later.
+    fn check_batch_size(
+        &self,
+        puts: usize,
+        deletes: usize,
+        bytes: usize,
+    ) -> Result<(), StorageError> {
+        use prkdb_core::wal::{frame::MAX_PAYLOAD_LEN, CompressionType};
+        let compression = self.inner.config.wal.compression.compression_type;
+        let header = if compression == CompressionType::None {
+            Batch::HEADER_LEN
+        } else {
+            0
+        };
+        let len = Batch::raw_len(puts, deletes, bytes) + header;
+        if len <= MAX_PAYLOAD_LEN {
+            return Ok(());
+        }
+        Err(StorageError::Validation(format!(
+            "a write of {} records encodes to {len} bytes, over the {MAX_PAYLOAD_LEN}-byte \
+             (64 MiB) limit of one atomic write; nothing was written; split it into smaller \
+             writes",
+            puts + deletes
+        )))
+    }
+
+    /// One frame for all of `ops`, puts and deletes together; ordered when the frame is
+    /// queued to the writer, acknowledged when the writer answers (as `put_batch`).
+    async fn submit_batch(
+        &self,
+        ops: Vec<prkdb_types::storage::WriteOp>,
+    ) -> Result<prkdb_types::storage::WriteAck, StorageError> {
+        use prkdb_types::storage::WriteOp;
+        if ops.is_empty() {
+            return Ok(prkdb_types::storage::WriteAck::Done);
+        }
+        // Held until the ack, as `put` holds it for its whole write.
+        let guard = self.inner.transaction_barrier.clone().read_owned().await;
+        let total_bytes: u64 = ops
+            .iter()
+            .map(|op| match op {
+                WriteOp::Put { key, value } => (key.len() + value.len()) as u64,
+                WriteOp::Delete { key } => key.len() as u64,
+            })
+            .sum();
+        self.inner
+            .metrics
+            .record_write_batch(ops.len() as u64, total_bytes);
+        let batch = Batch {
+            ops: ops
+                .into_iter()
+                .map(|op| match op {
+                    WriteOp::Put { key, value } => BatchOp::Put {
+                        key: key.into(),
+                        value: value.into(),
+                    },
+                    WriteOp::Delete { key } => BatchOp::Delete { key: key.into() },
+                })
+                .collect(),
+        };
+        let ack = self.enqueue(&batch).await?;
+        // Only the cache is needed after the ack: one shared refcount, not the handle's two.
+        let cache = self.inner.cache.clone();
+        Ok(prkdb_types::storage::WriteAck::pending(async move {
+            let _guard = guard;
+            let loc = ack.await?;
+            refresh_cache(&cache, batch.ops, loc).await;
+            Ok(())
+        }))
+    }
+
     async fn event_append(&self, stream: &str, payload: &[u8]) -> Result<EventSeq, StorageError> {
         self.write_event(None, stream, payload).await
     }
@@ -2100,6 +2268,24 @@ impl StorageAdapter for WalStorageAdapter {
         Ok(pinned.keys().filter(|key| key.starts_with(prefix)).count())
     }
 
+    /// From the in-memory index alone, giving other tasks a turn during a long walk.
+    async fn distinct_prefixes(
+        &self,
+        prefix: &[u8],
+        len: usize,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        const KEYS_PER_TURN: usize = 16 * 1024;
+        let mut found = DistinctPrefixes::new(prefix, len);
+        let pinned = self.inner.index.pin_owned();
+        for (n, key) in pinned.keys().enumerate() {
+            if n % KEYS_PER_TURN == KEYS_PER_TURN - 1 {
+                tokio::task::yield_now().await;
+            }
+            found.see(key);
+        }
+        Ok(found.into_sorted())
+    }
+
     /// Every change in the log after `offset` (an LSN), one per op, in LSN order. Reads
     /// acknowledged frames (`Wal::scan_from`), so a Fast-mode write is visible to a
     /// consumer as soon as it is acknowledged.
@@ -2187,6 +2373,108 @@ mod tests {
     use std::env;
     use std::fs;
     use std::time::{Duration, Instant};
+
+    async fn cached_entry(cache: &ValueCache, key: &[u8]) -> Option<(Lsn, Vec<u8>)> {
+        cache
+            .get(&key.to_vec())
+            .await
+            .map(|(lsn, value)| (lsn, value.into_vec()))
+    }
+
+    #[tokio::test]
+    async fn single_op_cache_refresh_keeps_lsn_lru_and_delete_semantics() {
+        let cache = ValueCache::with_shard_count(2, 1);
+        let loc = |lsn| RecordLoc {
+            lsn,
+            segment: 1,
+            offset: 0,
+            payload_len: 0,
+        };
+        let put = |key: &[u8], value: &[u8]| BatchOp::Put {
+            key: key.to_vec(),
+            value: value.to_vec(),
+        };
+        refresh_cache(&cache, vec![put(b"a", b"one")], loc(10)).await;
+        refresh_cache(&cache, vec![put(b"b", b"two")], loc(20)).await;
+        assert_eq!(
+            cached_entry(&cache, b"a").await,
+            Some((10, b"one".to_vec()))
+        );
+        refresh_cache(&cache, vec![put(b"c", b"three")], loc(30)).await;
+        assert_eq!(
+            cached_entry(&cache, b"b").await,
+            None,
+            "the least-recently-used key must be evicted"
+        );
+        assert_eq!(
+            cached_entry(&cache, b"a").await,
+            Some((10, b"one".to_vec()))
+        );
+        refresh_cache(&cache, vec![put(b"a", b"updated")], loc(40)).await;
+        assert_eq!(
+            cached_entry(&cache, b"a").await,
+            Some((40, b"updated".to_vec()))
+        );
+        refresh_cache(
+            &cache,
+            vec![BatchOp::Delete { key: b"c".to_vec() }],
+            loc(50),
+        )
+        .await;
+        assert_eq!(cached_entry(&cache, b"c").await, None);
+        assert_eq!(cache.len().await, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn single_op_submission_refreshes_cache_only_after_acknowledgement() {
+        use prkdb_types::storage::WriteOp;
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = WalStorageAdapter::new(WalConfig {
+            log_dir: dir.path().to_path_buf(),
+            ..WalConfig::test_config()
+        })
+        .unwrap();
+        adapter.put(b"cached", b"original").await.unwrap();
+        let original = cached_entry(&adapter.inner.cache, b"cached").await.unwrap();
+        let stall = fault_injection::StallGuard::new(dir.path());
+        let ack = adapter
+            .submit_batch(vec![WriteOp::Put {
+                key: bytes::Bytes::from_static(b"cached"),
+                value: bytes::Bytes::from_static(b"updated"),
+            }])
+            .await
+            .unwrap();
+        assert_eq!(
+            cached_entry(&adapter.inner.cache, b"cached").await,
+            Some(original.clone())
+        );
+        assert_eq!(
+            adapter.get(b"cached").await.unwrap(),
+            Some(b"original".to_vec())
+        );
+        let mut transaction = Box::pin(adapter.acquire_transaction_write_guard());
+        let mut context = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            std::future::Future::poll(transaction.as_mut(), &mut context).is_pending(),
+            "the transaction barrier must remain held through acknowledgement and cache refresh"
+        );
+        drop(stall);
+        ack.await.unwrap();
+        let updated = cached_entry(&adapter.inner.cache, b"cached").await.unwrap();
+        assert!(updated.0 > original.0);
+        assert_eq!(updated.1, b"updated");
+        let guard = transaction.await;
+        drop(guard);
+        let ack = adapter
+            .submit_batch(vec![WriteOp::Delete {
+                key: bytes::Bytes::from_static(b"cached"),
+            }])
+            .await
+            .unwrap();
+        ack.await.unwrap();
+        assert_eq!(cached_entry(&adapter.inner.cache, b"cached").await, None);
+        assert_eq!(adapter.get(b"cached").await.unwrap(), None);
+    }
 
     /// STO-09: `builder(..).with_cache_capacity(n)` reaches `new_with_config`, which used
     /// to hard-code 100,000 entries and ignore the knob.
@@ -3597,6 +3885,163 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn a_settlement_barrier_uses_the_configured_client_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = liveness_config(dir.path(), 5, 65_536);
+        let adapter = WalStorageAdapter::new_with_config(config).unwrap();
+        let bound = adapter.inner.bounds.client_bound;
+        tokio::time::pause();
+        let (stall, entered) = fault_injection::StallGuard::new_observed(dir.path());
+        let write = adapter.put(b"barrier-key", b"value");
+        tokio::pin!(write);
+        let write_deadline = tokio::time::sleep(bound);
+        tokio::pin!(write_deadline);
+        assert!(futures::poll!(&mut write_deadline).is_pending());
+        assert!(futures::poll!(&mut write).is_pending());
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("real writer entered stalled write_at before clock advancement");
+        tokio::time::advance(bound - Duration::from_millis(1)).await;
+        assert!(futures::poll!(&mut write).is_pending());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        write_deadline.await;
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            futures::poll!(&mut write),
+            std::task::Poll::Ready(Err(StorageError::WriteNotConfirmed(_)))
+        ));
+        let barrier = adapter.barrier();
+        tokio::pin!(barrier);
+        let barrier_deadline = tokio::time::sleep(bound);
+        tokio::pin!(barrier_deadline);
+        assert!(futures::poll!(&mut barrier_deadline).is_pending());
+        assert!(futures::poll!(&mut barrier).is_pending());
+        tokio::time::advance(bound - Duration::from_millis(1)).await;
+        assert!(futures::poll!(&mut barrier).is_pending());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        barrier_deadline.await;
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            futures::poll!(&mut barrier),
+            std::task::Poll::Ready(Err(StorageError::WriteNotConfirmed(_)))
+        ));
+        drop(stall);
+        tokio::time::resume();
+        adapter.barrier().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_real_wal_settlement_deadline_quarantines_indexed_storage_waits() {
+        use crate::indexed_storage::IndexedStorage;
+        #[derive(prkdb_macros::Collection, serde::Serialize, serde::Deserialize, Clone, Debug)]
+        struct DeadlineRecord {
+            #[id]
+            id: u64,
+            #[index]
+            role: String,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = liveness_config(dir.path(), 5, 65_536);
+        {
+            let adapter = Arc::new(WalStorageAdapter::new_with_config(config.clone()).unwrap());
+            let db = IndexedStorage::new(adapter.clone());
+            db.insert(&DeadlineRecord {
+                id: 1,
+                role: "original".into(),
+            })
+            .await
+            .unwrap();
+            let bound = adapter.inner.bounds.client_bound;
+            tokio::time::pause();
+            let (stall, entered) = fault_injection::StallGuard::new_observed(dir.path());
+            let settlement_entered = fault_injection::observe_barrier(dir.path());
+            let record = DeadlineRecord {
+                id: 1,
+                role: "late".into(),
+            };
+            let write = db.insert(&record);
+            tokio::pin!(write);
+            assert!(futures::poll!(&mut write).is_pending());
+            entered
+                .recv_timeout(Duration::from_secs(5))
+                .expect("real writer entered before clock advancement");
+            tokio::time::advance(bound).await;
+            assert!(matches!(
+                write.await,
+                Err(StorageError::WriteNotConfirmed(_))
+            ));
+            settlement_entered
+                .await
+                .expect("one settlement timer was registered");
+            let configured_deadline = tokio::time::sleep(bound);
+            tokio::pin!(configured_deadline);
+            assert!(futures::poll!(&mut configured_deadline).is_pending());
+            let callbacks = AtomicU64::new(0);
+            let key = db.update::<DeadlineRecord, _>(&1, |_| {
+                callbacks.fetch_add(1, Ordering::SeqCst);
+            });
+            let bulk = db.update_where::<DeadlineRecord, _, _>(
+                |_| true,
+                |_| {
+                    callbacks.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+            let query = db.query_by::<DeadlineRecord>("role", &"original");
+            tokio::pin!(key, bulk, query);
+            assert!(futures::poll!(&mut key).is_pending());
+            assert!(futures::poll!(&mut bulk).is_pending());
+            assert!(futures::poll!(&mut query).is_pending());
+            tokio::time::advance(bound - Duration::from_millis(1)).await;
+            assert!(futures::poll!(&mut key).is_pending());
+            assert!(futures::poll!(&mut bulk).is_pending());
+            assert!(futures::poll!(&mut query).is_pending());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            // The exact configured sleep uses the same timer wheel as timeout;
+            // completion must already be observable when that timer fires.
+            configured_deadline.await;
+            tokio::task::yield_now().await;
+            for result in [
+                futures::poll!(&mut key).map(|r| r.map(|_| ())),
+                futures::poll!(&mut bulk).map(|r| r.map(|_| ())),
+                futures::poll!(&mut query).map(|r| r.map(|_| ())),
+            ] {
+                assert!(
+                    matches!(result, std::task::Poll::Ready(Err(StorageError::Internal(ref message))) if message.contains("quarantined") && message.contains("reopen"))
+                );
+            }
+            assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+            assert!(matches!(
+                db.insert(&DeadlineRecord {
+                    id: 2,
+                    role: "refused".into()
+                })
+                .await,
+                Err(StorageError::Internal(_))
+            ));
+            drop(stall);
+            tokio::time::resume();
+            adapter.barrier().await.unwrap();
+            assert!(matches!(
+                db.get::<DeadlineRecord>(&1).await,
+                Err(StorageError::Internal(_))
+            ));
+        }
+        let reopened = IndexedStorage::new(Arc::new(
+            WalStorageAdapter::new_with_config(config).unwrap(),
+        ));
+        assert_eq!(
+            reopened
+                .get::<DeadlineRecord>(&1)
+                .await
+                .unwrap()
+                .unwrap()
+                .role,
+            "late"
+        );
+        assert!(reopened.get::<DeadlineRecord>(&2).await.unwrap().is_none());
+    }
+
     /// Acceptance 4: with admission exhausted and the writer stalled, a new write waits up
     /// to its client bound and is then refused with backpressure, never queued; memory
     /// stays bounded by `max_queued_bytes`. A write still waiting when the writer resumes
@@ -3754,6 +4199,37 @@ mod tests {
         );
         assert_eq!(gauges.writer_publishes_total, 2);
         assert!(gauges.writer_last_publish_unix_ms.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn terminal_wal_barrier_settlement_prevents_any_later_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = WalStorageAdapter::new(WalConfig {
+            log_dir: dir.path().to_path_buf(),
+            ..WalConfig::test_config()
+        })
+        .unwrap();
+        adapter.put(b"canonical", b"original").await.unwrap();
+        fault_injection::fail_append_at(dir.path());
+        let failed = adapter.put(b"canonical", b"unpublished").await;
+        fault_injection::clear_append_failure(dir.path());
+        assert!(failed.is_err());
+        adapter
+            .barrier()
+            .await
+            .expect("terminal poison proves earlier requests cannot land");
+        let publishes = adapter.write_path_health().publishes_total;
+        assert_eq!(
+            adapter.get(b"canonical").await.unwrap(),
+            Some(b"original".to_vec())
+        );
+        assert!(adapter.put(b"canonical", b"later").await.is_err());
+        adapter.barrier().await.unwrap();
+        assert_eq!(adapter.write_path_health().publishes_total, publishes);
+        assert_eq!(
+            adapter.get(b"canonical").await.unwrap(),
+            Some(b"original".to_vec())
+        );
     }
 
     /// A write whose append failed is never visible, does not count as a publish, and
@@ -4414,5 +4890,159 @@ mod adapter_boundary_tests {
         }));
         assert_eq!(db.outbox_list().await.unwrap(), [("a".into(), vec![8])]);
         assert!(fs.0.lock().unwrap().is_none());
+    }
+}
+
+/// The rules of `overridden_ops`, checked through the public `submit_batch`.
+#[cfg(test)]
+mod submit_batch_override_tests {
+    use super::*;
+    use prkdb_types::storage::WriteOp;
+
+    fn open(dir: &Path) -> WalStorageAdapter {
+        WalStorageAdapter::new(WalConfig {
+            log_dir: dir.to_path_buf(),
+            ..WalConfig::test_config()
+        })
+        .unwrap()
+    }
+
+    fn put(key: &[u8], value: &[u8]) -> WriteOp {
+        WriteOp::Put {
+            key: key.to_vec().into(),
+            value: value.to_vec().into(),
+        }
+    }
+
+    fn del(key: &[u8]) -> WriteOp {
+        WriteOp::Delete {
+            key: key.to_vec().into(),
+        }
+    }
+
+    async fn cached(db: &WalStorageAdapter, key: &[u8]) -> Option<Vec<u8>> {
+        let hit = db.inner.cache.get(&key.to_vec()).await;
+        hit.map(|(_, value)| value.into_vec())
+    }
+
+    #[tokio::test]
+    async fn the_last_op_of_each_key_wins_cached_uncached_and_after_reopening() {
+        type Case = (&'static str, Vec<WriteOp>, [Option<&'static [u8]>; 2]);
+        let cases: Vec<Case> = vec![
+            (
+                "repeated put",
+                vec![put(b"a", b"1"), put(b"a", b"2")],
+                [Some(b"2"), Some(b"old")],
+            ),
+            (
+                "put then delete",
+                vec![put(b"a", b"1"), del(b"a")],
+                [None, Some(b"old")],
+            ),
+            (
+                "delete then put",
+                vec![del(b"a"), put(b"a", b"1")],
+                [Some(b"1"), Some(b"old")],
+            ),
+            (
+                "put, delete, put",
+                vec![put(b"a", b"1"), del(b"a"), put(b"a", b"2")],
+                [Some(b"2"), Some(b"old")],
+            ),
+            (
+                "interleaved keys",
+                vec![
+                    put(b"a", b"1"),
+                    del(b"b"),
+                    put(b"b", b"2"),
+                    del(b"a"),
+                    put(b"b", b"3"),
+                ],
+                [None, Some(b"3")],
+            ),
+            (
+                "interleaved the other way",
+                vec![del(b"a"), put(b"b", b"1"), put(b"a", b"2"), del(b"b")],
+                [Some(b"2"), None],
+            ),
+        ];
+        for (name, ops, want) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let db = open(dir.path());
+            db.put(b"a", b"old").await.unwrap();
+            db.put(b"b", b"old").await.unwrap();
+            db.submit_batch(ops).await.unwrap().await.unwrap();
+            for (key, want) in [&b"a"[..], b"b"].into_iter().zip(want) {
+                let want = want.map(<[u8]>::to_vec);
+                assert_eq!(cached(&db, key).await, want, "{name}: cached");
+                assert_eq!(db.get(key).await.unwrap(), want, "{name}: read");
+            }
+            db.inner.cache.clear().await;
+            for (key, want) in [&b"a"[..], b"b"].into_iter().zip(want) {
+                let want = want.map(<[u8]>::to_vec);
+                assert_eq!(db.get(key).await.unwrap(), want, "{name}: from the file");
+            }
+            drop(db);
+            let db = open(dir.path());
+            for (key, want) in [&b"a"[..], b"b"].into_iter().zip(want) {
+                let want = want.map(<[u8]>::to_vec);
+                assert_eq!(db.get(key).await.unwrap(), want, "{name}: reopened");
+            }
+        }
+    }
+
+    /// Reads made while batches are published see only states that a commit left behind.
+    #[test]
+    fn readers_during_a_publish_see_no_overridden_op() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_runtime = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path());
+        rt.block_on(async {
+            db.put(b"kept", b"good").await.unwrap();
+            db.put(b"twice", b"good").await.unwrap();
+        });
+        let done = AtomicBool::new(false);
+        let during_publish = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let (db, done, during_publish, rt) = (&db, &done, &during_publish, &rt);
+            let reader = scope.spawn(move || {
+                let mut wrong = std::collections::BTreeMap::<&str, u32>::new();
+                while !done.load(Ordering::Acquire) {
+                    let publishing = || db.inner.publish.try_read().is_none();
+                    let before = publishing();
+                    let read = |key: &[u8]| rt.block_on(db.get(key)).unwrap();
+                    if read(b"dead").is_some() {
+                        *wrong.entry("a deleted put was read").or_default() += 1;
+                    }
+                    if read(b"kept").as_deref() != Some(&b"good"[..]) {
+                        *wrong.entry("a replaced key was missing").or_default() += 1;
+                    }
+                    if read(b"twice").as_deref() != Some(&b"good"[..]) {
+                        *wrong.entry("a superseded put was read").or_default() += 1;
+                    }
+                    if before && publishing() {
+                        during_publish.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                wrong
+            });
+            let written = rt.block_on(async {
+                for _ in 0..200 {
+                    if during_publish.load(Ordering::Relaxed) >= 100 {
+                        break;
+                    }
+                    let mut ops = vec![put(b"dead", b"bad"), del(b"kept"), put(b"twice", b"bad")];
+                    ops.extend((0..5_000u32).map(|i| put(&i.to_be_bytes(), b"v")));
+                    ops.extend([del(b"dead"), put(b"kept", b"good"), put(b"twice", b"good")]);
+                    db.submit_batch(ops).await?.await?;
+                }
+                Ok::<_, StorageError>(())
+            });
+            done.store(true, Ordering::Release);
+            written.unwrap();
+            assert_eq!(reader.join().unwrap(), std::collections::BTreeMap::new());
+            assert!(during_publish.load(Ordering::Relaxed) >= 100);
+        });
     }
 }

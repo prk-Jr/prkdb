@@ -235,6 +235,10 @@ let al_names: Vec<User> = db.query_prefix("name", "Al").await?;
 let vip: Vec<User> = db.filter(|u: &User| u.age > 18 && u.orders > 100).await?;
 ```
 
+Once `IndexedStorage` has written a collection, write to it only through `IndexedStorage`:
+other write APIs refuse it. A `#[index(unique)]` value belongs to at most one record, and
+`None` counts as a value. See [Secondary Indexes](docs/guide/features/secondary-indexes.md).
+
 ### Batch Operations
 
 ```rust

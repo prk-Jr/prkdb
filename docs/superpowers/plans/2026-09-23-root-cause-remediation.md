@@ -6344,6 +6344,16 @@ Invert the KEY-04 tripwire into `key04_secondary_indexes_survive_reopen` (same s
 - [ ] **Step 5: Ledger** — KEY-02 `fixed` (`regression_tests`: the five tests above), KEY-04 `fixed` (`key04_secondary_indexes_survive_reopen`), clear KEY-04's `tripwire`.
 - [ ] **Step 6: Commit** — `fix: maintain secondary indexes from the prior record and enforce unique indexes`; follow-up `docs: record KEY-02 and KEY-04 as fixed`.
 
+**Carried over from the KEY-02 review (2026-12-29), performance only:**
+
+- Concurrent value-changing updates share one gate per collection (`Moves::gate`), which a range scan they overlap takes exclusively; the cost under contention is not measured → destination: Task 2.17 performance · acceptance: a `concurrent_index_updates` case in `crates/prkdb/benches/query_bench.rs`, no slower than its baseline on the dedicated host · fixed by: open.
+- Fast single-writer and warm InMemory insert misses → destination: Task 2.17 performance · acceptance: the thresholds of this task, unchanged, on the dedicated bare-metal Linux host · fixed by: open.
+
+**Carried over from the independent KEY-02 reviews (2026-12-29):**
+
+- A `CollectionHandle` or by-name batch that an atomic backend refuses as a whole is settled as if part of it could have landed. Safe, but if the settlement also fails under the same overload, `IndexedStorage` cannot adopt that collection until a reopen → destination: this task · acceptance: `a_refused_atomic_batch_needs_no_settlement` in `crates/prkdb/tests/index_bypass.rs` · fixed by: open.
+- A segmented log dropped during a write can still have one file operation running when its directory is opened again; the adapter has no directory lock → destination: this task · acceptance: `a_segmented_directory_has_one_owner` in `crates/prkdb-storage-segmented/src/lib.rs` · fixed by: open.
+
 ---
 
 ### Task 2.18: Harness — checkpoint, compaction, typed collections (§7.1 "after 2d")
@@ -6353,6 +6363,8 @@ Invert the KEY-04 tripwire into `key04_secondary_indexes_survive_reopen` (same s
 - **2.18a** (`wip-2.18a-events`, before 2.17): everything below except index queries. `TypedSut` restarts close deterministically: drop every handle, fail if anything still holds the database (batched puts are flushed before acknowledgement, so the accumulator releases its executor at once, `0d3bfbe`), and open once. A `Locked` reopen is a finding. The historical lock-retry loop and close-polling loop of `wip-2.18` (70bb10c) are not ported. Tests: `blocking_profile_checkpoints_and_compacts`, `typed_harness_catches_colliding_collections`, `typed_collections_with_equal_ids_stay_apart`, `typed_sut_restarts_release_the_lock_deterministically`, and `blocking_profile_is_green_on_current_code` / `_in_fast_mode` on `TypedSut` with `Checkpoint` and `Compact` executed. Ledger (Step 4) for STO-01, STO-03, STO-07 and KEY-01; KEY-02 waits for 2.18b.
 - **2.18a status (2026-12-25, `dc1492e`):** local checks pass. The 1000-seed Durable gate is green. The 1000-seed Fast gate on `TypedSut` fails: the base's `IndexedStorage::upsert` writes a delete and an insert as separate frames, so a torn Fast power cut loses a record whose previous value was durable (first at seed 16, four ops; every surveyed failure through seed 43 has this shape). This is not a harness defect and no check was weakened. `typed_upsert_torn_by_power_loss_loses_the_record_tripwire` pins it. **Deviation (review, 2026-12-25):** the design below makes `--sut typed` the default for Blocking and Discovery. That would turn every existing Fast gate red (`ci.yml`, `remediation-gate.yml`, `pre-push-check.sh` pass no `--sut`), so the default stays `fault` and every existing gate runs unchanged. The typed SUT runs in the harness tests and explicitly with `--sut typed`; the gates add explicit typed runs (Durable now, Fast after 2.17) as part of Linux integration. Follow-up → Task 2.17 (KEY-02, `every_indexed_write_is_one_wal_frame`) · acceptance: the tripwire flipped to assert a pass, and `cargo xtask verify --profile blocking --seeds 1000 --mode fast` green on `TypedSut` · fixed by: open.
 - **2.18b** (after 2.17 merges): `Sut::index_query`, the index comparison after every restart and power loss, `TypedSut` index checks on by default, `blocking_profile_checks_secondary_indexes` (not ignored), and KEY-02's regression reference. Mandatory: Task 2.18 and the Phase 2 gate are not complete until it passes.
+
+- **2.18b status (2026-12-29, `wip-claude-107-index2`):** implemented; local checks only. Typed runs compare collection `a`'s index after every restart, power loss, checkpoint and compaction, with every existing sequence unchanged (`the_index_workload_leaves_every_other_sequence_unchanged`). **Addition:** unique values, value changes, swaps, deletes and reinsertions run as a separate `--profile index`, because new operations in `Blocking` would change every seed. Follow-up → Task 2.18b integration: add typed `blocking` and `index` runs to `ci.yml`, `remediation-gate.yml` and `pre-push-check.sh` · acceptance: `cargo xtask verify --profile index --seeds 1000` green in both modes on Linux · fixed by: open.
 
 The blocking profile gains `Checkpoint`, `Compact` and multi-collection keys (with index queries and a batched handle), in Durable and Fast, proving STO-01, STO-03, STO-07, KEY-01 and KEY-02 under crash and power loss.
 
@@ -7090,6 +7102,8 @@ exit "$fail"
 ---
 
 ### Task 2.25: Phase 2 durable baseline and gate
+
+**Carried over from the KEY-02 screening (2026-12-29):** the stream-read instruction count can include the start of an extra Tokio blocking worker, because `setup_stream_read` in `crates/prkdb/benches/iai_hot_paths.rs` does not settle the pool first. A control on `967a631` and `4664dd8` confirms it: with a 500 ms pause after the warm-up read, both run three threads and the counts differ by about 0.2 % instead of 3.3 %. The pause is a diagnostic, not a fix. Do not drop the warm-up read either: that gives a much lower count (about 413,000) that nobody has explained. Destination: this task's performance qualification · acceptance: `bench_stream_read_100` gives one count over 20 runs on Linux, with the measured work unchanged · fixed by: open.
 
 **Current bounded health slice:** `381a26cb1a8edbda425bc38ef5eaf1e7c5a1e3a8` catches six current `health_snapshot` survivors with unchanged production code. The exact elapsed `>` to `>=` equality mutation remains open: acceptance requires a deterministic exact-boundary witness or an individual equivalence proof, followed by the unchanged assembled Linux mutation gate. Do not treat the six local catches as a new full inventory.
 

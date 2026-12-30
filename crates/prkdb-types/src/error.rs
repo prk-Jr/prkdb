@@ -166,6 +166,12 @@ pub enum StorageError {
     )]
     CompactedCursor { cursor: u64, floor: u64 },
 
+    /// A write would give a second record the value a `#[index(unique)]` field of another
+    /// record already holds (KEY-02). Raised before anything is written: the record and
+    /// its index entries are unchanged.
+    #[error("unique index {collection}.{field} already holds this value")]
+    UniqueViolation { collection: String, field: String },
+
     #[error("offset {requested} is outside the stream [{floor}, {end}]: records below {floor} were removed by retention; resume at or above {floor}")]
     OffsetOutOfRange {
         requested: u64,

@@ -21,7 +21,7 @@ async-trait = { workspace = true }
 bincode = { workspace = true }
 # Order-preserving id encoding for storage keys (keys.rs, KEY-01).
 memcomparable = "0.2"
-bytes = "1.5"                                                          # Zero-copy data handling for performance
+bytes = "1.7"                                                          # Zero-copy data handling for performance
 futures = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
@@ -65,6 +65,10 @@ async-stream = "0.3"                                                   # Phase 2
 tracing-subscriber = { workspace = true }
 sysinfo = "0.37"
 seahash = "4.1.0"
+once_cell = "1.21"                                                     # OnceBox: index shards allocated on first use (Task 2.17)
+hashbrown = "0.15"                                                     # entry_ref: no key copy on an existing index value (Task 2.17)
+smallvec = "1"                                                         # Stack storage for the one-collection commit path (Task 2.17)
+foldhash = "0.1"                                                      # Seeded fast hashing for index shards (Task 2.17)
 crc32fast = "1.4"                                                      # Fast CRC32 checksums for checkpoint integrity
 flate2 = { workspace = true }                                          # Compression for snapshots
 tar = { workspace = true }                                             # Archiving for snapshots
@@ -81,6 +85,7 @@ metrics = []
 chaos = ["prkdb-core/shutdown-trace"]
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 # Compile the harness FaultFs source in tests without a database dependency cycle.
 prkdb-core = { workspace = true, features = ["vfs-conformance"] }
 rand_chacha = "0.3"

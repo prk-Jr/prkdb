@@ -264,7 +264,33 @@ impl PrkDb {
         Ok(())
     }
 
-    /// Put a key-value pair into the database
+    /// Runs `write` to the raw `key`, unless the key belongs to a collection managed by
+    /// `IndexedStorage` or to the catalog. The state for that check stays out of the future
+    /// of an ordinary key's write.
+    async fn guarded_raw_write<F>(&self, key: &[u8], write: F) -> Result<(), StorageError>
+    where
+        F: std::future::Future<Output = Result<(), StorageError>>,
+    {
+        use crate::catalog::Catalog;
+        if !Catalog::may_be_record_key(key) {
+            return write.await;
+        }
+        let api = "a raw write (PrkDb::put, PrkDb::delete)";
+        let key = std::iter::once(key);
+        let admitted = Box::pin(Catalog::admit_raw(&self.storage, key, api)).await?;
+        let written = write.await;
+        if let Some(admitted) = admitted {
+            admitted.finish(written.as_ref().err(), 1);
+        }
+        written
+    }
+
+    /// Put a key-value pair into the database.
+    ///
+    /// On a single node, a key that belongs to a collection managed by `IndexedStorage`, or
+    /// to the collection catalog, is refused (`Validation`) before anything is written: it
+    /// would bypass the collection's indexes and unique constraints. Every other key is
+    /// stored as given. [`Self::storage`] writes below that check, for restoring a backup.
     pub async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), Error> {
         if let Some(pm) = &self.partition_manager {
             // Distributed write with Multi-Raft partitioning
@@ -288,13 +314,15 @@ impl PrkDb {
 
             handle.wait_commit().await.map_err(raft_error_to_error)?;
         } else {
-            // Local write (legacy/single-node)
-            self.storage.put(key, value).await?;
+            // Local write (legacy/single-node). (On multi-raft the partitions' storages hold
+            // the data, and `IndexedStorage` works over none of them.)
+            self.guarded_raw_write(key, self.storage.put(key, value))
+                .await?;
         }
         Ok(())
     }
 
-    /// Delete a key from the database
+    /// Delete a key from the database. Refuses the keys [`Self::put`] refuses.
     pub async fn delete(&self, key: &[u8]) -> Result<(), Error> {
         if let Some(pm) = &self.partition_manager {
             // Distributed delete with Multi-Raft partitioning
@@ -316,7 +344,8 @@ impl PrkDb {
             handle.wait_commit().await.map_err(raft_error_to_error)?;
         } else {
             // Local delete
-            self.storage.delete(key).await?;
+            self.guarded_raw_write(key, self.storage.delete(key))
+                .await?;
         }
         Ok(())
     }
@@ -722,28 +751,67 @@ impl PrkDb {
             .collection_record_key(name, id, true)
             .await?
             .ok_or_else(|| Error::Internal("an allocating key lookup found no key".into()))?;
+        if self.partition_manager.is_some() {
+            return self.put(&key, value).await;
+        }
+        let op = prkdb_types::storage::WriteOp::Put {
+            key: key.into(),
+            value: bytes::Bytes::copy_from_slice(value),
+        };
+        self.unindexed_collection_write(name, op, true).await
+    }
+
+    /// A name-API write to collection `name` on a single node. (On multi-raft the name API
+    /// writes raw `name:id` keys that no typed API reads, so there is nothing to refuse:
+    /// see KEY-05.) Refused if `IndexedStorage`
+    /// manages the collection (the write would bypass its secondary indexes and unique
+    /// constraints, KEY-02) or, for a put, if a `CollectionHandle` type owns it (bincode).
+    /// Ordered against `IndexedStorage`'s index rebuilds
+    /// ([`crate::index_maintenance::admit_unindexed`]).
+    async fn unindexed_collection_write(
+        &self,
+        name: &str,
+        op: prkdb_types::storage::WriteOp,
+        is_put: bool,
+    ) -> Result<(), Error> {
+        let Some(coll) = self.catalog.lookup(name).await.map_err(Error::Storage)? else {
+            return Ok(());
+        };
         // The name API writes JSON; a collection a `CollectionHandle` type owns stores
         // bincode, which that type could not read back. Refuse rather than corrupt it.
-        if self.partition_manager.is_none() {
-            if let Some(record) = self.catalog.recorded(name).await.map_err(Error::Storage)? {
-                if record.encoding == crate::catalog::ValueEncoding::Bincode {
-                    return Err(Error::Storage(StorageError::Validation(format!(
-                        "collection {name} belongs to type {} through CollectionHandle, which                          stores bincode values; the name-based API (HTTP, CLI) writes JSON.                          Write it through CollectionHandle, or keep collections shared with                          HTTP/CLI on IndexedStorage (JSON)",
-                        record.type_name
-                    ))));
-                }
+        if is_put {
+            let record = self.catalog.recorded(name).await.map_err(Error::Storage)?;
+            if let Some(record) =
+                record.filter(|r| r.encoding == crate::catalog::ValueEncoding::Bincode)
+            {
+                return Err(Error::Storage(StorageError::Validation(format!(
+                    "collection {name} belongs to type {} through CollectionHandle, which \
+                     stores bincode values; the name-based API (HTTP, CLI) writes JSON. Write \
+                     it through CollectionHandle, or keep collections shared with HTTP/CLI on \
+                     IndexedStorage (JSON)",
+                    record.type_name
+                ))));
             }
         }
-        self.put(&key, value).await
+        let admitted = self
+            .catalog
+            .admit(coll, name, "the name-based API (HTTP, CLI)")
+            .await
+            .map_err(Error::Storage)?;
+        admitted.submit(op).await.map_err(Error::Storage)
     }
 
     /// Deletes record `id` of collection `name`; a collection never written has nothing to
     /// delete.
     pub async fn delete_collection_record(&self, name: &str, id: &str) -> Result<(), Error> {
-        match self.collection_record_key(name, id, false).await? {
-            Some(key) => self.delete(&key).await,
-            None => Ok(()),
+        let Some(key) = self.collection_record_key(name, id, false).await? else {
+            return Ok(());
+        };
+        if self.partition_manager.is_some() {
+            return self.delete(&key).await;
         }
+        let op = prkdb_types::storage::WriteOp::Delete { key: key.into() };
+        self.unindexed_collection_write(name, op, false).await
     }
 
     /// Reads record `id` of collection `name` from this node's storage.

@@ -20,7 +20,7 @@ use prkdb_types::storage::{ChangeCursor, StorageAdapter};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -102,6 +102,16 @@ pub trait Sut: Send {
     /// writes `k` with, not a durability report.
     fn publishes_event(&self, _k: &Key) -> bool {
         false
+    }
+    /// The keys of collection `a` whose [`index_tag`] is `tag`, answered by its secondary
+    /// index (Task 2.18b). `None` (the default): the SUT has no index.
+    async fn index_query(&mut self, _tag: u8) -> anyhow::Result<Option<BTreeSet<Key>>> {
+        Ok(None)
+    }
+    /// Entries in that index. Queries re-check the records they find, so only this shows an
+    /// entry left without its record.
+    async fn index_entries(&mut self) -> anyhow::Result<Option<usize>> {
+        Ok(None)
     }
     /// The first LSNs of the WAL segment files that exist now, if the SUT can tell.
     /// The runner samples it after every op and counts the distinct segments a run
@@ -273,7 +283,7 @@ fn fault_config(mode: Mode) -> StorageConfig {
 /// Opens the adapter on `fs` with [`fault_config`], once. The previous instance must
 /// already be closed: a `Locked` error here is a finding (STO-10, STO-13), never
 /// something to wait out.
-async fn open_on_faultfs(fs: &FaultFs, mode: Mode) -> anyhow::Result<WalStorageAdapter> {
+pub(crate) async fn open_on_faultfs(fs: &FaultFs, mode: Mode) -> anyhow::Result<WalStorageAdapter> {
     let config = fault_config(mode);
     let vfs = Arc::new(fs.clone());
     Ok(
@@ -283,7 +293,7 @@ async fn open_on_faultfs(fs: &FaultFs, mode: Mode) -> anyhow::Result<WalStorageA
 }
 
 /// The first LSNs of the segment files in [`FAULT_LOG_DIR`] on `fs`.
-fn segment_first_lsns_on(fs: &FaultFs) -> Option<Vec<u64>> {
+pub(crate) fn segment_first_lsns_on(fs: &FaultFs) -> Option<Vec<u64>> {
     let entries = fs.read_dir(Path::new(FAULT_LOG_DIR)).ok()?;
     Some(
         entries
@@ -529,8 +539,8 @@ fn split_key(k: &Key) -> anyhow::Result<(u8, u64)> {
 /// [`Sut::emit`] (Task 2.21). `b`'s batched puts and its deletes of present records also
 /// publish events, on `harness_b:0` ([`Sut::publishes_event`]).
 ///
-/// Secondary-index queries are not checked here: that is Task 2.18b, after Task 2.17
-/// (KEY-02, KEY-04).
+/// Collection `a`'s index answers [`Sut::index_query`] (Task 2.18b), compared after every
+/// restart, checkpoint and compaction. Unique values are [`crate::index_sut`]'s.
 pub struct TypedSut {
     fs: FaultFs,
     mode: Mode,
@@ -748,6 +758,24 @@ impl Sut for TypedSut {
                 .take_while(|&&e| e > durable)
                 .count() as u64,
         )
+    }
+    async fn index_query(&mut self, tag: u8) -> anyhow::Result<Option<BTreeSet<Key>>> {
+        let found = self
+            .handles()
+            .indexed
+            .query_by::<HarnessA>("tag", &tag)
+            .await?;
+        let count = found.len();
+        let keys = found
+            .iter()
+            .map(|r| Ok(vec![b'a', b'k', u8::try_from(r.id)?]))
+            .collect::<anyhow::Result<BTreeSet<Key>>>()?;
+        anyhow::ensure!(keys.len() == count, "a query returned a record twice");
+        Ok(Some(keys))
+    }
+    async fn index_entries(&mut self) -> anyhow::Result<Option<usize>> {
+        let stats = self.handles().indexed.collection_stats::<HarnessA>().await;
+        Ok(Some(stats.total_entries))
     }
     fn segment_first_lsns(&self) -> Option<Vec<u64>> {
         segment_first_lsns_on(&self.fs)

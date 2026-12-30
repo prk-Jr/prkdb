@@ -204,6 +204,38 @@ impl<S: StorageAdapter + 'static> TtlStorage<S> {
         (self.clock)()
     }
 
+    /// Runs a raw `write` to `key`, unless the key belongs to a collection `IndexedStorage`
+    /// manages (it would bypass the indexes and unique constraints, KEY-02) or to the
+    /// collection catalog. Refuses before anything is written.
+    async fn unless_indexed<F>(storage: &Arc<S>, key: &[u8], write: F) -> Result<(), StorageError>
+    where
+        F: std::future::Future<Output = Result<(), StorageError>>,
+    {
+        let dynamic: Arc<dyn StorageAdapter> = storage.clone();
+        let admitted =
+            crate::catalog::Catalog::admit_raw(&dynamic, std::iter::once(key), "TtlStorage")
+                .await?;
+        drop(dynamic);
+        let written = write.await;
+        if let Some(admitted) = admitted {
+            admitted.finish(written.as_ref().err(), 1);
+        }
+        written
+    }
+
+    /// Deletes an expired record and then its metadata. A record its collection's
+    /// `IndexedStorage` has since adopted stays in storage (deleting it here would leave its
+    /// index entries behind); it still reads as expired through this wrapper. So does one
+    /// whose deletion failed: without its metadata it would never expire.
+    async fn delete_expired(storage: &Arc<S>, key: &[u8]) {
+        match Self::unless_indexed(storage, key, storage.delete(key)).await {
+            Err(reason) => tracing::warn!(%reason, "an expired record was not deleted"),
+            Ok(()) => {
+                let _ = storage.delete(&Self::ttl_meta_key(key)).await;
+            }
+        }
+    }
+
     /// Start background cleanup task
     ///
     /// Periodically removes expired records from storage.
@@ -247,10 +279,7 @@ impl<S: StorageAdapter + 'static> TtlStorage<S> {
                     let Some(storage) = storage.upgrade() else {
                         return;
                     };
-                    let _ = storage.delete(&key).await;
-                    // Also delete TTL metadata
-                    let meta_key = Self::ttl_meta_key(&key);
-                    let _ = storage.delete(&meta_key).await;
+                    Self::delete_expired(&storage, &key).await;
                 }
             }
         });
@@ -286,7 +315,7 @@ impl<S: StorageAdapter + 'static> TtlStorage<S> {
         let expires_at = self.now_ms() + ttl.as_millis() as u64;
 
         // Store the value
-        self.storage.put(key, value).await?;
+        Self::unless_indexed(&self.storage, key, self.storage.put(key, value)).await?;
 
         // Store TTL metadata (for persistence)
         let meta_key = Self::ttl_meta_key(key);
@@ -324,8 +353,7 @@ impl<S: StorageAdapter + 'static> TtlStorage<S> {
                     let expires_at = u64::from_le_bytes(meta.try_into().unwrap());
                     if self.now_ms() >= expires_at {
                         // Expired - lazily delete
-                        let _ = self.storage.delete(key).await;
-                        let _ = self.storage.delete(&meta_key).await;
+                        Self::delete_expired(&self.storage, key).await;
                         return Ok(None);
                     }
 
@@ -372,7 +400,7 @@ impl<S: StorageAdapter + 'static> TtlStorage<S> {
     /// Immediately expire a key
     pub async fn expire(&self, key: &[u8]) -> Result<(), StorageError> {
         // Remove from storage
-        self.storage.delete(key).await?;
+        Self::unless_indexed(&self.storage, key, self.storage.delete(key)).await?;
 
         // Remove TTL metadata
         let meta_key = Self::ttl_meta_key(key);
@@ -409,34 +437,26 @@ impl<S: StorageAdapter + 'static> TtlStorage<S> {
 
     /// Regular put without TTL
     pub async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
-        // Remove any existing TTL
-        {
-            let mut index = self.index.write().await;
-            index.remove(key);
-        }
-
-        // Delete TTL metadata if exists
-        let meta_key = Self::ttl_meta_key(key);
-        let _ = self.storage.delete(&meta_key).await;
-
-        // Store value
-        self.storage.put(key, value).await
+        Self::unless_indexed(&self.storage, key, async {
+            self.forget_ttl(key).await;
+            self.storage.put(key, value).await
+        })
+        .await
     }
 
     /// Regular delete
     pub async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
-        // Remove from index
-        {
-            let mut index = self.index.write().await;
-            index.remove(key);
-        }
+        Self::unless_indexed(&self.storage, key, async {
+            self.forget_ttl(key).await;
+            self.storage.delete(key).await
+        })
+        .await
+    }
 
-        // Delete TTL metadata
-        let meta_key = Self::ttl_meta_key(key);
-        let _ = self.storage.delete(&meta_key).await;
-
-        // Delete value
-        self.storage.delete(key).await
+    /// Drops `key`'s TTL, in memory and stored.
+    async fn forget_ttl(&self, key: &[u8]) {
+        self.index.write().await.remove(key);
+        let _ = self.storage.delete(&Self::ttl_meta_key(key)).await;
     }
 
     /// Get underlying storage
@@ -505,6 +525,38 @@ mod tests {
     }
 
     const T0: u64 = 1_700_000_000_000;
+
+    /// A record whose deletion failed must not lose the metadata that says it has expired.
+    #[tokio::test]
+    async fn an_expired_record_that_cannot_be_deleted_stays_expired() {
+        struct Undeletable(crate::storage::InMemoryAdapter);
+        #[async_trait::async_trait]
+        impl StorageAdapter for Undeletable {
+            async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+                self.0.get(key).await
+            }
+            async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+                self.0.put(key, value).await
+            }
+            async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+                if key == b"record" {
+                    return Err(StorageError::WriteNotConfirmed("injected".into()));
+                }
+                self.0.delete(key).await
+            }
+        }
+        let storage = Arc::new(Undeletable(crate::storage::InMemoryAdapter::new()));
+        let clock = ManualClock::starting_at(T0);
+        let writer = TtlStorage::with_clock(storage.clone(), clock.clock());
+        let ttl = Duration::from_millis(10);
+        writer.put_with_ttl(b"record", b"v", ttl).await.unwrap();
+        clock.set(T0 + 11);
+        // Without the in-memory deadline, as after a reopen.
+        let reader = TtlStorage::with_clock(storage, clock.clock());
+        for read in 0..2 {
+            assert_eq!(reader.get(b"record").await.unwrap(), None, "read {read}");
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_put_with_ttl_and_get() {
