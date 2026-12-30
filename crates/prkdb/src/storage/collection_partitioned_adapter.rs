@@ -1445,6 +1445,24 @@ mod forwarding_tests {
         .unwrap()
     }
 
+    #[test]
+    fn partitioned_adapter_enforces_the_uncompressed_atomic_frame_limit() {
+        use prkdb_core::wal::{batch::Batch, frame::MAX_PAYLOAD_LEN};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(dir.path());
+        assert!(db.inner.atomic_batches());
+        assert!(db.atomic_batches());
+        for (puts, deletes) in [(1, 0), (0, 1), (2, 3)] {
+            let limit = MAX_PAYLOAD_LEN - Batch::HEADER_LEN - Batch::raw_len(puts, deletes, 0);
+            db.check_batch_size(puts, deletes, limit).unwrap();
+            assert!(matches!(
+                db.check_batch_size(puts, deletes, limit + 1),
+                Err(StorageError::Validation(_))
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn partitioned_adapter_shares_allocation_and_health_with_its_writer() {
         let dir = tempfile::tempdir().unwrap();

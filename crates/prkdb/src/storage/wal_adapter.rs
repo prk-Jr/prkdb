@@ -4339,6 +4339,22 @@ mod adapter_boundary_tests {
         });
     }
 
+    #[tokio::test]
+    async fn only_the_last_adapter_stops_background_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter =
+            WalStorageAdapter::new_with_config(StorageConfig::new(dir.path().to_path_buf()))
+                .unwrap();
+        let gate = adapter._guard.as_ref().unwrap().0.clone();
+        let last = adapter.clone();
+        drop(adapter);
+        assert!(!gate.state.lock().closing);
+        assert!(!gate.closing.load(Ordering::Acquire));
+        drop(last);
+        assert!(gate.state.lock().closing);
+        assert!(gate.closing.load(Ordering::Acquire));
+    }
+
     #[test]
     fn dropping_an_unrun_compaction_pass_releases_the_gate() {
         let gate = Arc::new(BackgroundGate::default());
