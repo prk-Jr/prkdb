@@ -813,6 +813,10 @@ jobs:
       # modes (Task 2.10b): the blocking profile includes PowerLoss in each.
       - run: cargo xtask verify --profile blocking --seeds 200 --mode durable
       - run: cargo xtask verify --profile blocking --seeds 200 --mode fast
+      - run: cargo xtask verify --profile blocking --sut typed --seeds 1000 --mode durable
+      - run: cargo xtask verify --profile index --sut typed --seeds 1000 --mode durable
+      - run: cargo xtask verify --profile blocking --sut typed --seeds 1000 --mode fast
+      - run: cargo xtask verify --profile index --sut typed --seeds 1000 --mode fast
 
   schema-integration:
     name: Schema E2E Integration

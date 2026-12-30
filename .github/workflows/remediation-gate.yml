@@ -144,6 +144,15 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           cargo xtask verify --profile blocking --seeds 1000 --seed-offset "$seed_offset" --mode durable | tee harness.log
           grep -E '^profile=.*seeds=.*checks=' harness.log | tail -1 >> "$GITHUB_STEP_SUMMARY"
+      - name: Check typed collections and indexes
+        if: ${{ contains(fromJSON('["2","3","4"]'), inputs.phase) }}
+        run: |
+          set -eo pipefail
+          seed_offset=$(( ${{ matrix.shard }} * 1000 ))
+          cargo xtask verify --profile blocking --sut typed --seeds 1000 --seed-offset "$seed_offset" --mode durable | tee typed.log
+          grep -E '^profile=.*seeds=.*checks=' typed.log | tail -1 >> "$GITHUB_STEP_SUMMARY"
+          cargo xtask verify --profile index --sut typed --seeds 1000 --seed-offset "$seed_offset" --mode durable | tee index.log
+          grep -E '^profile=.*seeds=.*checks=' index.log | tail -1 >> "$GITHUB_STEP_SUMMARY"
 
   # `harness` in Fast mode (Task 2.10b): acknowledged-but-unsynced writes may be lost on
   # power loss, so the checker accepts any one prefix no shorter than the last sync.
@@ -187,6 +196,15 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           cargo xtask verify --profile blocking --seeds 1000 --seed-offset "$seed_offset" --mode fast | tee harness.log
           grep -E '^profile=.*seeds=.*checks=' harness.log | tail -1 >> "$GITHUB_STEP_SUMMARY"
+      - name: Check typed collections and indexes
+        if: ${{ contains(fromJSON('["2","3","4"]'), inputs.phase) }}
+        run: |
+          set -eo pipefail
+          seed_offset=$(( ${{ matrix.shard }} * 1000 ))
+          cargo xtask verify --profile blocking --sut typed --seeds 1000 --seed-offset "$seed_offset" --mode fast | tee typed.log
+          grep -E '^profile=.*seeds=.*checks=' typed.log | tail -1 >> "$GITHUB_STEP_SUMMARY"
+          cargo xtask verify --profile index --sut typed --seeds 1000 --seed-offset "$seed_offset" --mode fast | tee index.log
+          grep -E '^profile=.*seeds=.*checks=' index.log | tail -1 >> "$GITHUB_STEP_SUMMARY"
 
   # Keeps the required status check reporting under a fixed name regardless of whether
   # `harness` / `harness-fast` ran at all: `harness` is skipped by design on phase 0/5

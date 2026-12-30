@@ -30,6 +30,10 @@ if [ -d crates/prkdb-verify ]; then
   step storage-compat; cargo nextest run -p prkdb-verify --test storage_compat
   step harness;      cargo xtask verify --profile blocking --seeds 200 --mode durable
   step harness-fast; cargo xtask verify --profile blocking --seeds 200 --mode fast
+  step harness-typed-durable; cargo xtask verify --profile blocking --sut typed --seeds 1000 --mode durable
+  step harness-index-durable; cargo xtask verify --profile index --sut typed --seeds 1000 --mode durable
+  step harness-typed-fast; cargo xtask verify --profile blocking --sut typed --seeds 1000 --mode fast
+  step harness-index-fast; cargo xtask verify --profile index --sut typed --seeds 1000 --mode fast
 fi
 step wal-fast-rule; python3 scripts/wal_fast_rule.py --self-test
 step perf-floors;   bash scripts/check_perf_gate_floors.sh
