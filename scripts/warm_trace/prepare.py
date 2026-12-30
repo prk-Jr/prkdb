@@ -49,10 +49,42 @@ def instrument(root, candidate):
     (root / "crates/prkdb/benches/storage_bench.rs").write_bytes((HERE / "fixture.rs").read_bytes())
 
 
+def roll_witness(root):
+    """Add a counter only to the automatic, size-triggered roll in commit_batch."""
+    core = root / "crates/prkdb-core/src"
+    anchor = ('fail_batch(shared, items, format!("segment roll failed: {e}"));'
+              '\n            return;\n        }')
+    patch(core / "wal/log.rs", anchor, anchor + "\n        crate::probe::rolled();")
+    with (core / "probe.rs").open("a") as probe:
+        probe.write("""
+static ROLLS: AtomicU64 = AtomicU64::new(0);
+pub fn rolled() { ROLLS.fetch_add(1, SeqCst); }
+pub fn take_rolls() -> u64 { ROLLS.swap(0, SeqCst) }
+""")
+    bench = root / "crates/prkdb/benches/storage_bench.rs"
+    patch(bench, 'for mode in ["fast", "durable"]', 'for mode in ["fast"]')
+    patch(bench, "for len in [100, 1024]", "for len in [100]")
+    patch(bench, "let n = 16u64;", """assert!(!probe::TIMED);
+    let n = 12000u64;
+    let mut rolls = Vec::new();""")
+    patch(bench, "for id in warm + 1..=warm + n {", """assert_eq!(probe::take_rolls(), 0);
+    for id in warm + 1..=warm + n {""")
+    patch(bench, "probe::mark(Returned);", """probe::mark(Returned);
+        match probe::take_rolls() {
+            0 => (),
+            1 => rolls.push(id),
+            _ => panic!("multiple rolls for one insert"),
+        }""")
+    patch(bench, 'println!("validated', """assert_eq!(rolls, [2785, 5567, 8349, 11128]);
+    println!("validated""")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
-    destination = parser.parse_args().out.resolve()
+    parser.add_argument("--roll-witness", action="store_true")
+    args = parser.parse_args()
+    destination = args.out.resolve()
     destination.mkdir(exist_ok=False)
     for name, revision in REVISIONS.items():
         root = destination / name
@@ -60,6 +92,8 @@ def main():
         archive = subprocess.check_output(["git", "archive", "--format=tar", revision], cwd=REPO)
         subprocess.run(["tar", "-xf", "-", "-C", root], input=archive, check=True)
         instrument(root, name == "head")
+        if args.roll_witness:
+            roll_witness(root)
 
 
 if __name__ == "__main__":

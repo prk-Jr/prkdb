@@ -3,6 +3,14 @@
 set -euo pipefail
 unset PRKDB_WARM_TRACE_NS
 root=$(cd "$1" && pwd)
+case ${2:-} in
+  --roll-witness) expected="validated fast 100 12000" ;;
+  "") expected="validated fast 100 16
+validated fast 1024 16
+validated durable 100 16
+validated durable 1024 16" ;;
+  *) exit 2 ;;
+esac
 for rev in base head; do
   (
     cd "$root/$rev"
@@ -21,12 +29,7 @@ print(bins[0])
 PY
 )
     "$bin" > "$root/$rev.results"
-    diff -u - "$root/$rev.results" <<'EXPECTED'
-validated fast 100 16
-validated fast 1024 16
-validated durable 100 16
-validated durable 1024 16
-EXPECTED
+    printf '%s\n' "$expected" | diff -u - "$root/$rev.results"
     cat "$root/$rev.results"
   )
 done
