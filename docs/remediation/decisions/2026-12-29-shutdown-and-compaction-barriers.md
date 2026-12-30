@@ -1,11 +1,9 @@
 # Shutdown and compaction sync costs on PR #107
 
-For the maintainer. It covers what changed, what is proven and what is only expected, and two points that need your review.
+For the maintainer. It covers what changed, what is proven and what is only expected, and two decisions.
 
-**To review:**
-
-1. A proposed shutdown limit. Today's 200 ms test is unchanged and still fails on slow disks.
-2. A downgrade restriction that comes with releasing dead segments faster.
+1. **Shutdown limit: still open.** The 200 ms test on the total is unchanged and still fails on slow disks. A different limit is proposed below, to be decided on the combined Linux evidence.
+2. **Downgrade restriction: accepted in principle.** It comes with releasing dead segments faster.
 
 ## A 200 ms shutdown cannot be guaranteed on every filesystem
 
@@ -20,10 +18,10 @@ A shutdown spends time on two things: work prkdb chooses to do, and syncs it mus
 | Part | Limit | State |
 | --- | --- | --- |
 | Operations | A Fast close does one log sync, one state create, write, sync and rename, and one directory sync, however long the log is. A Durable close does none. A compaction told to stop finishes the step in progress and starts no other. That is at most three more syncs. | In force: `crates/prkdb/tests/shutdown_work.rs` |
-| Time outside those operations | Under 200 ms | Proposed, not implemented |
+| Time outside syncs | Under 200 ms | Measured and printed by the shutdown test next to the total. Not a limit |
 | Total time | Always measured and logged | In force: the `WAL closed` log line gives `drain`, `log_sync`, `state_write` and `total` |
 
-The second part would replace the 200 ms limit on the total. On shard 25 about 156 ms of the 1.07 s lay outside the state sync, so that run would have passed. That is close to the limit, and part of it was the other syncs. The risk is that a slow sync would no longer fail the test, only show in the log. **Until you decide, the original 200 ms check on the total stays as the gate.**
+The second part would replace the 200 ms limit on the total. On shard 25 about 156 ms of the 1.07 s lay outside the state sync, so that run would have passed. That is close to the limit, and part of it was the other syncs. The risk is that a slow sync would no longer fail the test, only show in the log. **The maintainer decided on 30 December 2026 to keep the original 200 ms check on the total as the gate for this candidate.** The final decision follows the combined Linux evidence.
 
 Fewer syncs at close would need the clean-close marker inside the log itself. That is a format change, to be decided before the Task 2.24 freeze.
 
@@ -65,6 +63,18 @@ The number of syncs no longer depends on how many segments a part releases. The 
 
 **Downgrade restriction.** If a run is killed, loses power or returns an error between steps 3 and 4, a build without this change refuses to open the directory. It sees released segments that still hold data. Nothing is lost: opening the directory once with the newer build finishes the release, and older builds can then open it. STO-29 already had the same restriction for gaps between released segments.
 
+The maintainer accepted this in principle on 30 December 2026. `compaction_release_faults.rs` checks the conditions:
+
+- In both sync modes, recovery is interrupted at every operation, then twice more at every operation, by the death of the process, an I/O error and power loss. The next open has every write that was durable, and after anything but power loss every acknowledged write.
+- That open leaves only file kinds an older build knows, and no segment below the log start. Opening again changes no data. In Durable mode it changes no byte.
+- A directory whose record is missing or damaged is refused, and no byte of it changes.
+
+Real builds of `1baf1cb` and `88ab77f` were also run on such a directory. Both refused it, naming the segment and the log start, and changed only the process ID in `LOCK`. After one open with the new build, both opened it with every value intact, wrote to it and compacted it, and the new build opened it again.
+
+This does not cover format-2 builds from before `4d3c650`. They cannot read version 2 of `LOG_STATE`, whatever compaction does. No format-2 build has been released.
+
+The recovery procedure is in `docs/guide/deployment.md`, "Going back to an older build".
+
 **File system assumption.** If the directory sync after the unlinks fails, the next run repeats it and then removes the record. On a file system where a repeated sync can succeed without having persisted the earlier unlinks, a power cut could bring back a segment without its record. The next open would then refuse the directory. It would not lose data silently.
 
 Recovery also syncs the directory before it removes any leftover, so the log start is durable first (STO-33). Only an open that finds leftovers pays for that sync.
@@ -77,7 +87,7 @@ The directory sync after each rename of a rewritten segment must stay. It keeps 
 | --- | --- | --- |
 | Shards 36, 38, 40, 47: unrelated mutants credited to the shutdown deadline | One mutation worker (`93eec5e`) means no parallel build shares the runner with a timed test. | Fewer false catches. A slow disk alone can still cause one while the limit is on total time. |
 | Shard 25: 914 ms in the state sync | That sync is required, and no code change here shortens it. | Nothing. It would fail again on the same disk. |
-| Shard 68: Durable p99 from 726 µs to 69 ms during compaction | A run now issues fewer syncs: a fixed number for up to about a million dead records, instead of several for each segment. | A lower p99, because fewer syncs compete with the writer's. Not measured on Linux. |
+| Shard 68: Durable p99 from 726 µs to 69 ms during compaction | Releasing dead leading segments now takes a fixed number of syncs for up to about a million records, instead of several for each segment. Rewrites of partly live segments do not gain: in Fast mode, batches of eight can need more log syncs than batches of 64. | A lower p99, because fewer syncs compete with the writer's. Not measured on Linux. |
 
 In the ext4 model above, STO-29 alone cut the release phase from between 191 and 214 ms to between 2.5 and 4.6 ms on an idle disk. Writer p99 over a whole run did not improve consistently, so no p99 gain is claimed.
 

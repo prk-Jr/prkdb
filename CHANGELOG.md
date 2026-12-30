@@ -326,6 +326,11 @@ not enforced by anything, and several tests reported green while testing nothing
 - `Cargo.lock` is now tracked. The workspace ships binaries, and both CI and the release
   workflow pass `--locked`, which cannot succeed without a committed lockfile.
 
+- **Compaction deletes dead log segments without rewriting them first.** If a compaction is
+  interrupted, an earlier build of data format 2 may refuse the data directory until this
+  build has opened it once. No data is lost. Version 0.6.0 cannot open format 2 at all. See
+  "Going back to an older build" in the deployment guide.
+
 ### Known issues
 
 - **27 of the README's 37 Rust examples are compile-checked.** The remaining 10 are listed

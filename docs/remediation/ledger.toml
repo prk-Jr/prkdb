@@ -1437,6 +1437,10 @@ regression_tests = [
     "test:crates/prkdb-core/tests/wal_release.rs::a_release_that_fails_at_any_step_is_recovered",
     "test:crates/prkdb-core/tests/wal_release.rs::a_record_that_cannot_be_written_is_not_left_behind",
     "test:crates/prkdb-core/tests/wal_release.rs::recovery_refuses_live_segments_without_a_valid_record",
+    "test:crates/prkdb-core/tests/wal_release.rs::a_record_waits_for_a_directory_sync_after_the_log_start_was_put_back",
+    "test:crates/prkdb-verify/tests/compaction_release_faults.rs::recovery_of_a_durable_release_survives_repeated_interruptions",
+    "test:crates/prkdb-verify/tests/compaction_release_faults.rs::recovery_of_a_fast_release_survives_repeated_interruptions",
+    "test:crates/prkdb-verify/tests/compaction_release_faults.rs::a_release_without_its_record_is_refused_and_left_untouched",
     "test:crates/prkdb-verify/tests/compaction_release_faults.rs::a_fast_compaction_interrupted_at_any_operation_is_recovered",
     "test:crates/prkdb-verify/tests/compaction_release_faults.rs::a_durable_compaction_interrupted_at_any_operation_is_recovered",
 ]
@@ -1445,6 +1449,8 @@ changes = [
     "b49b5af09d8179001492119bba866efe0ff4934e",
     "c7b40440c26a942c31be7c909d1c971d1a4d011a",
     "3df8cdbaf3c9c6447c44cc1e8c8afe751b25ec40",
+    "a14717b7956b9eeabf788765a8c5248a8c1815a7",
+    "5453953e526b328fe77b5aa5af3ee76e6c63608e",
 ]
 
 [[finding]]
