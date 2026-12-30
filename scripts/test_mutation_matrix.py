@@ -76,7 +76,8 @@ class MatrixTests(unittest.TestCase):
         args = matrix.command()
         self.assertIn("--no-shuffle",args)
         self.assertEqual(args[args.index("--timeout")+1],"300")
-        self.assertEqual(args[args.index("--jobs")+1],"2")
+        # A second worker would share the disk with the timed compaction tests.
+        self.assertEqual(args[args.index("--jobs")+1],"1")
         self.assertEqual(args[args.index("--test-tool")+1],"nextest")
         self.assertIn("--cargo-arg=--package=prkdb",args)
         self.assertIn("prkdb/chaos",args)

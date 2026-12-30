@@ -1356,3 +1356,133 @@ regression_tests = [
     "test:crates/prkdb/tests/compaction_test.rs::failed_replacement_sync_keeps_the_installed_segment",
 ]
 changes = ["e6995f677e1f1ce0629911cba31e2893b28a5990"]
+
+[[finding]]
+id = "STO-29"
+title = "Releasing dead WAL segments syncs the directory once per segment"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["pr-107-ci-52454236549"]
+evidence = ["crates/prkdb-core/src/wal/log.rs:1485"]
+regression_tests = [
+    "test:crates/prkdb-core/tests/wal_compaction.rs::releasing_segments_syncs_the_directory_once_after_the_last_removal",
+    "test:crates/prkdb-core/tests/wal_compaction.rs::every_subset_of_released_segments_is_recovered",
+    "test:crates/prkdb-core/tests/wal_compaction.rs::a_gap_does_not_excuse_an_unreleased_leftover",
+    "test:crates/prkdb/tests/compaction_test.rs::releasing_dead_segments_costs_one_directory_sync",
+]
+changes = ["22b1f37a964c98e168feddce24fec91cc3fbc6eb"]
+
+[[finding]]
+id = "STO-30"
+title = "A Fast append waits for the periodic sync its batch triggers before it is answered"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["pr-107-storage-review-2026-12-29"]
+evidence = ["crates/prkdb-core/src/wal/log.rs:2272"]
+regression_tests = ["test:crates/prkdb-core/tests/wal_shutdown.rs::a_held_catch_up_sync_does_not_delay_the_fast_reply"]
+changes = ["c1af8089a5d0444dde3560f0bc462f95368c82f0"]
+
+[[finding]]
+id = "STO-31"
+title = "Writer stall detection uses the system clock, so setting it misreports health"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["pr-107-storage-review-2026-12-29"]
+evidence = ["crates/prkdb-core/src/wal/log.rs:239"]
+regression_tests = ["test:crates/prkdb-core/src/wal/log.rs::stall_times_do_not_come_from_the_wall_clock"]
+changes = ["c1af8089a5d0444dde3560f0bc462f95368c82f0"]
+
+[[finding]]
+id = "STO-32"
+title = "Log state reads wait for a LOG_STATE sync, because its lock is held across the write"
+area = "storage"
+severity = "low"
+phase = 2
+status = "fixed"
+sources = ["pr-107-storage-review-2026-12-29"]
+evidence = ["crates/prkdb-core/src/wal/log.rs:1420"]
+regression_tests = ["test:crates/prkdb-core/tests/wal_shutdown.rs::session_reads_do_not_wait_for_a_state_sync"]
+changes = ["8c9bfd024ef7c5e08c7c99c31d252b72c00eaf83"]
+
+[[finding]]
+id = "STO-33"
+title = "Recovery unlinks released segments before the log start that releases them is durable"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["pr-107-storage-review-2026-12-29"]
+evidence = ["crates/prkdb-core/src/wal/log.rs:202"]
+regression_tests = ["test:crates/prkdb-core/tests/wal_compaction.rs::every_subset_of_released_segments_is_recovered"]
+changes = ["bc42f6a13ded21bd12c95a7c55efeabea7048aa7"]
+
+[[finding]]
+id = "STO-34"
+title = "Compaction writes and syncs an empty copy of every fully dead segment before deleting it"
+area = "storage"
+severity = "medium"
+phase = 2
+status = "fixed"
+sources = ["pr-107-storage-review-2026-12-29"]
+evidence = ["crates/prkdb/src/storage/compaction.rs:679"]
+regression_tests = [
+    "test:crates/prkdb-core/tests/wal_release.rs::a_release_syncs_the_same_few_times_however_many_segments_it_removes",
+    "test:crates/prkdb-core/tests/wal_release.rs::every_subset_of_recorded_segments_is_recovered",
+    "test:crates/prkdb-core/tests/wal_release.rs::a_release_that_fails_at_any_step_is_recovered",
+    "test:crates/prkdb-core/tests/wal_release.rs::a_record_that_cannot_be_written_is_not_left_behind",
+    "test:crates/prkdb-core/tests/wal_release.rs::recovery_refuses_live_segments_without_a_valid_record",
+    "test:crates/prkdb-core/tests/wal_release.rs::a_record_waits_for_a_directory_sync_after_the_log_start_was_put_back",
+    "test:crates/prkdb-core/tests/wal_release.rs::a_refused_open_keeps_the_release_record",
+    "test:crates/prkdb-core/tests/wal_release.rs::a_record_that_log_state_may_need_cannot_be_discarded_or_replaced",
+    "test:crates/prkdb-core/tests/wal_release.rs::an_unreadable_record_does_not_block_a_live_log_whose_segments_are_gone",
+    "test:crates/prkdb-verify/tests/compaction_release_faults.rs::recovery_of_a_durable_release_survives_repeated_interruptions",
+    "test:crates/prkdb-verify/tests/compaction_release_faults.rs::recovery_of_a_fast_release_survives_repeated_interruptions",
+    "test:crates/prkdb-verify/tests/compaction_release_faults.rs::a_release_without_its_record_is_refused_and_left_untouched",
+    "test:crates/prkdb-verify/tests/compaction_release_faults.rs::a_fast_compaction_interrupted_at_any_operation_is_recovered",
+    "test:crates/prkdb-verify/tests/compaction_release_faults.rs::a_durable_compaction_interrupted_at_any_operation_is_recovered",
+]
+changes = [
+    "d965a0f7d9841f12e68e167b4b4abfc30b526e60",
+    "b49b5af09d8179001492119bba866efe0ff4934e",
+    "c7b40440c26a942c31be7c909d1c971d1a4d011a",
+    "3df8cdbaf3c9c6447c44cc1e8c8afe751b25ec40",
+    "a14717b7956b9eeabf788765a8c5248a8c1815a7",
+    "5453953e526b328fe77b5aa5af3ee76e6c63608e",
+    "2f5527844bf42181a6a7e2ac05b96b3831617cdf",
+]
+
+[[finding]]
+id = "STO-35"
+title = "A compaction told to stop starts up to five more syncs before it notices"
+area = "storage"
+severity = "low"
+phase = 2
+status = "fixed"
+sources = ["pr-107-storage-review-2026-12-29"]
+evidence = ["crates/prkdb/src/storage/compaction.rs:658"]
+regression_tests = [
+    "test:crates/prkdb/tests/shutdown_work.rs::a_stopped_compaction_starts_no_new_step",
+    "test:crates/prkdb/tests/shutdown_work.rs::a_stop_during_a_sync_only_finishes_the_step_in_progress",
+]
+changes = [
+    "b36e46a56ff1dd292ca43078596a82884b762e14",
+    "c7b40440c26a942c31be7c909d1c971d1a4d011a",
+]
+
+[[finding]]
+id = "STO-37"
+title = "A stopped compaction unlinks up to 64 unused rewrites while the closing adapter waits"
+area = "storage"
+severity = "low"
+phase = 2
+status = "fixed"
+sources = ["pr-107-storage-review-2026-12-29"]
+evidence = ["crates/prkdb/src/storage/compaction.rs:215"]
+regression_tests = ["test:crates/prkdb/tests/shutdown_work.rs::a_stop_leaves_a_bounded_number_of_scratch_files_to_remove"]
+changes = ["aa2bcb964789299ecd8ff197dc0bd055df61401a"]

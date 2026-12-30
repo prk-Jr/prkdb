@@ -14,7 +14,8 @@
 use crate::vfs::{OpenMode, Vfs, VfsFile};
 use crate::wal::config::{FrontRelease, SyncMode, WalConfig};
 use crate::wal::frame::{encode_frame, FrameKind, Lsn, MAX_PAYLOAD_LEN};
-use crate::wal::log_state::{LogState, StateFile};
+use crate::wal::log_state::{LogState, Restarts, StateFile};
+use crate::wal::release;
 use crate::wal::segment::{
     read_frame, scan_segment, scan_segment_flow, scan_segment_from, segment_file_name,
     write_segment_header, RecordLoc, ScanFlowVisitor, ScanVisitor, SegmentScan, SEGMENT_HEADER_LEN,
@@ -26,10 +27,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
 /// Options the writer thread runs under. Constructed from [`WalConfig`] with
@@ -76,7 +77,8 @@ pub type CommitHook = Box<dyn FnOnce(RecordLoc) + Send>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WalHealth {
     Healthy,
-    /// Requests are queued and no batch completed for longer than the stall bound.
+    /// Requests are queued and no batch or Fast catch-up sync completed for longer than
+    /// the stall bound.
     Stalled {
         queued_bytes: usize,
         oldest_ms: u64,
@@ -130,15 +132,21 @@ impl SegmentHandle {
 
 /// `Wal::open`'s log-start rule: removes, oldest first, every segment that ends at or
 /// before `state.log_start`, and returns the segments that remain. A crash between
-/// `LOG_STATE`'s write and their removal leaves them. Every one is checked before any is
-/// removed, so a refusal changes nothing: each must end at or before the log start, and
-/// under [`FrontRelease::ElidedOnly`] be whole and fully elided (compaction released
-/// it). Under [`FrontRelease::Retention`] its frames are not read: retention released it
-/// with whatever it held.
+/// `LOG_STATE`'s write and their removal leaves them, or any subset of them: the removals
+/// share one directory sync ([`Wal::remove_leading_segments`]), and a filesystem may
+/// persist unsynced unlinks in any combination. So a gap between two leftovers is not
+/// damage. Every one is checked before any is removed, so a refusal changes nothing: each
+/// must end at or before the log start, and under [`FrontRelease::ElidedOnly`] be fully
+/// elided (compaction released it), without a damaged frame, and end at or before the
+/// next segment present. A leftover that still holds live frames is accepted only if the
+/// release record of this log start covers it (see [`release`]). Under
+/// [`FrontRelease::Retention`] its frames are not read. The
+/// first removal waits for a directory sync that makes the log start itself durable.
 fn remove_leftovers_before(
     vfs: &dyn Vfs,
     dir: &Path,
     segment_lsns: Vec<Lsn>,
+    records: &[PathBuf],
     state: LogState,
     front_release: FrontRelease,
 ) -> Result<Vec<Lsn>, WalError> {
@@ -146,6 +154,13 @@ fn remove_leftovers_before(
         .iter()
         .take_while(|first| **first < state.log_start)
         .count();
+    let released = match release::read(vfs, dir, state.log_start) {
+        Err(e @ WalError::Io(_)) if leftovers > 0 => return Err(e),
+        read => read,
+    };
+    if let (0, Err(error)) = (leftovers, &released) {
+        tracing::warn!(%error, "removing a release record that cannot be read; no segment needs it");
+    }
     for i in 0..leftovers {
         let first = segment_lsns[i];
         let path = dir.join(segment_file_name(first));
@@ -167,20 +182,70 @@ fn remove_leftovers_before(
         let file = vfs.open(&path, OpenMode::Read)?;
         let scan = scan_segment(&*file, &path, first, &mut |loc, kind, _| {
             if kind == FrameKind::Elided {
-                Ok(())
-            } else {
-                Err(WalError::CorruptSegment {
-                    path: path.clone(),
-                    offset: loc.offset,
-                    reason: format!(
-                        "segment before the log start {} (LOG_STATE) holds a live frame \
-                         (lsn {})",
-                        state.log_start, loc.lsn
-                    ),
-                })
+                return Ok(());
             }
+            let why = match &released {
+                Ok(Some(from)) if *from <= first => return Ok(()),
+                Ok(Some(from)) => format!("its release record starts at LSN {from}"),
+                Ok(None) => "it has no release record".to_string(),
+                Err(e) => format!("its release record is not valid: {e}"),
+            };
+            Err(WalError::CorruptSegment {
+                path: path.clone(),
+                offset: loc.offset,
+                reason: format!(
+                    "segment before the log start {} (LOG_STATE) holds a live frame \
+                     (lsn {}), and {why}",
+                    state.log_start, loc.lsn
+                ),
+            })
         })?;
-        check_whole(&path, &scan, next.expect("checked above"))?;
+        let next = next.expect("checked above");
+        if scan.next_lsn > next {
+            return Err(WalError::CorruptSegment {
+                path,
+                offset: scan.valid_len,
+                reason: format!(
+                    "released segment holds LSNs up to {}, but the next segment starts at \
+                     {next}",
+                    scan.next_lsn - 1
+                ),
+            });
+        }
+        // Ending short of `next` is a gap an interrupted release may leave.
+        check_whole(&path, &scan, scan.next_lsn)?;
+    }
+    // Still before removing anything: a record may be the only proof of what is missing.
+    match segment_lsns.get(leftovers) {
+        Some(&first) if first != state.log_start => {
+            return Err(WalError::CorruptSegment {
+                path: dir.join(segment_file_name(first)),
+                offset: 0,
+                reason: format!(
+                    "the log starts at LSN {} (LOG_STATE), but its first segment starts \
+                     at {first}: the segments holding LSNs {}..{first} are missing",
+                    state.log_start, state.log_start
+                ),
+            });
+        }
+        None if state.log_start > 1 => {
+            return Err(WalError::CorruptSegment {
+                path: dir.join(crate::wal::log_state::LOG_STATE_FILE),
+                offset: 0,
+                reason: format!(
+                    "LOG_STATE says the log starts at LSN {}, but the directory holds no \
+                     segment",
+                    state.log_start
+                ),
+            });
+        }
+        _ => {}
+    }
+    if leftovers > 0 {
+        // A process killed between LOG_STATE's rename and its directory sync leaves a log
+        // start only the page cache holds. Make it durable before unlinking what it
+        // releases, or a power cut could keep the unlinks and lose the log start.
+        vfs.sync_dir(dir)?;
     }
     for &first in &segment_lsns[..leftovers] {
         let path = dir.join(segment_file_name(first));
@@ -190,14 +255,21 @@ fn remove_leftovers_before(
             "removing a segment already released below the log start"
         );
         vfs.remove(&path)?;
+    }
+    // Also with nothing left to remove: a process killed before its own sync may have
+    // unlinked the segments a record covers.
+    if leftovers > 0 || !records.is_empty() {
         vfs.sync_dir(dir)?;
+    }
+    for record in records {
+        vfs.remove(record)?;
     }
     Ok(segment_lsns[leftovers..].to_vec())
 }
 
 /// A sealed segment's scan must have read every byte as a good frame and ended exactly
 /// where the next segment starts.
-fn check_whole(path: &Path, scan: &SegmentScan, next_lsn: Lsn) -> Result<(), WalError> {
+pub(super) fn check_whole(path: &Path, scan: &SegmentScan, next_lsn: Lsn) -> Result<(), WalError> {
     if let Some((offset, fault)) = scan.stopped {
         return Err(WalError::CorruptSegment {
             path: path.to_path_buf(),
@@ -218,11 +290,12 @@ fn check_whole(path: &Path, scan: &SegmentScan, next_lsn: Lsn) -> Result<(), Wal
     Ok(())
 }
 
+/// Milliseconds on a monotonic clock, for the stall times in [`Shared`]. Setting the
+/// system clock must neither report a working writer as stalled nor hide a stalled one.
+/// Starts at 1, because `oldest_enqueued_ms` uses 0 for an empty queue.
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    1 + ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 /// State shared between `Wal` (and its clones' callers) and the writer thread.
@@ -256,7 +329,13 @@ struct Shared {
     vfs: Arc<dyn Vfs>,
     /// The durable `LOG_STATE` as last written (or read at open). The mutex serialises
     /// its rewrites.
+    /// Held across each `LOG_STATE` write, syncs included. Readers use the two fields
+    /// below instead (STO-32).
     log_state: std::sync::Mutex<StateFile>,
+    /// `log_state.log` as last made durable. Set only after its write succeeded, before
+    /// the update returns.
+    durable_log: RwLock<LogState>,
+    restarts: Restarts,
     /// `log_state.deletes_compacted_through`, readable without the lock. Raised *before*
     /// the file is written and before any rename it covers, so a reader that checks it
     /// after scanning never misses a rewrite that could have dropped a delete it scanned
@@ -460,8 +539,8 @@ impl Wal {
     /// front. Segments that start before it are what a crash between writing `LOG_STATE`
     /// and removing them leaves: each must end at or before the log start and, under
     /// [`FrontRelease::ElidedOnly`], be entirely elided; all are checked, then removed
-    /// here (`remove` + `sync_dir`); one that fails a check is `CorruptSegment` and
-    /// nothing is removed. Under [`FrontRelease::Retention`] (streams, Task 2.15b) their
+    /// here (one `sync_dir` before the first, one after the last); one that fails a check is
+    /// `CorruptSegment` and nothing is removed. Under [`FrontRelease::Retention`] (streams, Task 2.15b) their
     /// frames are not checked: retention released them live. A first segment that
     /// starts *after* the log start means segments are missing: `CorruptSegment` naming the
     /// missing LSN range. Last segment: a torn tail is logged,
@@ -489,8 +568,13 @@ impl Wal {
     ) -> Result<(Wal, RecoveryReport), WalError> {
         crate::vfs::create_dir_all_durable(&*vfs, dir)?;
 
-        let mut segment_lsns: Vec<Lsn> = vfs
-            .read_dir(dir)?
+        let listed = vfs.read_dir(dir)?;
+        let records: Vec<PathBuf> = listed
+            .iter()
+            .filter(|p| release::is_record(p))
+            .cloned()
+            .collect();
+        let mut segment_lsns: Vec<Lsn> = listed
             .into_iter()
             .filter_map(|p| {
                 p.file_name()
@@ -538,32 +622,14 @@ impl Wal {
                 }
             }
         }
-        let segment_lsns =
-            remove_leftovers_before(&*vfs, dir, segment_lsns, log_state, opts.front_release)?;
-        if let Some(&first) = segment_lsns.first() {
-            if first != log_state.log_start {
-                return Err(WalError::CorruptSegment {
-                    path: dir.join(segment_file_name(first)),
-                    offset: 0,
-                    reason: format!(
-                        "the log starts at LSN {} (LOG_STATE), but its first segment starts \
-                         at {first}: the segments holding LSNs {}..{first} are missing",
-                        log_state.log_start, log_state.log_start
-                    ),
-                });
-            }
-        } else if log_state.log_start > 1 {
-            return Err(WalError::CorruptSegment {
-                path: dir.join(crate::wal::log_state::LOG_STATE_FILE),
-                offset: 0,
-                reason: format!(
-                    "LOG_STATE says the log starts at LSN {}, but the directory holds no \
-                     segment",
-                    log_state.log_start
-                ),
-            });
-        }
-
+        let segment_lsns = remove_leftovers_before(
+            &*vfs,
+            dir,
+            segment_lsns,
+            &records,
+            log_state,
+            opts.front_release,
+        )?;
         let mut report = RecoveryReport::default();
         let mut next_lsn: Lsn = log_state.log_start;
         let mut segments: BTreeMap<Lsn, SegmentHandle> = BTreeMap::new();
@@ -698,6 +764,8 @@ impl Wal {
             segments: RwLock::new(segments),
             removed_below: AtomicU64::new(0),
             vfs: vfs.clone(),
+            durable_log: RwLock::new(state.log),
+            restarts: state.restarts().clone(),
             log_state: std::sync::Mutex::new(state),
             deletes_compacted_through: AtomicU64::new(log_state.deletes_compacted_through),
             queued_bytes: AtomicUsize::new(0),
@@ -1335,32 +1403,33 @@ impl Wal {
 
     /// The durable log state: where the log starts and the compaction floor.
     pub fn log_state(&self) -> LogState {
-        self.shared
-            .log_state
-            .lock()
-            .expect("log state lock poisoned")
-            .log
+        *self
+            .shared
+            .durable_log
+            .read()
+            .expect("durable log lock poisoned")
     }
 
     /// Persist alongside the last consumed LSN, scoped to this WAL directory.
     pub fn session(&self) -> u64 {
-        self.shared
-            .log_state
-            .lock()
-            .expect("log state lock poisoned")
-            .session()
+        self.shared.restarts.session()
     }
 
     /// Whether a later restart dropped the cursor, even if its bytes were
     /// reissued. A cursor from outside the known session range is unsafe.
     pub fn cursor_diverged(&self, lsn: Lsn, session: u64) -> bool {
-        lsn > self.acked_lsn()
-            || self
-                .shared
-                .log_state
-                .lock()
-                .expect("log state lock poisoned")
-                .diverged(lsn, session)
+        lsn > self.acked_lsn() || self.shared.restarts.diverged(lsn, session)
+    }
+
+    /// Makes `next` durable, then visible to [`Wal::log_state`].
+    fn update_log_state(&self, state: &mut StateFile, next: LogState) -> Result<(), WalError> {
+        state.update_log(next, &*self.shared.vfs, &self.shared.dir)?;
+        *self
+            .shared
+            .durable_log
+            .write()
+            .expect("durable log lock poisoned") = next;
+        Ok(())
     }
 
     /// The change-stream compaction floor: the highest LSN of a `Delete` compaction dropped
@@ -1391,13 +1460,13 @@ impl Wal {
             deletes_compacted_through: lsn,
             ..state.log
         };
-        state.update_log(next, &*self.shared.vfs, &self.shared.dir)?;
-        Ok(())
+        self.update_log_state(&mut state, next)
     }
 
     /// Moves the durable log start to `upto` (the first LSN of a later segment, so every
     /// segment before it is sealed) after checking, under [`FrontRelease::ElidedOnly`],
-    /// that every segment before it is fully elided. Under [`FrontRelease::Retention`]
+    /// that every segment before it is fully elided or covered by a release record
+    /// ([`Wal::record_release`]). Under [`FrontRelease::Retention`]
     /// that check is skipped: retention releases live data on purpose. Called before
     /// [`Wal::remove_leading_segments`], so a crash in between leaves segments `open`
     /// recognises as released and removes.
@@ -1420,16 +1489,128 @@ impl Wal {
             segments.range(..upto).map(|(k, _)| *k).collect()
         };
         if self.shared.front_release == FrontRelease::ElidedOnly {
+            let recorded = release::read(&*self.shared.vfs, &self.shared.dir, upto)?;
             for first in leading {
-                self.check_fully_elided(first)?;
+                self.check_released(first, recorded)?;
             }
         }
         let next = LogState {
             log_start: upto,
             ..state.log
         };
-        state.update_log(next, &*self.shared.vfs, &self.shared.dir)?;
+        self.update_log_state(&mut state, next)
+    }
+
+    /// Records, durably, that `dead` is about to be released without being rewritten. The
+    /// caller has established that no frame in it is live, and that everything which
+    /// superseded those frames is durable. `dead` must be exactly the oldest sealed
+    /// segments, as [`Wal::sealed_segments`] returned them (`CompactionRefused` if not).
+    /// Returns the log start that releases them: pass it to [`Wal::set_log_start`], then
+    /// call [`Wal::finish_release`]. Until the log start moves, nothing is released, and
+    /// [`Wal::discard_release`] undoes this.
+    pub fn record_release(&self, dead: &[SealedSegment]) -> Result<Lsn, WalError> {
+        let refuse = |why: &str| Err(WalError::CompactionRefused(why.to_string()));
+        if self.shared.front_release != FrontRelease::ElidedOnly {
+            return refuse("only a compacted log records releases; retention needs none");
+        }
+        let (Some(first), Some(last)) = (dead.first(), dead.last()) else {
+            return refuse("no segment to release");
+        };
+        if !self.sealed_segments()?.starts_with(dead) {
+            return refuse("only the oldest sealed segments, without a gap, can be released");
+        }
+        self.check_log_start_settled()?;
+        let upto = last.next_lsn;
+        let vfs = &*self.shared.vfs;
+        if let Err(e) = release::write(vfs, &self.shared.dir, first.first_lsn, upto) {
+            // Do not keep a partial record: a full disk needs its space back, and nothing
+            // relies on it, because the log start has not moved.
+            let record = release::record_path(&self.shared.dir, upto);
+            if let Err(kept) = vfs.remove(&record) {
+                tracing::warn!(path = %record.display(), error = %kept, "could not remove an unfinished release record");
+            }
+            return Err(e);
+        }
+        Ok(upto)
+    }
+
+    /// Removes the record of a release that never moved the log start.
+    pub fn discard_release(&self, upto: Lsn) -> Result<(), WalError> {
+        if upto <= self.log_state().log_start {
+            return Err(WalError::CompactionRefused(format!(
+                "the release up to LSN {upto} has already moved the log start"
+            )));
+        }
+        self.check_log_start_settled()?;
+        let record = release::record_path(&self.shared.dir, upto);
+        Ok(self.shared.vfs.remove(&record)?)
+    }
+
+    /// Refuses while `LOG_STATE` names another log start than this log uses: an update
+    /// failed after its rename, and the record of that release must stay until
+    /// [`Wal::finish_release`] has put the current one back.
+    fn check_log_start_settled(&self) -> Result<(), WalError> {
+        let visible = LogState::read(&*self.shared.vfs, &self.shared.dir)?.log_start;
+        let current = self.log_state().log_start;
+        if visible != current {
+            return Err(WalError::CompactionRefused(format!(
+                "LOG_STATE names log start {visible}, but the log starts at {current}: \
+                 finish the failed release first"
+            )));
+        }
         Ok(())
+    }
+
+    /// Removes every segment before the durable log start, then the release records.
+    /// Returns how many segments it removed. Also finishes a release that an error
+    /// interrupted, so a compaction calls it before anything else.
+    pub fn finish_release(&self) -> Result<usize, WalError> {
+        let vfs = &*self.shared.vfs;
+        let dir = &self.shared.dir;
+        let records: Vec<PathBuf> = vfs
+            .read_dir(dir)?
+            .into_iter()
+            .filter(|p| release::is_record(p))
+            .collect();
+        let log_start = self.log_state().log_start;
+        let removed = self.remove_leading_segments(log_start)?;
+        if records.is_empty() {
+            return Ok(removed);
+        }
+        let current = release::record_path(dir, log_start);
+        if records.iter().any(|r| *r != current) {
+            let mut state = self
+                .shared
+                .log_state
+                .lock()
+                .expect("log state lock poisoned");
+            let log = state.log;
+            // If an update of LOG_STATE failed after its rename, the file names the log
+            // start this record proves. Put the current one back first. If it failed
+            // before, nothing needs writing, which a full disk would not allow. An
+            // earlier attempt may have put it back without syncing the directory.
+            if LogState::read(vfs, dir)? != log {
+                self.update_log_state(&mut state, log)?;
+            } else {
+                vfs.sync_dir(dir)?;
+            }
+        } else if removed == 0 {
+            // An earlier attempt may have unlinked the segments and failed to sync.
+            vfs.sync_dir(dir)?;
+        }
+        for record in &records {
+            vfs.remove(record)?;
+        }
+        Ok(removed)
+    }
+
+    /// Whether the segment at `first_lsn` may go: covered by the release record, whose
+    /// first LSN is `recorded`, or fully elided.
+    fn check_released(&self, first_lsn: Lsn, recorded: Option<Lsn>) -> Result<(), WalError> {
+        if recorded.is_some_and(|from| from <= first_lsn) {
+            return Ok(());
+        }
+        self.check_fully_elided(first_lsn)
     }
 
     fn check_fully_elided(&self, first_lsn: Lsn) -> Result<(), WalError> {
@@ -1453,8 +1634,14 @@ impl Wal {
     /// Removes, oldest first, every segment that starts before `upto`. `upto` must not be
     /// past the durable log start ([`Wal::set_log_start`] first; `CompactionRefused`
     /// otherwise), each segment must be sealed, and under [`FrontRelease::ElidedOnly`]
-    /// each is checked fully elided again. Each removal is `remove` + `sync_dir` before
-    /// the next. Returns how many segments were removed.
+    /// each is checked again: fully elided, or covered by the release record. Returns
+    /// how many segments were removed.
+    ///
+    /// One `sync_dir` covers every removal. The durable log start already excludes these
+    /// segments, so their removal only reclaims space, and `open` finishes it whichever
+    /// unlinks a crash persisted. A sync per segment bought nothing and made a compaction
+    /// compete with the writer's own syncs once per released segment. A failed removal
+    /// still syncs the ones before it, then returns its error.
     pub fn remove_leading_segments(&self, upto: Lsn) -> Result<usize, WalError> {
         let log_start = self
             .shared
@@ -1469,33 +1656,58 @@ impl Wal {
                  {log_start}"
             )));
         }
+        let oldest = {
+            let segments = self.shared.segments.read().expect("segments lock poisoned");
+            segments.keys().next().copied()
+        };
+        // As at open, a record that no segment needs is not read.
+        let needed = self.shared.front_release == FrontRelease::ElidedOnly
+            && oldest.is_some_and(|first| first < upto);
+        let recorded = if needed {
+            release::read(&*self.shared.vfs, &self.shared.dir, log_start)?
+        } else {
+            None
+        };
         let mut removed = 0;
+        let result = self.unlink_leading_segments(upto, recorded, &mut removed);
+        let synced = if removed > 0 {
+            self.shared.vfs.sync_dir(&self.shared.dir)
+        } else {
+            Ok(())
+        };
+        result?;
+        synced.map_err(WalError::Io)?;
+        Ok(removed)
+    }
+
+    /// [`Wal::remove_leading_segments`]'s unlinks, counted in `removed` as they succeed.
+    fn unlink_leading_segments(
+        &self,
+        upto: Lsn,
+        recorded: Option<Lsn>,
+        removed: &mut usize,
+    ) -> Result<(), WalError> {
         loop {
             let oldest = {
                 let segments = self.shared.segments.read().expect("segments lock poisoned");
                 segments.keys().next().copied()
             };
             let Some(first_lsn) = oldest.filter(|first| *first < upto) else {
-                return Ok(removed);
+                return Ok(());
             };
             if self.shared.front_release == FrontRelease::ElidedOnly {
-                self.check_fully_elided(first_lsn)?;
+                self.check_released(first_lsn, recorded)?;
             }
             let (_, next_lsn) = self.sealed_handle(first_lsn)?;
-            let path = self.segment_path(first_lsn);
-            self.shared.vfs.remove(&path)?;
-            let synced = self.shared.vfs.sync_dir(&self.shared.dir);
-            {
-                let mut segments = self
-                    .shared
-                    .segments
-                    .write()
-                    .expect("segments lock poisoned");
-                segments.remove(&first_lsn);
-                self.shared.removed_below.store(next_lsn, Ordering::Release);
-            }
-            synced.map_err(WalError::Io)?;
-            removed += 1;
+            self.shared.vfs.remove(&self.segment_path(first_lsn))?;
+            let mut segments = self
+                .shared
+                .segments
+                .write()
+                .expect("segments lock poisoned");
+            segments.remove(&first_lsn);
+            self.shared.removed_below.store(next_lsn, Ordering::Release);
+            *removed += 1;
         }
     }
 
@@ -1699,14 +1911,10 @@ fn writer_body(
                     Some(t) => match rx.recv_timeout(t) {
                         Ok(r) => r,
                         Err(RecvTimeoutError::Timeout) => {
-                            if let Err(e) = active.file.sync_data() {
-                                poison(shared, format!("periodic Fast sync failed: {e}"));
+                            if !catch_up_sync(shared, active, last_written_lsn) {
                                 drain_after_poison(shared, rx);
                                 return;
                             }
-                            shared
-                                .durable_lsn
-                                .store(last_written_lsn, Ordering::Release);
                             unsynced_since = None;
                             continue;
                         }
@@ -1720,6 +1928,7 @@ fn writer_body(
             Request::Close { reply } => {
                 #[cfg(feature = "shutdown-trace")]
                 vfs.shutdown_event("dequeue close");
+                let closing = Instant::now();
                 // Drain and commit whatever is already queued before the final sync, so a
                 // caller that enqueues writes and then calls `close()` doesn't lose them.
                 let mut drained = Vec::new();
@@ -1827,21 +2036,21 @@ fn writer_body(
                 }
                 #[cfg(feature = "shutdown-trace")]
                 vfs.shutdown_event("drain complete");
+                let drain = closing.elapsed();
+                let mut log_synced = drain;
                 // Only a synced Fast session may clear its dirty marker.
                 // Sync even an idle handle so a stale pre-crash writer cannot
                 // publish a close against a subsequent incarnation.
                 let final_result = if opts.sync_mode == SyncMode::Fast {
-                    active
-                        .file
-                        .sync_data()
-                        .map_err(WalError::Io)
-                        .and_then(|()| {
-                            shared
-                                .log_state
-                                .lock()
-                                .expect("log state lock poisoned")
-                                .finish(&**vfs, dir, last_written_lsn + 1)
-                        })
+                    let synced = active.file.sync_data();
+                    log_synced = closing.elapsed();
+                    synced.map_err(WalError::Io).and_then(|()| {
+                        shared
+                            .log_state
+                            .lock()
+                            .expect("log state lock poisoned")
+                            .finish(&**vfs, dir, last_written_lsn + 1)
+                    })
                 } else {
                     debug_assert!(unsynced_since.is_none());
                     Ok(())
@@ -1854,6 +2063,18 @@ fn writer_body(
                 *shared.health.write().expect("health lock poisoned") = InternalHealth::Closed;
                 #[cfg(feature = "shutdown-trace")]
                 vfs.shutdown_event("reply sending");
+                // Where a slow shutdown went: writing what was queued is this log's own
+                // work; the other two are syncs the close has to wait for.
+                let total = closing.elapsed();
+                tracing::info!(
+                    ?drain,
+                    log_sync = ?log_synced.saturating_sub(drain),
+                    state_write = ?total.saturating_sub(log_synced),
+                    ?total,
+                    ok = final_result.is_ok(),
+                    dir = %dir.display(),
+                    "WAL closed"
+                );
                 #[allow(
                     clippy::let_underscore_must_use,
                     reason = "The caller may have cancelled its reply receiver"
@@ -2076,9 +2297,44 @@ fn writer_body(
                         }
                     }
                 }
+                // H1: under saturation the writer never reaches the idle `recv_timeout`
+                // branch above, so the interval is checked here too. A busy writer starts
+                // a sync at its next batch boundary after `sync_interval` has passed since
+                // the first unsynced batch was written. The target does not bound the
+                // sync's completion or what a power cut can lose.
+                //
+                // This comes after the batch is answered (Fast acknowledges after the
+                // write, STO-30) and after its stall marker is cleared, so a request
+                // arriving during the sync is timed from its own arrival.
+                if unsynced_since.is_some_and(|since| since.elapsed() >= opts.sync_interval) {
+                    if !catch_up_sync(shared, active, last_written_lsn) {
+                        if let Some(p) = pending.take() {
+                            answer_poisoned(shared, p);
+                        }
+                        drain_after_poison(shared, rx);
+                        return;
+                    }
+                    unsynced_since = None;
+                }
             }
         }
     }
+}
+
+/// Syncs the writes Fast mode has already acknowledged. A failure poisons the log for
+/// everything from here on, per fsyncgate, without failing what was acknowledged, and
+/// returns `false`.
+fn catch_up_sync(shared: &Arc<Shared>, active: &ActiveSegment, last_written_lsn: Lsn) -> bool {
+    if let Err(e) = active.file.sync_data() {
+        poison(shared, format!("periodic Fast sync failed: {e}"));
+        return false;
+    }
+    shared
+        .durable_lsn
+        .store(last_written_lsn, Ordering::Release);
+    // A finished sync is progress: what queued up behind it gets the full stall bound.
+    shared.last_progress_ms.store(now_ms(), Ordering::Release);
+    true
 }
 
 fn request_payload_len(req: &Request) -> usize {
@@ -2219,13 +2475,6 @@ fn commit_batch(
     shared.next_lsn.store(lsn, Ordering::Release);
     *last_written_lsn = lsn - 1;
 
-    // H1: under saturation, batches keep draining via `try_recv` inside the Append arm and
-    // the writer never reaches the idle `recv_timeout` branch that would otherwise run the
-    // periodic Fast sync. Checking the interval here too means a continuously busy writer
-    // starts a sync at its next batch boundary after the `sync_interval` target passes
-    // since the first unsynced batch finished writing, whether idle or busy. The
-    // target does not bound fsync completion or the amount lost on a power cut.
-    let mut poison_reason: Option<String> = None;
     if sync_before_publish {
         if let Err(e) = active.file.sync_data() {
             fail_batch(shared, items, format!("sync_data failed: {e}"));
@@ -2235,37 +2484,15 @@ fn commit_batch(
             .durable_lsn
             .store(*last_written_lsn, Ordering::Release);
         *unsynced_since = None;
-    } else {
-        if unsynced_since.is_none() {
-            *unsynced_since = Some(Instant::now());
-        }
-        if unsynced_since.is_some_and(|since| since.elapsed() >= opts.sync_interval) {
-            match active.file.sync_data() {
-                Ok(()) => {
-                    shared
-                        .durable_lsn
-                        .store(*last_written_lsn, Ordering::Release);
-                    *unsynced_since = None;
-                }
-                Err(e) => {
-                    // This batch's own writes are already answered under Fast
-                    // semantics (ack-after-write, never ack-after-sync); a failed
-                    // *catch-up* sync poisons the log for everything from here on,
-                    // per fsyncgate, without retroactively failing what was already
-                    // acked.
-                    poison_reason = Some(format!("periodic Fast sync failed: {e}"));
-                }
-            }
-        }
+    } else if unsynced_since.is_none() {
+        // The writer loop starts the catch-up sync once this batch is answered.
+        *unsynced_since = Some(Instant::now());
     }
 
     shared
         .queued_bytes
         .fetch_sub(total_queued, Ordering::AcqRel);
     shared.last_progress_ms.store(now_ms(), Ordering::Release);
-    if let Some(reason) = poison_reason {
-        poison(shared, reason);
-    }
 
     // M1: a hook is caller code running on the writer thread; a panic in it must not take
     // the whole writer thread down (that would also lose every later-in-batch item's
@@ -2370,6 +2597,22 @@ mod tests {
             append_kind: FrameKind::Batch,
             lsn_limit: None,
         }
+    }
+
+    /// Stall times must not move when the system clock is set. A reading taken from the
+    /// wall clock is decades of milliseconds; a monotonic one is this process's age.
+    #[test]
+    fn stall_times_do_not_come_from_the_wall_clock() {
+        let before = now_ms();
+        assert_ne!(before, 0, "0 marks an empty queue");
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(5) {
+            std::thread::yield_now();
+        }
+        let after = now_ms();
+        assert!(after >= before + 4, "{before} then {after}");
+        let year_ms = 365 * 24 * 3_600 * 1_000;
+        assert!(after < year_ms, "{after} ms is not a process age");
     }
 
     #[test]

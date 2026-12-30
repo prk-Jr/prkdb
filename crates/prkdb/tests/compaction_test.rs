@@ -145,7 +145,7 @@ async fn compaction_keeps_only_live_values_and_removes_old_segments() {
     let report = db.compact().await.unwrap();
     let after = wal_bytes();
     println!("compaction: {before} -> {after} bytes on disk; {report:?}");
-    assert!(report.segments_rewritten > 0, "{report:?}");
+    assert!(report.segments_removed > 0, "{report:?}");
     assert!(
         after * 4 < before,
         "compaction must reclaim most of 50 overwrites: {before} -> {after}"
@@ -311,10 +311,10 @@ fn segment_files(dir: &std::path::Path) -> usize {
         .count()
 }
 
-/// A fully obsolete prefix can have one removal per rewrite. Equal counts
-/// still invalidate the old checkpoint and require a replacement.
+/// A fully obsolete log is removed without a rewrite. Removals alone still
+/// invalidate the old checkpoint and require a replacement.
 #[tokio::test(flavor = "multi_thread")]
-async fn removing_every_rewritten_segment_still_publishes_a_checkpoint() {
+async fn removing_every_sealed_segment_still_publishes_a_checkpoint() {
     use prkdb::storage::compaction::CompactionStep;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -337,10 +337,7 @@ async fn removing_every_rewritten_segment_still_publishes_a_checkpoint() {
         .await
         .unwrap();
     assert!(report.segments_removed > 0, "{report:?}");
-    assert_eq!(
-        report.segments_rewritten, report.segments_removed,
-        "{report:?}"
-    );
+    assert_eq!(report.segments_rewritten, 0, "{report:?}");
     assert_eq!(
         published.load(Ordering::SeqCst),
         1,
@@ -559,10 +556,21 @@ fn change_version(c: &prkdb_types::replication::Change) -> u64 {
 /// The floor survives reopen, and LSNs are never reused.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_change_stream_refuses_only_cursors_behind_a_dropped_delete() {
+    // With a live record in the oldest segment, compaction rewrites the segment holding the
+    // delete. Without one, it removes that segment as it is.
+    for rewritten in [true, false] {
+        a_dropped_delete_refuses_only_cursors_behind_it(rewritten).await;
+    }
+}
+
+async fn a_dropped_delete_refuses_only_cursors_behind_it(rewritten: bool) {
     use prkdb_types::error::StorageError;
     let dir = tempfile::tempdir().unwrap();
     let cfg = || no_retention(compaction_cfg(dir.path(), 4 * 1024));
     let db = WalStorageAdapter::new_with_config(cfg()).unwrap();
+    if rewritten {
+        db.put(b"live", b"kept").await.unwrap();
+    }
     for round in 0..5u32 {
         for k in 0..10u32 {
             db.put(format!("k{k}").as_bytes(), &[round as u8; 200])
@@ -603,7 +611,12 @@ async fn the_change_stream_refuses_only_cursors_behind_a_dropped_delete() {
     };
     assert_eq!(db.compaction_floor(), 0);
     let report = db.compact().await.unwrap();
-    assert!(report.segments_rewritten > 3, "{report:?}");
+    let (through, other) = if rewritten {
+        (report.segments_rewritten, report.segments_removed)
+    } else {
+        (report.segments_removed, report.segments_rewritten)
+    };
+    assert!(through > 3 && other <= 1, "{report:?}");
     assert_eq!(
         db.compaction_floor(),
         delete_lsn,
@@ -778,6 +791,34 @@ async fn a_checkpoint_during_a_compaction_run_fails_fast() {
 #[path = "helpers/close_trace.rs"]
 mod close_trace;
 
+/// The time reported outside syncs leaves out each sync once, whatever file it is on,
+/// from the start to the return, and nothing else.
+#[test]
+fn time_outside_syncs_excludes_only_syncs_and_counts_overlaps_once() {
+    let ms = std::time::Duration::from_millis;
+    let origin = std::time::Instant::now();
+    let trace = close_trace::CloseTrace::default();
+    for (operation, start, end) in [
+        ("other sync", 130, 150),
+        ("WAL sync", 110, 120),
+        ("directory sync", 140, 160),
+        ("directory sync", 142, 145),
+        ("state rename", 165, 170),
+        ("scratch removal", 170, 180),
+        // Running at the start and at the return, and outside both.
+        ("WAL sync", 90, 105),
+        ("directory sync", 195, 245),
+        ("WAL sync", 10, 20),
+        ("WAL sync", 300, 310),
+    ] {
+        trace.add(operation, origin + ms(start), origin + ms(end), true);
+    }
+    let outside = |from, to| trace.outside_syncs(origin + ms(from), origin + ms(to));
+    assert_eq!(outside(100, 200), ms(100 - 5 - 10 - 30 - 5));
+    assert_eq!(outside(100, 103), ms(0));
+    assert_eq!(outside(165, 180), ms(15));
+}
+
 /// Dropping the last handle while a background compaction is running stops it within a
 /// frame and releases the directory: a reopen right after the drop succeeds (no
 /// `Locked`), and the unfinished rewrite is gone.
@@ -801,6 +842,9 @@ async fn dropping_the_adapter_stops_a_background_run_and_frees_the_directory() {
     };
     let trace = Arc::new(close_trace::CloseTrace::default());
     let db = WalStorageAdapter::open_with_vfs(config(), trace.clone()).unwrap();
+    // Live in the oldest segment, so the run has to rewrite it. A dead one is released
+    // without a rewrite, too quickly to be interrupted reliably.
+    db.put(b"live", b"kept").await.unwrap();
     for round in 0..16u32 {
         db.put_batch(
             (0..200u32)
@@ -839,7 +883,8 @@ async fn dropping_the_adapter_stops_a_background_run_and_frees_the_directory() {
     println!("Shutdown timeline {timeline:?}");
     println!("Kernel I/O before drop: {kernel_before}");
     println!("Kernel I/O after drop and reopen: {kernel_after}");
-    println!("drop during a background run returned in {dropped_in:?}, I/O (operation, offset, duration, success) {spans:?}");
+    let outside = trace.outside_syncs(started, returned);
+    println!("drop during a background run returned in {dropped_in:?}, {outside:?} of it outside syncs, I/O (operation, offset, duration, success) {spans:?}");
     assert!(dropped_in < Duration::from_millis(200), "{dropped_in:?}");
     // The clean-close marker must follow the active segment sync. The
     // final rename is durable only after syncing its containing directory.
@@ -874,7 +919,7 @@ async fn a_second_compaction_with_nothing_dead_changes_nothing() {
         }
     }
     let first = db.compact().await.unwrap();
-    assert!(first.segments_rewritten > 0, "{first:?}");
+    assert!(first.segments_removed > 0, "{first:?}");
     let second = db.compact().await.unwrap();
     assert_eq!(second.segments_rewritten, 0, "{second:?}");
     assert_eq!(second.segments_removed, 0, "{second:?}");
@@ -1018,6 +1063,11 @@ async fn compaction_does_not_stall_writers() {
         );
         // Mostly dead data across many sealed segments: 40 overwrites of 500 keys.
         for round in 0..40u32 {
+            if round == 20 {
+                // Never overwritten, so the first run always has both kinds of work:
+                // dead segments to release before it, and segments to rewrite from it on.
+                db.put(b"live", b"kept").await.unwrap();
+            }
             db.put_batch(
                 (0..500u32)
                     .map(|k| (format!("w{k}").into_bytes(), vec![round as u8; 256]))
@@ -1064,6 +1114,7 @@ async fn compaction_does_not_stall_writers() {
             runs.iter().map(|r| r.longest_index_update).max().unwrap(),
         );
         assert!(first.segments_rewritten > 0, "{first:?}");
+        assert!(first.segments_removed > 0, "{first:?}");
         assert!(
             first.bytes_after * 4 < first.bytes_before,
             "most of 40 overwrites is reclaimable: {first:?}"
@@ -1139,6 +1190,8 @@ async fn a_stop_during_the_renames_keeps_the_renamed_prefix() {
         ..Default::default()
     };
     let db = WalStorageAdapter::open_with_vfs(config, trace.clone()).unwrap();
+    // One live record in the oldest segment, so that every segment needs a rewrite.
+    db.put(b"live", b"kept").await.unwrap();
     for round in 0..20u32 {
         for k in 0..20u32 {
             db.put(format!("k{k}").as_bytes(), &[round as u8; 150])
@@ -1450,4 +1503,54 @@ async fn failed_replacement_sync_keeps_the_installed_segment() {
         1,
     )
     .await;
+}
+
+/// Releasing the dead segments at the front of the log costs one directory sync however
+/// many there are. Each extra one competes with the writer's syncs on a journalling
+/// filesystem, and a shutdown that arrives during the release waits for all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn releasing_dead_segments_costs_one_directory_sync() {
+    use prkdb::storage::compaction::CompactionStep;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    let dir = tempfile::tempdir().unwrap();
+    let trace = Arc::new(close_trace::CloseTrace::default());
+    let config = || prkdb::storage::config::StorageConfig {
+        wal: compaction_cfg(dir.path(), 4096),
+        ..Default::default()
+    };
+    let db = WalStorageAdapter::open_with_vfs(config(), trace.clone()).unwrap();
+    for i in 0..96u8 {
+        db.put(&[i % 8], &[i; 512]).await.unwrap();
+    }
+    db.flush().await.unwrap();
+    let expected = contents(&db).await;
+    let window = Arc::new(Mutex::new((None, None)));
+    let seen = window.clone();
+    let report = db
+        .compact_with_hook(move |step| {
+            match step {
+                CompactionStep::LogStartRaised { .. } => {
+                    seen.lock().unwrap().0 = Some(Instant::now());
+                }
+                CompactionStep::SegmentsRemoved => seen.lock().unwrap().1 = Some(Instant::now()),
+                _ => {}
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(report.segments_removed > 4, "{report:?}");
+    let (start, end) = *window.lock().unwrap();
+    let (start, end) = (start.expect("log start raised"), end.expect("removed"));
+    let syncs = trace
+        .report(start)
+        .into_iter()
+        .filter(|s| s.0 == "directory sync" && s.1 <= end.duration_since(start))
+        .count();
+    assert_eq!(syncs, 1, "{report:?}");
+    assert_eq!(contents(&db).await, expected);
+    drop(db);
+    let db = WalStorageAdapter::new_with_config(config()).unwrap();
+    assert_eq!(contents(&db).await, expected);
 }

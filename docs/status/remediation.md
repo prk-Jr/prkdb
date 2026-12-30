@@ -10,7 +10,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 |---|---|---|---|
 | 0 | Honesty and tracking | gate_passed | 6/6 |
 | 1 | Harness and baseline | gate_passed | 2/2 |
-| 2 | Format v2 and single-node root fixes | in_progress | 0/50 |
+| 2 | Format v2 and single-node root fixes | in_progress | 0/58 |
 | 3 | Semantics | not_started | 0/9 |
 | 4 | Raft | not_started | 0/16 |
 | 5 | Documentation and release | not_started | 0/9 |
@@ -89,6 +89,11 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | STO-24 | medium | 2 | fixed | The kind-aware migration marker writer advertises the build's final version instead of each completed step's target |
 | STO-27 | medium | 2 | fixed | Snapshot reader accepts a partial key length as a clean end of stream |
 | STO-28 | medium | 2 | fixed | Failed segment replacement leaves the current compaction rewrite on disk |
+| STO-29 | medium | 2 | fixed | Releasing dead WAL segments syncs the directory once per segment |
+| STO-30 | medium | 2 | fixed | A Fast append waits for the periodic sync its batch triggers before it is answered |
+| STO-31 | medium | 2 | fixed | Writer stall detection uses the system clock, so setting it misreports health |
+| STO-33 | medium | 2 | fixed | Recovery unlinks released segments before the log start that releases them is durable |
+| STO-34 | medium | 2 | fixed | Compaction writes and syncs an empty copy of every fully dead segment before deleting it |
 | TST-02 | medium | 4 | open | Linearizability workloads use 1 writer, 1 reader, ~25 ops; failed reads dropped |
 | TST-05 | medium | 2 | fixed | No power-loss (unsynced-data) testing; needs the WAL routed through Vfs |
 | TST-06 | medium | 4 | open | No deterministic simulation of the cluster |
@@ -102,6 +107,9 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | EVT-08 | low | 2 | fixed | Versioned group offset decoding changed the public error classification |
 | STO-08 | low | 2 | fixed | WalConfig::segment_bytes ignored by the mmap WAL (segment size hardcoded to 64 MB) |
 | STO-09 | low | 2 | fixed | WalStorageAdapter::new_with_config ignores StorageConfig::cache_capacity (hard-coded 100,000 entries) |
+| STO-32 | low | 2 | fixed | Log state reads wait for a LOG_STATE sync, because its lock is held across the write |
+| STO-35 | low | 2 | fixed | A compaction told to stop starts up to five more syncs before it notices |
+| STO-37 | low | 2 | fixed | A stopped compaction unlinks up to 64 unused rewrites while the closing adapter waits |
 | TST-07 | low | 2 | fixed | No fuzzing of WAL record, segment, snapshot, and proto decoding |
 | DOC-01 | high | 0 | verified | Cluster docs and compose files misdescribe multi-node setup (env vars, peer auth, metrics auth) |
 | SCH-01 | high | 0 | verified | Schema collection name joined into a path allows writes outside the registry dir |

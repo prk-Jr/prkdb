@@ -325,6 +325,11 @@ not enforced by anything, and several tests reported green while testing nothing
 - README badges point at real workflow status rather than hardcoded strings.
 - `Cargo.lock` is now tracked. The workspace ships binaries, and both CI and the release
   workflow pass `--locked`, which cannot succeed without a committed lockfile.
+- **Compaction deletes dead log segments without rewriting them first.** If a compaction is
+  interrupted, an earlier build of data format 2 may refuse the data directory until this
+  build has opened it once. No data is lost. Never start version 0.6.0 on a format 2
+  directory: it does not refuse, but ignores the data and starts empty. See "Going back
+  to an older build" in the deployment guide.
 
 ### Known issues
 

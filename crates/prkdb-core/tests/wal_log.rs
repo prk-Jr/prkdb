@@ -396,7 +396,7 @@ async fn a_corrupt_batch_body_in_an_otherwise_valid_frame_names_the_segment_and_
 
 /// H1: a continuously saturated Fast-mode writer never reaches the idle `recv_timeout`
 /// branch (there is always more work already queued by the time it finishes a batch), so
-/// the periodic sync must also run from inside `commit_batch` itself, not only while idle.
+/// the periodic sync must also run between batches, not only while idle.
 /// Reviewer repro: 64 writers, 1 KiB payloads, `max_batch_bytes` small enough that most
 /// batches hold only one or two items, `sync_interval` short — `durable_lsn` must not
 /// freeze for multiples of `sync_interval`.

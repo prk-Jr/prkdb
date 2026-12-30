@@ -29,6 +29,7 @@ struct Probe {
     fail_sync: AtomicBool,
     gate: Mutex<Option<SyncGate>>,
     marker_events: Mutex<Option<mpsc::Sender<Event>>>,
+    marker_gate: Mutex<Option<SyncGate>>,
 }
 
 struct ProbeFile {
@@ -52,6 +53,11 @@ impl VfsFile for ProbeFile {
     }
     fn sync_data(&self) -> io::Result<()> {
         if self.marker {
+            let gate = self.probe.marker_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.events.send(Event::SyncEntered).unwrap();
+                gate.release.recv().unwrap();
+            }
             self.inner.sync_data()?;
             self.probe.marker_syncs.fetch_add(1, Ordering::SeqCst);
             if let Some(events) = self.probe.marker_events.lock().unwrap().as_ref() {
@@ -243,4 +249,118 @@ fn close_returns_final_fast_sync_failure() {
         "failed data sync must leave the dirty marker"
     );
     assert_eq!(probe.syncs.load(Ordering::SeqCst), before + 1);
+}
+
+/// A Fast log whose every batch is due a catch-up sync.
+fn catch_up_every_batch(dir: &Path, probe: &Arc<Probe>) -> Wal {
+    let opts = WalOptions {
+        sync_mode: SyncMode::Fast,
+        sync_interval: Duration::ZERO,
+        segment_bytes: 1 << 20,
+        max_batch_bytes: 1 << 20,
+        max_queued_bytes: 1 << 20,
+        front_release: FrontRelease::ElidedOnly,
+        append_kind: FrameKind::Batch,
+        lsn_limit: None,
+    };
+    let vfs = Arc::new(ProbeVfs(probe.clone()));
+    let (wal, _) = Wal::open(vfs, dir, opts, 1, &mut |_, _, _| Ok(())).unwrap();
+    wal
+}
+
+/// Fast acknowledges after the write. The sync a batch happens to trigger is for the
+/// writes before it too, and its callers must not wait for it.
+#[test]
+fn a_held_catch_up_sync_does_not_delay_the_fast_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = Arc::new(Probe::default());
+    let wal = Arc::new(catch_up_every_batch(dir.path(), &probe));
+    let (events_tx, events_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *probe.gate.lock().unwrap() = Some(SyncGate {
+        events: events_tx,
+        release: release_rx,
+    });
+    let (acked_tx, acked_rx) = mpsc::channel();
+    let writer = wal.clone();
+    let append = std::thread::spawn(move || {
+        acked_tx
+            .send(writer.append_blocking(b"put".to_vec(), None))
+            .unwrap();
+    });
+    assert_eq!(events_rx.recv().unwrap(), Event::SyncEntered);
+    // The limit only ends a failing run. The sync is held until after this returns.
+    let acked = acked_rx.recv_timeout(Duration::from_secs(10));
+    let durable_while_held = wal.durable_lsn();
+    release_tx.send(()).unwrap();
+    append.join().unwrap();
+    let loc = acked
+        .expect("the reply waited for the catch-up sync")
+        .unwrap();
+    assert!(
+        durable_while_held < loc.lsn,
+        "durable_lsn moved before the sync"
+    );
+    assert_eq!(wal.sync_blocking().unwrap(), loc.lsn);
+    Arc::into_inner(wal).unwrap().close().unwrap();
+}
+
+/// A failed catch-up sync does not take back the acknowledgement of the batch that
+/// triggered it, and refuses every write after it.
+#[test]
+fn a_failed_catch_up_sync_keeps_the_ack_and_poisons_the_next_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = Arc::new(Probe::default());
+    let wal = catch_up_every_batch(dir.path(), &probe);
+    probe.fail_sync.store(true, Ordering::SeqCst);
+    wal.append_blocking(b"acked".to_vec(), None).unwrap();
+    let next = wal.append_blocking(b"refused".to_vec(), None);
+    assert!(matches!(next, Err(WalError::Poisoned(_))), "{next:?}");
+    assert!(wal.close().is_err());
+}
+
+/// STO-32: reading the restart session, a cursor's validity or the log state takes no lock
+/// that a `LOG_STATE` update holds across its syncs. Until the update is durable, readers
+/// see the state before it; once the call returns, they see the new one.
+#[test]
+fn session_reads_do_not_wait_for_a_state_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = Arc::new(Probe::default());
+    let wal = Arc::new(acknowledged_unsynced_wal(dir.path(), &probe));
+    let before = wal.log_state();
+    let (events_tx, events_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *probe.marker_gate.lock().unwrap() = Some(SyncGate {
+        events: events_tx,
+        release: release_rx,
+    });
+    let updating = wal.clone();
+    let update = std::thread::spawn(move || updating.raise_deletes_compacted_through(1));
+    assert_eq!(events_rx.recv().unwrap(), Event::SyncEntered);
+
+    let (read_tx, read_rx) = mpsc::channel();
+    let reading = wal.clone();
+    let reader = std::thread::spawn(move || {
+        read_tx
+            .send((
+                reading.session(),
+                reading.cursor_diverged(1, 0),
+                reading.cursor_diverged(1, 1),
+                reading.log_state(),
+            ))
+            .unwrap();
+    });
+    // The limit only ends a failing run. The sync is held until after this returns.
+    let read = read_rx.recv_timeout(Duration::from_secs(10));
+    release_tx.send(()).unwrap();
+    update.join().unwrap().unwrap();
+    reader.join().unwrap();
+    assert_eq!(
+        read.expect("a reader waited for the LOG_STATE sync"),
+        (0, false, true, before),
+        "an update that is not durable yet must not be visible"
+    );
+    assert_eq!(before.deletes_compacted_through, 0);
+    assert_eq!(wal.log_state().deletes_compacted_through, 1);
+    Arc::into_inner(wal).unwrap().close().unwrap();
 }

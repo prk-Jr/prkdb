@@ -14,8 +14,12 @@ PACKAGES = ("prkdb", "prkdb-cli", "prkdb-types", "prkdb-core")
 
 def command():
     # The feature owner must be present even for core-only baseline builds.
+    # One worker. Nextest's threads-required isolates the timed compaction tests only
+    # within its own process, so a second worker builds or tests beside them on the same
+    # disk. In run 52454236549 that raised the median of compaction_does_not_stall_writers
+    # from 0.75s (27 baselines) to 2.7s (61 mutants).
     args = ["cargo", "mutants", "--no-shuffle", "--timeout", "300",
-            "--test-tool", "nextest", "--jobs", "2", "--cargo-arg=--package=prkdb",
+            "--test-tool", "nextest", "--jobs", "1", "--cargo-arg=--package=prkdb",
             "--features", "prkdb/chaos"]
     for flag in ("--test-package", "--package"):
         for package in PACKAGES:
@@ -33,7 +37,7 @@ def diff(base):
 
 
 def plan(rows):
-    # A historical 115s per mutant leaves room for baseline builds within 45m.
+    # A historical 115s per mutant, measured with several workers, leaves room for baseline builds within 45m.
     # Above the Actions matrix limit each job gets more work. Never truncate.
     total = min(256, max(1, math.ceil(len(rows) / 12)))
     digest = hashlib.sha256(json.dumps(rows).encode()).hexdigest()

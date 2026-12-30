@@ -7,6 +7,7 @@ pub mod log;
 pub mod log_record;
 pub mod log_state;
 pub mod records;
+mod release;
 pub mod segment;
 
 pub use compression::{
