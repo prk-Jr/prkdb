@@ -18,7 +18,7 @@ def patch(path, old, new):
     path.write_text(source.replace(old, new))
 
 
-def instrument(root, candidate, compact=False):
+def instrument(root, candidate, compact=False, caller_results=False):
     core = root / "crates/prkdb-core/src"
     api = root / "crates/prkdb/src"
     wal = core / "wal/log.rs"
@@ -48,6 +48,11 @@ def instrument(root, candidate, compact=False):
         joined = "prkdb_core::probe::mark(prkdb_core::probe::Event::Joined);"
         if compact:
             patch(index, "tail.finish().await", "let result = tail.finish().await;" + joined + "result")
+        elif caller_results:
+            # Every foreground insert in this fixture must use the unit result.
+            # A fallback to the full result must fail the missing-event check.
+            short = "        tail.finish().await?;"
+            patch(index, short, short + joined)
         else:
             join = "let prepared = tail.finish().await?;"
             patch(index, join, join + joined)
@@ -88,25 +93,33 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--roll-witness", action="store_true")
-    parser.add_argument("--completion", action="store_true",
+    variants = parser.add_mutually_exclusive_group()
+    variants.add_argument("--completion", action="store_true",
                         help="compare 9f29d68 to its isolated completion experiment")
+    variants.add_argument("--caller-results", action="store_true",
+                          help="compare 9f29d68 to the caller-side result experiment")
     args = parser.parse_args()
+    experiment = args.completion or args.caller_results
     destination = args.out.resolve()
     destination.mkdir(exist_ok=False)
     for name, revision in REVISIONS.items():
         root = destination / name
         root.mkdir()
-        if args.completion:
+        if experiment:
             revision = REVISIONS["head"]
         archive = subprocess.check_output(["git", "archive", "--format=tar", revision], cwd=REPO)
         subprocess.run(["tar", "-xf", "-", "-C", root], input=archive, check=True)
-        compact = args.completion and name == "head"
-        if compact:
-            for part in ("check", "trial"):
+        trial = experiment and name == "head"
+        if trial:
+            patches = ["completion-check", "completion-trial"]
+            if args.caller_results:
+                patches.extend(["return-check", "return-trial"])
+            for part in patches:
                 subprocess.run(["git", "apply", "--whitespace=error",
-                                HERE / f"completion-{part}.patch"], cwd=root, check=True)
-        instrument(root, args.completion or name == "head", compact)
-        if args.completion:
+                                HERE / f"{part}.patch"], cwd=root, check=True)
+        instrument(root, experiment or name == "head", trial and args.completion,
+                   trial and args.caller_results)
+        if experiment:
             patch(root / "crates/prkdb/benches/storage_bench.rs", "fn main() {",
                   "fn main() {assert!(!probe::TIMED);")
         if args.roll_witness:

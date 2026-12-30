@@ -1,0 +1,149 @@
+--- a/crates/prkdb/src/index_maintenance.rs
++++ b/crates/prkdb/src/index_maintenance.rs
+@@ -3062,8 +3062,13 @@
+     }
+     let mut done: CommittedList = SmallVec::new();
+     for p in prepared {
+         for (write, existed) in p.writes.into_iter().zip(p.existed) {
++            #[cfg(test)]
++            if p.name.as_ref() == "observed_bulk" {
++                let (count, held) = tests::ASSEMBLY.get();
++                tests::ASSEMBLY.set((count + 1, held || p.index.meta.read().exclusive));
++            }
+             done.push(Committed {
+                 collection: p.name.clone(),
+                 pk: write.pk,
+                 existed,
+@@ -3243,10 +3248,114 @@
+         eprintln!("completion result layout: {old} -> {new} bytes");
+         assert!(new < old);
+     }
+
++    thread_local! {
++        pub(super) static ASSEMBLY: std::cell::Cell<(usize, bool)> = const {std::cell::Cell::new((0,false))};
++    }
++
++    fn subscribed_group() -> CollectionWrites {
++        CollectionWrites {
++            coll: CollectionId(1),
++            name: Arc::from("observed_bulk"),
++            spec: IndexSpec {
++                defs: &[],
++                values_of: |_| Ok(Vec::new()),
++            },
++            writes: (0u32..512)
++                .map(|key| {
++                    PendingWrite::new(
++                        key.to_be_bytes().to_vec(),
++                        Some(NextRecord {
++                            data: bytes::Bytes::from_static(b"{}"),
++                            values: Vec::new(),
++                        }),
++                    )
++                })
++                .collect(),
++            index: None,
++        }
++    }
++
++    #[tokio::test(flavor = "current_thread")]
++    async fn completion_bulk_releases_namespace_before_result_assembly() {
++        let storage = Arc::new(InputReadCounter::default());
++        let registry = IndexRegistry::default();
++        let group = subscribed_group();
++        let held = exclusive(&*storage, &registry, group.coll, &group.name, group.spec)
++            .await
++            .unwrap();
++        let done = commit(
++            storage,
++            &registry,
++            smallvec::smallvec![group],
++            Some(held),
++            false,
++            PayloadRetention::Retain,
++        )
++        .await
++        .unwrap();
++        assert_eq!(done.len(), 512);
++        for (k, c) in done.iter().enumerate() {
++            assert_eq!(c.pk.as_ref(), &(k as u32).to_be_bytes());
++            assert_eq!(c.data.as_deref(), Some(b"{}".as_slice()));
++        }
++        assert_eq!(
++            ASSEMBLY.get(),
++            (512, false),
++            "results built under namespace hold"
++        );
++    }
++
++    #[tokio::test(flavor = "current_thread")]
++    async fn completion_cancelled_observer_skips_result_assembly() {
++        let gate = Arc::new(tokio::sync::Semaphore::new(0));
++        let storage = Arc::new(InputReadCounter {
++            gate: Some(gate.clone()),
++            ..Default::default()
++        });
++        let registry = IndexRegistry::default();
++        let group = subscribed_group();
++        let index = registry.collection(group.coll, &group.name);
++        let mut write = Box::pin(commit(
++            storage.clone(),
++            &registry,
++            smallvec::smallvec![group],
++            None,
++            false,
++            PayloadRetention::Retain,
++        ));
++        assert!(futures::poll!(&mut write).is_pending());
++        assert_eq!(storage.submissions.load(Ordering::SeqCst), 1);
++        drop(write);
++        gate.add_permits(1);
++        // A single-thread runtime cannot resume the test halfway through
++        // synchronous index finalization and result assembly.
++        let guard = index.write.lock().await;
++        index.drain().await.unwrap();
++        drop(guard);
++        assert_eq!(gate.available_permits(), 0);
++        for key in 0u32..512 {
++            assert_eq!(
++                storage
++                    .inner
++                    .get(&key.to_be_bytes())
++                    .await
++                    .unwrap()
++                    .as_deref(),
++                Some(b"{}".as_slice())
++            );
++        }
++        assert_eq!(
++            ASSEMBLY.get(),
++            (0, false),
++            "built results for a cancelled observer"
++        );
++    }
++
+     #[derive(Default)]
+     struct InputReadCounter {
++        gate: Option<Arc<tokio::sync::Semaphore>>,
+         inner: crate::storage::InMemoryAdapter,
+         reads: AtomicUsize,
+         submissions: AtomicUsize,
+     }
+@@ -3266,9 +3375,16 @@
+             &self,
+             ops: Vec<WriteOp>,
+         ) -> Result<prkdb_types::storage::WriteAck, StorageError> {
+             self.submissions.fetch_add(1, Ordering::SeqCst);
+-            self.inner.submit_batch(ops).await
++            let ack = self.inner.submit_batch(ops).await?;
++            match self.gate.clone() {
++                None => Ok(ack),
++                Some(gate) => Ok(prkdb_types::storage::WriteAck::pending(async move {
++                    gate.acquire().await.unwrap().forget();
++                    ack.await
++                })),
++            }
+         }
+     }
+
+     #[tokio::test]

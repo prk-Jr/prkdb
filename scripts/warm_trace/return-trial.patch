@@ -1,0 +1,73 @@
+--- a/crates/prkdb/src/index_maintenance.rs
++++ b/crates/prkdb/src/index_maintenance.rs
+@@ -2998,7 +2998,7 @@
+         storage,
+         writes: RegisteredWrites::Typed(prepared),
+     };
+-    let tail = StartedTail::start(async move {
++    let completion = async move {
+         // Set on every path out of here, so later writes to the same keys never wait on
+         // a write that is not coming.
+         let signal = SetOnDrop(submitted);
+@@ -3036,7 +3036,7 @@
+             Err(e) => Err(e),
+         };
+         match acked {
+-            Ok(()) => Ok(commit_results(registered.end(true), payloads)),
++            Ok(()) => Ok(registered.end(true)),
+             Err(e) => {
+                 if definitely_refused(&e, count == 1 || registered.storage.atomic_batches()) {
+                     registered.end(false);
+@@ -3046,19 +3046,23 @@
+                 Err(e)
+             }
+         }
+-    })
+-    .await;
+-    // The started tail owns all bookkeeping before releasing pre-registration holds.
+-    // Later blind writes keep admission-only pipelining while another key can reserve.
++    };
++    // Only the common single blind write transfers a unit result. Its
++    // registration must still finish independently if the caller disappears.
++    // Keep destruction of larger batches outside the pre-registration holds.
++    if payloads == PayloadRetention::AckOnly && count == 1 && holds.is_empty() {
++        use futures::TryFutureExt;
++        let tail = StartedTail::start(completion.map_ok(drop)).await;
++        tail.finish().await?;
++        return Ok(SmallVec::new());
++    }
++    let tail = StartedTail::start(completion).await;
+     drop(holds);
+-    tail.finish().await
+-}
+-
+-// Finish on the independent task so the caller never receives the larger
+-// registration state. Keep the inline path for immediately ready adapters.
+-fn commit_results(prepared: PerGroup<Prepared>, payloads: PayloadRetention) -> CommittedList {
++    let prepared = tail.finish().await?;
++    // Only the waiting caller needs per-key results. Never build them in
++    // the detached task, or while an inline acknowledgement holds the namespace.
+     if payloads == PayloadRetention::AckOnly {
+-        return SmallVec::new();
++        return Ok(SmallVec::new());
+     }
+     let mut done: CommittedList = SmallVec::new();
+     for p in prepared {
+@@ -3084,7 +3088,7 @@
+             });
+         }
+     }
+-    done
++    Ok(done)
+ }
+
+ /// [`check_supported`] for the first write to a collection, before anything allocates or
+@@ -3244,7 +3248,7 @@
+     fn completion_result_is_smaller_than_registered_state() {
+         use std::mem::size_of;
+         let old = size_of::<Result<PerGroup<Prepared>, StorageError>>();
+-        let new = size_of::<Result<CommittedList, StorageError>>();
++        let new = size_of::<Result<(), StorageError>>();
+         eprintln!("completion result layout: {old} -> {new} bytes");
+         assert!(new < old);
+     }

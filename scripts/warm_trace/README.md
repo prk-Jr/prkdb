@@ -113,3 +113,39 @@ The layout check compares Rust result types on the current build. It
 cannot measure task allocations or wall time. In this experiment the
 Finalized marker includes conversion to the caller's requested results.
 Use Resume through Returned for comparing the entire completion path.
+
+## Returning requested results to the caller
+
+The `--caller-results` experiment compares 9f29d68 with the successor to
+the first completion trial. The new trial keeps result assembly with the
+caller and uses a unit success value for one unobserved write with no
+outstanding holds. The first experiment remains reproducible separately.
+
+```bash
+python3 scripts/warm_trace/prepare.py --caller-results "$work/returns"
+bash scripts/warm_trace/check.sh "$work/returns"
+```
+
+For the cancellation and namespace regressions, start with the
+uninstrumented disposable copy after applying both completion patches.
+The next patch installs a test-only counter and a controlled acknowledgement.
+The first trial should fail both new assertions.
+
+```bash
+git apply --whitespace=error "$root/scripts/warm_trace/return-check.patch"
+cargo test --locked -p prkdb --lib completion_
+```
+
+Confirm that the first trial assembled 512 results under an exclusive
+namespace hold and 512 after cancellation. Then apply the successor
+and check the same cases.
+
+```bash
+git apply --whitespace=error "$root/scripts/warm_trace/return-trial.patch"
+cargo test --locked -p prkdb --lib completion_ -- --nocapture
+```
+
+In the successor, Finalized marks the end of registered work before
+discarding any unused state. Joined marks the successful return from
+the completion future. The entire sequence still runs independently
+when the first poll suspends. No performance comparison runs here.
