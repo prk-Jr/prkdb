@@ -1,0 +1,96 @@
+--- a/crates/prkdb/src/index_maintenance.rs
++++ b/crates/prkdb/src/index_maintenance.rs
+@@ -2548,11 +2548,13 @@
+     pub(crate) index: Option<Arc<CollectionIndex>>,
+ }
+
+-/// Whether the result needs payload bytes after storage owns the operation.
++/// Which results the caller needs after storage owns the operation.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) enum PayloadRetention {
+     Retain,
+     Transfer,
++    /// Transfer payloads and return no per-key results after index completion.
++    AckOnly,
+ }
+
+ /// Operation identity is independent of optional retained result bytes.
+@@ -2642,8 +2644,8 @@
+ /// `held`: the caller's exact key reservation or bulk namespace hold; released after
+ /// registration once the detached tail owns bookkeeping. `want_existed`: fence all
+ /// target keys and compute canonical [`Committed::existed`], using get_many for unindexed
+-/// collections. `payloads` independently selects whether to retain stored bytes in the
+-/// result or transfer their ownership to storage; it never changes operation identity.
++/// collections. The caller requests AckOnly only when neither existence counts
++/// nor subscriber events need per-key results. All policies finish the same writes.
+ pub(crate) async fn commit<S: StorageAdapter + ?Sized>(
+     storage: Arc<S>,
+     registry: &IndexRegistry,
+@@ -2982,7 +2984,9 @@
+                     key: write.pk.clone(),
+                     value: match payloads {
+                         PayloadRetention::Retain => next.data.clone(),
+-                        PayloadRetention::Transfer => std::mem::take(&mut next.data),
++                        PayloadRetention::Transfer | PayloadRetention::AckOnly => {
++                            std::mem::take(&mut next.data)
++                        }
+                     },
+                 });
+             }
+@@ -3032,7 +3036,7 @@
+             Err(e) => Err(e),
+         };
+         match acked {
+-            Ok(()) => Ok(registered.end(true)),
++            Ok(()) => Ok(commit_results(registered.end(true), payloads)),
+             Err(e) => {
+                 if definitely_refused(&e, count == 1 || registered.storage.atomic_batches()) {
+                     registered.end(false);
+@@ -3047,8 +3051,15 @@
+     // The started tail owns all bookkeeping before releasing pre-registration holds.
+     // Later blind writes keep admission-only pipelining while another key can reserve.
+     drop(holds);
+-    let prepared = tail.finish().await?;
+-
++    tail.finish().await
++}
++
++// Finish on the independent task so the caller never receives the larger
++// registration state. Keep the inline path for immediately ready adapters.
++fn commit_results(prepared: PerGroup<Prepared>, payloads: PayloadRetention) -> CommittedList {
++    if payloads == PayloadRetention::AckOnly {
++        return SmallVec::new();
++    }
+     let mut done: CommittedList = SmallVec::new();
+     for p in prepared {
+         for (write, existed) in p.writes.into_iter().zip(p.existed) {
+@@ -3063,12 +3074,12 @@
+                 },
+                 data: match payloads {
+                     PayloadRetention::Retain => write.next.map(|n| n.data),
+-                    PayloadRetention::Transfer => None,
++                    PayloadRetention::Transfer | PayloadRetention::AckOnly => None,
+                 },
+             });
+         }
+     }
+-    Ok(done)
++    done
+ }
+
+ /// [`check_supported`] for the first write to a collection, before anything allocates or
+--- a/crates/prkdb/src/indexed_storage.rs
++++ b/crates/prkdb/src/indexed_storage.rs
+@@ -3733,8 +3733,11 @@
+             want_existed,
+             if emit_events {
+                 im::PayloadRetention::Retain
++            } else if want_existed {
++                im::PayloadRetention::Transfer
+             } else {
+-                im::PayloadRetention::Transfer
++                // No event or count consumes the individual key results.
++                im::PayloadRetention::AckOnly
+             },
+         )
+         .await?;

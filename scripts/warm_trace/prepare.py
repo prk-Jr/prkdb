@@ -18,7 +18,7 @@ def patch(path, old, new):
     path.write_text(source.replace(old, new))
 
 
-def instrument(root, candidate):
+def instrument(root, candidate, compact=False):
     core = root / "crates/prkdb-core/src"
     api = root / "crates/prkdb/src"
     wal = core / "wal/log.rs"
@@ -41,11 +41,16 @@ def instrument(root, candidate):
     patch(adapter, resume, resume + "prkdb_core::probe::mark(prkdb_core::probe::Event::Resume);")
     if candidate:
         index = api / "index_maintenance.rs"
-        patch(index, "Ok(()) => Ok(registered.end(true)),",
-              "Ok(()) => {let v = registered.end(true);"
+        output = "commit_results(registered.end(true), payloads)" if compact else "registered.end(true)"
+        patch(index, f"Ok(()) => Ok({output}),",
+              f"Ok(()) => {{let v = {output};"
               "prkdb_core::probe::mark(prkdb_core::probe::Event::Finalized);Ok(v)},")
-        join = "let prepared = tail.finish().await?;"
-        patch(index, join, join + "prkdb_core::probe::mark(prkdb_core::probe::Event::Joined);")
+        joined = "prkdb_core::probe::mark(prkdb_core::probe::Event::Joined);"
+        if compact:
+            patch(index, "tail.finish().await", "let result = tail.finish().await;" + joined + "result")
+        else:
+            join = "let prepared = tail.finish().await?;"
+            patch(index, join, join + joined)
     (root / "crates/prkdb/benches/storage_bench.rs").write_bytes((HERE / "fixture.rs").read_bytes())
 
 
@@ -83,15 +88,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--roll-witness", action="store_true")
+    parser.add_argument("--completion", action="store_true",
+                        help="compare 9f29d68 to its isolated completion experiment")
     args = parser.parse_args()
     destination = args.out.resolve()
     destination.mkdir(exist_ok=False)
     for name, revision in REVISIONS.items():
         root = destination / name
         root.mkdir()
+        if args.completion:
+            revision = REVISIONS["head"]
         archive = subprocess.check_output(["git", "archive", "--format=tar", revision], cwd=REPO)
         subprocess.run(["tar", "-xf", "-", "-C", root], input=archive, check=True)
-        instrument(root, name == "head")
+        compact = args.completion and name == "head"
+        if compact:
+            for part in ("check", "trial"):
+                subprocess.run(["git", "apply", "--whitespace=error",
+                                HERE / f"completion-{part}.patch"], cwd=root, check=True)
+        instrument(root, args.completion or name == "head", compact)
+        if args.completion:
+            patch(root / "crates/prkdb/benches/storage_bench.rs", "fn main() {",
+                  "fn main() {assert!(!probe::TIMED);")
         if args.roll_witness:
             roll_witness(root)
 

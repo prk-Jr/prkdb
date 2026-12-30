@@ -1,0 +1,71 @@
+--- a/crates/prkdb/src/index_maintenance.rs
++++ b/crates/prkdb/src/index_maintenance.rs
+@@ -3224,6 +3224,15 @@
+ mod tests {
+     use super::*;
+
++    #[test]
++    fn completion_result_is_smaller_than_registered_state() {
++        use std::mem::size_of;
++        let old = size_of::<Result<PerGroup<Prepared>, StorageError>>();
++        let new = size_of::<Result<CommittedList, StorageError>>();
++        eprintln!("completion result layout: {old} -> {new} bytes");
++        assert!(new < old);
++    }
++
+     #[derive(Default)]
+     struct InputReadCounter {
+         inner: crate::storage::InMemoryAdapter,
+--- a/crates/prkdb/src/indexed_storage.rs
++++ b/crates/prkdb/src/indexed_storage.rs
+@@ -7138,6 +7138,50 @@
+         pub email: String,
+     }
+
++    #[tokio::test]
++    async fn completion_only_skips_results_for_unobserved_blind_writes() {
++        let (_dir, storage) = create_test_storage().await;
++        let db = IndexedStorage::new(storage);
++        let users: Vec<_> = (0..8)
++            .map(|i| TestUser {
++                id: i.to_string(),
++                role: Role::User,
++                email: format!("user{i}@example.com"),
++            })
++            .collect();
++        let discarded = db.put_records(&users, false).await.unwrap();
++        assert!(
++            discarded.is_empty(),
++            "unused per-key results crossed the task boundary"
++        );
++        let counted = db.put_records(&users, true).await.unwrap();
++        assert_eq!(counted.len(), users.len());
++        assert!(counted.iter().all(|c| c.existed && c.data.is_none()));
++        let mut listener = db.change_tx.subscribe();
++        let observed = db.put_records(&users, false).await.unwrap();
++        assert_eq!(observed.len(), users.len());
++        for (user, c) in users.iter().zip(observed) {
++            let expected = serde_json::to_vec(user).unwrap();
++            assert_eq!(c.data.as_deref(), Some(expected.as_slice()));
++            match listener.try_recv().unwrap() {
++                ChangeEvent::Inserted { data, .. } => assert_eq!(data, expected),
++                _ => panic!("expected insertion"),
++            }
++        }
++        drop(listener);
++        let deleted = db
++            .delete_ids::<TestUser>(users.iter().map(|u| &u.id))
++            .await
++            .unwrap();
++        assert!(deleted.is_empty());
++        assert!(db
++            .query_by::<TestUser>("role", &Role::User)
++            .await
++            .unwrap()
++            .is_empty());
++        assert_eq!(db.insert_batch(&users).await.unwrap(), users.len());
++    }
++
+     #[test]
+     fn put_write_compacts_payload_capacity_before_retention_policy_selection() {
+         for len in [0, 128, 1024, 8192] {
