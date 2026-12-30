@@ -607,39 +607,27 @@ async fn raw_writers_racing_an_allocation_never_reach_the_collection() {
     }
 }
 
-/// KEY-23 on the real WAL: ordinary writes that grow its key map during the walk over the
+/// KEY-23 on the real WAL: writes that grow its key map in the middle of the walk over the
 /// stored keys hide none of them from it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn a_walk_sees_every_stored_key_while_other_writes_grow_the_map() {
     let ordinary = |n: u32| (format!("ordinary/{n}").into_bytes(), vec![1]);
-    for round in 0..5 {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = Arc::new(WalStorageAdapter::new(wal(dir.path())).unwrap());
-        // Enough keys that the walk also gives way to other tasks.
-        let mut stored: Vec<_> = (0..40_000).map(ordinary).collect();
-        stored.extend((1..=200).map(|id| (key(CollectionId(id), 1), json(1, "a"))));
-        storage.put_batch(stored).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let storage = WalStorageAdapter::new(wal(dir.path())).unwrap();
+    let strays: Vec<_> = (1..=200).map(|id| key(CollectionId(id), 1)).collect();
+    let mut stored: Vec<_> = (0..40_000).map(ordinary).collect();
+    stored.extend(strays.iter().map(|key| (key.clone(), vec![1])));
+    storage.put_batch(stored).await.unwrap();
 
-        let done = Arc::new(AtomicBool::new(false));
-        let started = Arc::new(Semaphore::new(0));
-        let writer = tokio::spawn({
-            let (storage, done, started) = (storage.clone(), done.clone(), started.clone());
-            async move {
-                let mut next = 40_000;
-                while !done.load(Ordering::SeqCst) {
-                    let more = (next..next + 5_000).map(ordinary).collect();
-                    storage.put_batch(more).await.unwrap();
-                    next += 5_000;
-                    started.add_permits(1);
-                }
-            }
-        });
-        started.acquire().await.unwrap().forget();
-        let id = allocate(&storage).await;
-        done.store(true, Ordering::SeqCst);
-        writer.await.unwrap();
-        assert_eq!(id, CollectionId(201), "round {round}");
-    }
+    let len = 5;
+    let mut walk = storage.distinct_prefixes(&[0], len);
+    // It gives way to other tasks long before it has seen this many keys.
+    assert!(futures::poll!(walk.as_mut()).is_pending());
+    // Eight times the keys: the map cannot hold them without growing.
+    let more = (40_000..320_000).map(ordinary).collect();
+    storage.put_batch(more).await.unwrap();
+    let heads: Vec<_> = strays.iter().map(|key| key[..len].to_vec()).collect();
+    assert_eq!(walk.await.unwrap(), heads);
 }
 
 /// `IndexedStorage` works in the empty namespace: a namespaced database's collection of the

@@ -49,7 +49,7 @@ A raw key shaped like a record of a collection id that nobody has is accepted, s
 
 - The in-memory, WAL, collection-partitioned and segmented backends index their keys by hash, so looking means walking all of them (no value is read). They do it once per open, when the first collection is created, and keep the ids found (`StorageAdapter::distinct_prefixes`).
 - sled and SQLite keep keys in order. They count one id's range per collection created, and one more for each used id tried. The search steps over runs of used ids, by at most 1,024 ids at a time, so it can leave free ids behind. It reports that ids have run out only after trying each one that is left.
-- Any other adapter is asked to count per id too, which without its own `count_prefix` reads every value in the range.
+- A custom adapter is walked once per open if it has both `distinct_prefixes` and an `allocation_lock`. Otherwise it is asked to count per id too, which without its own `count_prefix` reads every value in the range.
 
 Cost of creating one collection in a database of 1 million keys (median of 5 databases, release build, 100-byte values, Fast mode, quiet Apple silicon):
 
