@@ -46,6 +46,43 @@ A close may also have to wait for work whose size varies:
 
 This is a model of the system calls, not of prkdb, on a shared laptop.
 
+### Batch cap: 8 or 64 is not decided
+
+The branch uses 8 (`BATCH_SEGMENTS`). The alternative is 64, as before STO-37. Measured on a Mac with 64 KiB segments, about 200 rewrites per run, and one foreground writer:
+
+| Criterion | 8 against 64 |
+| --- | --- |
+| Compaction time | About the same. Fast medians 1.6 to 1.8 s against 1.6 to 1.9 s. Durable 2.4 to 2.5 s against 2.4 to 3.0 s. |
+| Bytes rewritten | About the same. Each rewritten file needs its own sync and directory sync, whatever the cap. |
+| Fast put p99 | No clear difference |
+| Durable put p99 | Unresolved. 13 to 21 ms against 8 to 11 ms in all four rounds of the first series. In 16 later pairs, comparing puts over 9 ms, 8 was worse in 8 and better in 8. Other programs loaded the machine in most of them. |
+| Files to unlink on a stop | Up to 8 against up to 64 |
+| Stop time on an idle disk | Medians 11.7 to 13.5 ms against 11.4 to 14.8 ms (Fast), 3.7 to 4.7 ms against 5.1 to 6.0 ms (Durable) |
+
+All production presets use 1 GiB segments. There the cap applies only when a rewrite shrinks a segment below 32 MiB.
+
+Recommendation: keep 8, because it bounds what a stop must clean up at no measured cost in time or bytes. Check Durable put p99 on Linux before making it permanent.
+
+## Fast p99 with 64 writers is an open blocker
+
+On a Mac, two groups of slow writes add up to about 1 % of all writes: one write per writer for each periodic sync, and a stall of about 1.2 ms inside `write_at`, roughly once per 10 MB. So p99 lies on the edge between about 0.1 ms and more than 1 ms.
+
+STO-30 (`c1af808`) was isolated against its parent in 12 pairs. It raised the share of writes slowed by the `write_at` stall in all 12, by 0.12 percentage points at the median. The number of stalls and the share of writes slowed by a sync did not change consistently. Why a stall then holds up more writers is not known.
+
+| Median of 12 runs | Before STO-30 | STO-30 only | Higher in |
+| --- | ---: | ---: | ---: |
+| p50 | 32.5 µs | 32.3 µs | 8 of 12 |
+| p95 | 66 µs | 63 µs | 4 of 12 |
+| p99 | 1,170 µs | 1,219 µs | 10 of 12 |
+| p99.9 | 11.1 ms | 9.1 ms | 6 of 12 |
+| Writes in 3 s | 2.12 million | 2.25 million | 3 of 12 |
+| Writes slowed by a sync | 0.47 % | 0.48 % | 8 of 12 |
+| Writes slowed by a `write_at` stall | 0.52 % | 0.63 % | 12 of 12 |
+
+The stall also occurs in a plain file test with no syncs, so it comes from the platform. Moving the sync to another thread did not remove slow writes in that test.
+
+The p99 gate is unchanged and no exception is granted. Linux qualification needs `wal_fast/64w/1k` on one host, in at least 12 alternating pairs: `8dfc0fc` against `c1af808` for STO-30 alone, and `1baf1cb` against the final candidate.
+
 ## Dead segments are released without a rewrite (STO-29, STO-34)
 
 Compaction used to write, sync and rename an empty copy of each dead leading segment, then unlink it and sync the directory again. It now does step 1 once, then steps 2 to 4 for each part of the range. A part covers about a million records, so most runs have one. This keeps the space and time a release needs small, whatever the size of the log.
@@ -65,13 +102,13 @@ The number of syncs no longer depends on how many segments a part releases. The 
 
 The maintainer accepted this in principle on 30 December 2026. `compaction_release_faults.rs` checks the conditions:
 
-- In both sync modes, recovery is interrupted at every operation, then twice more at every operation, by the death of the process, an I/O error and power loss. The next open has every write that was durable, and after anything but power loss every acknowledged write.
+- In both sync modes, recovery is interrupted at every operation, then again at every operation, and a third time at that same operation, by the death of the process, an I/O error, power loss, and a death followed by power loss. The next open has every acknowledged write. In Fast mode too, because the writes that superseded the released records were synced first.
 - That open leaves only file kinds an older build knows, and no segment below the log start. Opening again changes no data. In Durable mode it changes no byte.
 - A directory whose record is missing or damaged is refused, and no byte of it changes.
 
 Real builds of `1baf1cb` and `88ab77f` were also run on such a directory. Both refused it, naming the segment and the log start, and changed only the process ID in `LOCK`. After one open with the new build, both opened it with every value intact, wrote to it and compacted it, and the new build opened it again.
 
-This does not cover format-2 builds from before `4d3c650`. They cannot read version 2 of `LOG_STATE`, whatever compaction does. No format-2 build has been released.
+This does not cover format-2 builds from before `4d3c650`. They cannot read version 2 of `LOG_STATE`, whatever compaction does. No format-2 build has been released. Version 0.6.0 uses format 1 and has no format check: it does not refuse a format-2 directory but ignores the data and starts empty. No change here can prevent that, so the guide warns against it.
 
 The recovery procedure is in `docs/guide/deployment.md`, "Going back to an older build".
 

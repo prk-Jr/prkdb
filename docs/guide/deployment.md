@@ -214,9 +214,11 @@ Deleting archives while leaving manifests behind accumulates files that describe
 
 ## Going back to an older build
 
-**A build that uses an older data format cannot open the directory at all.** The `FORMAT`
-file in the data directory names the format. Version 0.6.0 and earlier use format 1, which
-has no such file. To go back to one of those, restore a backup that it made.
+**Never start version 0.6.0 or earlier on this directory.** It uses an older data format
+and does not check for a newer one. It does not refuse: it ignores your data, starts with
+an empty database and accepts writes, which newer builds then ignore. To go back to 0.6.0,
+restore a backup that it made into a separate, empty directory. A directory with a
+`FORMAT` file in it belongs to a newer build.
 
 The rest of this section is about two builds of the same format. Opening a directory never
 converts it, but the newer build may write state that an older one does not read. The older

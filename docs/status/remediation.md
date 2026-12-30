@@ -109,7 +109,7 @@ Tracks the root-cause remediation program. A finding is **verified** only when i
 | STO-09 | low | 2 | fixed | WalStorageAdapter::new_with_config ignores StorageConfig::cache_capacity (hard-coded 100,000 entries) |
 | STO-32 | low | 2 | fixed | Log state reads wait for a LOG_STATE sync, because its lock is held across the write |
 | STO-35 | low | 2 | fixed | A compaction told to stop starts up to five more syncs before it notices |
-| STO-37 | low | 2 | fixed | A stopped compaction unlinks up to 63 unused rewrites while the closing adapter waits |
+| STO-37 | low | 2 | fixed | A stopped compaction unlinks up to 64 unused rewrites while the closing adapter waits |
 | TST-07 | low | 2 | fixed | No fuzzing of WAL record, segment, snapshot, and proto decoding |
 | DOC-01 | high | 0 | verified | Cluster docs and compose files misdescribe multi-node setup (env vars, peer auth, metrics auth) |
 | SCH-01 | high | 0 | verified | Schema collection name joined into a path allows writes outside the registry dir |
