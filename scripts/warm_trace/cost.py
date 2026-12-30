@@ -1,4 +1,4 @@
-"""Mac-only, untimed allocation and linked text comparison on disposable sources."""
+"""Untimed allocation and linked text comparison on disposable sources."""
 import argparse
 import hashlib
 import json
@@ -15,10 +15,16 @@ CELLS = [(mode, size, observer) for mode in ("fast", "durable")
          for size in (100, 1024) for observer in ("off", "on")]
 
 
-def text_size(report):
-    values = re.findall(r"^[ \t]*Section __text: (\d+)[ \t]*$", report, re.M)
+def text_size(report, system="Darwin"):
+    if system == "Darwin":
+        pattern = r"^[ \t]*Section __text: (\d+)[ \t]*$"
+    elif system == "Linux":
+        pattern = r"^[ \t]*\.text[ \t]+(\d+)[ \t]+\d+[ \t]*$"
+    else:
+        raise ValueError(f"unsupported executable format on {system}")
+    values = re.findall(pattern, report, re.M)
     if len(values) != 1 or not int(values[0]):
-        raise ValueError("expected exactly one positive __text size")
+        raise ValueError("expected exactly one positive code section size")
     return int(values[0])
 
 
@@ -104,12 +110,15 @@ def build(out, tag):
                if j.get("executable") and j["target"]["name"] == "storage_bench"]
     exe = out / tag
     shutil.copy2(binary, exe)
-    report = subprocess.check_output(["size", "-m", exe], text=True)
+    system = platform.system()
+    flags = ["-m"] if system == "Darwin" else ["-A", "-d"]
+    report = subprocess.check_output(["size", *flags, exe], text=True,
+                                     env=dict(os.environ, LC_ALL="C"))
     (out / (tag + ".size")).write_text(report)
     with (out / (tag + ".out")).open("x") as log:
         subprocess.run([exe], cwd=root, env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
     lines = (out / (tag + ".out")).read_text().splitlines()
-    result = {"sha256": hashlib.sha256(exe.read_bytes()).hexdigest(), "text": text_size(report)}
+    result = {"sha256": hashlib.sha256(exe.read_bytes()).hexdigest(), "text": text_size(report, system)}
     if tag.startswith("counts"):
         result["counts"] = parse_counts(lines)
     elif lines != [f"checked {m} {s} {o}" for m, s, o in CELLS]:
@@ -152,8 +161,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     out = parser.parse_args().out.resolve()
-    if platform.system() != "Darwin":
-        parser.error("requires Mach-O size -m")
+    if platform.system() not in ("Darwin", "Linux"):
+        parser.error("requires Mach-O size -m or ELF size -A -d")
     out.mkdir()
     root = out / "tree"
     root.mkdir()

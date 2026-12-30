@@ -152,7 +152,8 @@ when the first poll suspends. No performance comparison runs here.
 
 ## Untimed task allocation and linked code check
 
-On macOS, run the following from the repository root. The output directory
+On macOS or Linux, run the following from the repository root. On Linux
+install GNU binutils for ELF section sizes. The output directory
 must be new. The script extracts 9f29d68 and builds the same disposable
 driver with and without the caller-side experiment.
 
@@ -163,8 +164,11 @@ python3 -B scripts/warm_trace/cost.py "$work/cost"
 
 The comparison uses Cargo's optimized bench profile with execution disabled
 during compilation. It runs the fixture binaries directly. No timer or
-Criterion samples are involved. The machine code figure comes from
-`size -m` on the uninstrumented executable. The final restored baseline
+Criterion samples are involved. The code section size comes from
+`size -m` (Mach-O `__text`) or GNU `size -A -d` (ELF `.text`) on the
+uninstrumented executable. Compare each trial with its own same-platform
+baseline. These byte counts do not measure executed instructions.
+The final restored baseline
 must have the original text size.
 
 In the two counted builds the global allocator forwards to the original
