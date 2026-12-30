@@ -173,6 +173,10 @@ async fn fast_appends_are_synced_within_the_interval_without_more_writes() {
         assert!(std::time::Instant::now() < deadline, "never synced");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    // The watermark advances inside catch_up_sync, before the writer decides
+    // whether to resume or drain poisoned requests. Verify it still serves writes.
+    let next = wal.append(b"after idle sync".to_vec(), None).await.unwrap();
+    assert_eq!(next.lsn, loc.lsn + 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
