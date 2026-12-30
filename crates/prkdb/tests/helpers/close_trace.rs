@@ -90,7 +90,8 @@ impl CloseTrace {
 
     /// How long between `since` and `returned` no sync was running, on any file or
     /// thread, including one that had started before. Creating, writing, renaming and
-    /// unlinking files count as outside. Reported next to the total, never in place of it.
+    /// unlinking files count as outside, and so does a sync that has not finished when this
+    /// is called. Reported next to the total, never in place of it.
     pub fn outside_syncs(&self, since: Instant, returned: Instant) -> Duration {
         let mut syncs: Vec<_> = self
             .0

@@ -334,9 +334,9 @@ fn contents(fs: &FaultFs, dir: &str) -> Vec<(PathBuf, Vec<u8>)> {
 const NEVER: usize = usize::MAX / 2;
 
 /// A directory whose process died right after the log start moved: the dead segments are
-/// still there, and only the release record says they may go. Also returns the states a
-/// power cut may leave, the last being what the process saw.
-async fn killed_during_a_release(mode: SyncMode) -> (FaultFs, Vec<State>) {
+/// still there, and only the release record says they may go. Also returns what the
+/// process saw last.
+async fn killed_during_a_release(mode: SyncMode) -> (FaultFs, State) {
     let fs = FaultFs::new();
     fs.mkdir_durable(Path::new("/db")).unwrap();
     let vfs = Interrupted {
@@ -347,7 +347,7 @@ async fn killed_during_a_release(mode: SyncMode) -> (FaultFs, Vec<State>) {
         fault: Fault::Kill,
     };
     let db = open(Arc::new(vfs.clone()), mode).unwrap();
-    let states = fill(&db, mode).await;
+    let last = fill(&db, mode).await.pop().unwrap();
     vfs.armed.store(true, Ordering::SeqCst);
     let ops = vfs.ops.clone();
     db.compact_with_hook(move |step| {
@@ -361,7 +361,7 @@ async fn killed_during_a_release(mode: SyncMode) -> (FaultFs, Vec<State>) {
     drop(db);
     let released = |p: &PathBuf| p.to_str().unwrap().ends_with(".released.wal.compact");
     assert_eq!(leftovers(&fs).iter().filter(|p| released(p)).count(), 1);
-    (fs, states)
+    (fs, last)
 }
 
 /// Opens and closes, interrupted at operation `at`. Returns how many operations it began.
@@ -378,8 +378,9 @@ fn interrupted_open(fs: &FaultFs, mode: SyncMode, at: usize, fault: Fault) -> us
 }
 
 /// Recovery may itself be interrupted, any number of times, at any operation. The open
-/// that is not finishes the release, loses nothing that was durable, and leaves a
-/// directory with no trace of it. Opening again changes nothing.
+/// that is not finishes the release, loses nothing, and leaves a directory with no trace
+/// of it. Opening again changes nothing. Nothing may be lost even in Fast mode: the
+/// writes that superseded the dead records, the last one included, were synced first.
 async fn repeated_interruptions(mode: SyncMode) {
     // How much of an open is recovery: five segments and their record to unlink, and the
     // syncs before and after.
@@ -388,27 +389,30 @@ async fn repeated_interruptions(mode: SyncMode) {
     let clean = interrupted_open(&fs, mode, NEVER, Fault::Once);
     assert!(recovery >= clean + 8, "{recovery} against {clean}");
 
-    for fault in [Fault::Kill, Fault::Once, Fault::PowerLoss(Tear::Garbage)] {
+    let power = Fault::PowerLoss(Tear::Garbage);
+    for (fault, then) in [
+        (Fault::Kill, Fault::Kill),
+        (Fault::Once, Fault::Once),
+        (power, power),
+        (Fault::Kill, power),
+    ] {
         for first in 0..recovery {
             for second in 0..recovery {
-                let what = format!("{mode:?}, {fault:?} at {first}, then at {second}");
-                let (fs, states) = killed_during_a_release(mode).await;
+                let what = format!("{mode:?}, {fault:?} at {first}, then {then:?} at {second}");
+                let (fs, expected) = killed_during_a_release(mode).await;
                 assert!(interrupted_open(&fs, mode, first, fault) > first, "{what}");
-                interrupted_open(&fs, mode, second, fault);
-                // A third time, at the same place.
-                interrupted_open(&fs, mode, second, fault);
+                let reached = interrupted_open(&fs, mode, second, then);
+                // Nothing was done before operation 0, so the whole recovery is left.
+                assert!(first > 0 || reached > second, "{what}: {reached}");
+                // A third time, at the same operation as the second.
+                interrupted_open(&fs, mode, second, then);
                 let db = open(Arc::new(fs.clone()), mode).unwrap_or_else(|e| panic!("{what}: {e}"));
-                let recovered = state(&db).await;
-                let allowed = match fault {
-                    Fault::PowerLoss(_) => &states[..],
-                    _ => &states[states.len() - 1..],
-                };
-                assert!(allowed.contains(&recovered), "{what}: {recovered:?}");
+                assert_eq!(state(&db).await, expected, "{what}");
                 drop(db);
                 let files = contents(&fs, DIR);
                 assert_only_ordinary_files(&files, &what);
                 let db = open(Arc::new(fs.clone()), mode).unwrap();
-                assert_eq!(state(&db).await, recovered, "{what}, again");
+                assert_eq!(state(&db).await, expected, "{what}, again");
                 drop(db);
                 if mode == SyncMode::Durable {
                     // A Fast open and close record the clean shutdown in LOG_STATE.
@@ -457,7 +461,7 @@ fn assert_only_ordinary_files(files: &[(PathBuf, Vec<u8>)], what: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_release_without_its_record_is_refused_and_left_untouched() {
     let mode = SyncMode::Durable;
-    let (fs, states) = killed_during_a_release(mode).await;
+    let (fs, expected) = killed_during_a_release(mode).await;
     let record = leftovers(&fs)
         .into_iter()
         .find(|p| p.to_str().unwrap().contains(".released."))
@@ -492,7 +496,7 @@ async fn a_release_without_its_record_is_refused_and_left_untouched() {
     }
     fs.create(&record).unwrap().write_at(0, &bytes).unwrap();
     let db = open(Arc::new(fs.clone()), mode).unwrap();
-    assert_eq!(&state(&db).await, states.last().unwrap());
+    assert_eq!(state(&db).await, expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]

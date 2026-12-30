@@ -405,6 +405,71 @@ fn an_unreadable_record_is_an_io_error_only_while_a_segment_needs_it() {
     assert_released(dir.path(), upto, "unread");
 }
 
+/// The same in a live log: the segments went, their directory sync failed, and the record
+/// can no longer be read. Nothing needs it, so the next compaction is not refused.
+#[test]
+fn an_unreadable_record_does_not_block_a_live_log_whose_segments_are_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = StepVfs::default();
+    let (wal, sealed) = filled(dir.path(), &vfs);
+    let upto = wal.record_release(&sealed[..DEAD]).unwrap();
+    wal.set_log_start(upto).unwrap();
+    vfs.1.store(true, Ordering::SeqCst);
+    assert!(matches!(wal.finish_release(), Err(WalError::Io(_))));
+    assert!(segment(dir.path(), &sealed[0]).exists(), "still needed");
+    vfs.1.store(false, Ordering::SeqCst);
+    vfs.arm(Some(DEAD)); // The sync after the unlinks.
+    assert!(wal.finish_release().is_err());
+    vfs.1.store(true, Ordering::SeqCst);
+    vfs.arm(None);
+    assert_eq!(wal.finish_release().unwrap(), 0);
+    assert_eq!(vfs.steps(), [Step::SyncDir, Step::Forget]);
+    assert_released(dir.path(), upto, "live");
+}
+
+/// An open that refuses because segments are missing keeps the record: with LOG_STATE
+/// restored, it proves that they were released.
+#[test]
+fn a_refused_open_keeps_the_release_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sealed, upto) = released(dir.path());
+    std::fs::remove_file(segment(dir.path(), &sealed[0])).unwrap();
+    let state = dir.path().join("LOG_STATE");
+    let bytes = std::fs::read(&state).unwrap();
+    std::fs::remove_file(&state).unwrap();
+    let vfs = StepVfs::default();
+    let err = reopen(&vfs, dir.path()).err().expect("must refuse");
+    assert!(err.to_string().contains("are missing"), "{err}");
+    assert!(record(dir.path(), upto).exists());
+    std::fs::write(&state, bytes).unwrap();
+    let (_wal, seen) = reopen(&vfs, dir.path()).unwrap();
+    assert_eq!(seen, (upto..=u64::from(RECORDS)).collect::<Vec<_>>());
+    assert_released(dir.path(), upto, "restored");
+}
+
+/// LOG_STATE may already name the new log start although moving it failed. Its record can
+/// then be neither discarded nor written again, only finished.
+#[test]
+fn a_record_that_log_state_may_need_cannot_be_discarded_or_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = StepVfs::default();
+    let (wal, sealed) = filled(dir.path(), &vfs);
+    let upto = wal.record_release(&sealed[..DEAD]).unwrap();
+    vfs.arm(Some(2)); // SyncState, RenameState, then the directory sync.
+    assert!(wal.set_log_start(upto).is_err());
+    let before = std::fs::read(record(dir.path(), upto)).unwrap();
+    for result in [
+        wal.discard_release(upto),
+        wal.record_release(&sealed[..DEAD]).map(|_| ()),
+    ] {
+        assert!(matches!(result, Err(WalError::CompactionRefused(_))));
+        assert_eq!(std::fs::read(record(dir.path(), upto)).unwrap(), before);
+    }
+    wal.finish_release().unwrap();
+    assert_eq!(wal.record_release(&sealed[..DEAD]).unwrap(), upto);
+    wal.discard_release(upto).unwrap();
+}
+
 /// Putting the current log start back can fail at its directory sync too. LOG_STATE then
 /// names the right log start, but the disk may not, so the next attempt syncs the
 /// directory before the record goes.

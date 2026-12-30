@@ -215,6 +215,32 @@ fn remove_leftovers_before(
         // Ending short of `next` is a gap an interrupted release may leave.
         check_whole(&path, &scan, scan.next_lsn)?;
     }
+    // Still before removing anything: a record may be the only proof of what is missing.
+    match segment_lsns.get(leftovers) {
+        Some(&first) if first != state.log_start => {
+            return Err(WalError::CorruptSegment {
+                path: dir.join(segment_file_name(first)),
+                offset: 0,
+                reason: format!(
+                    "the log starts at LSN {} (LOG_STATE), but its first segment starts \
+                     at {first}: the segments holding LSNs {}..{first} are missing",
+                    state.log_start, state.log_start
+                ),
+            });
+        }
+        None if state.log_start > 1 => {
+            return Err(WalError::CorruptSegment {
+                path: dir.join(crate::wal::log_state::LOG_STATE_FILE),
+                offset: 0,
+                reason: format!(
+                    "LOG_STATE says the log starts at LSN {}, but the directory holds no \
+                     segment",
+                    state.log_start
+                ),
+            });
+        }
+        _ => {}
+    }
     if leftovers > 0 {
         // A process killed between LOG_STATE's rename and its directory sync leaves a log
         // start only the page cache holds. Make it durable before unlinking what it
@@ -604,30 +630,6 @@ impl Wal {
             log_state,
             opts.front_release,
         )?;
-        if let Some(&first) = segment_lsns.first() {
-            if first != log_state.log_start {
-                return Err(WalError::CorruptSegment {
-                    path: dir.join(segment_file_name(first)),
-                    offset: 0,
-                    reason: format!(
-                        "the log starts at LSN {} (LOG_STATE), but its first segment starts \
-                         at {first}: the segments holding LSNs {}..{first} are missing",
-                        log_state.log_start, log_state.log_start
-                    ),
-                });
-            }
-        } else if log_state.log_start > 1 {
-            return Err(WalError::CorruptSegment {
-                path: dir.join(crate::wal::log_state::LOG_STATE_FILE),
-                offset: 0,
-                reason: format!(
-                    "LOG_STATE says the log starts at LSN {}, but the directory holds no \
-                     segment",
-                    log_state.log_start
-                ),
-            });
-        }
-
         let mut report = RecoveryReport::default();
         let mut next_lsn: Lsn = log_state.log_start;
         let mut segments: BTreeMap<Lsn, SegmentHandle> = BTreeMap::new();
@@ -1517,6 +1519,7 @@ impl Wal {
         if !self.sealed_segments()?.starts_with(dead) {
             return refuse("only the oldest sealed segments, without a gap, can be released");
         }
+        self.check_log_start_settled()?;
         let upto = last.next_lsn;
         let vfs = &*self.shared.vfs;
         if let Err(e) = release::write(vfs, &self.shared.dir, first.first_lsn, upto) {
@@ -1538,8 +1541,24 @@ impl Wal {
                 "the release up to LSN {upto} has already moved the log start"
             )));
         }
+        self.check_log_start_settled()?;
         let record = release::record_path(&self.shared.dir, upto);
         Ok(self.shared.vfs.remove(&record)?)
+    }
+
+    /// Refuses while `LOG_STATE` names another log start than this log uses: an update
+    /// failed after its rename, and the record of that release must stay until
+    /// [`Wal::finish_release`] has put the current one back.
+    fn check_log_start_settled(&self) -> Result<(), WalError> {
+        let visible = LogState::read(&*self.shared.vfs, &self.shared.dir)?.log_start;
+        let current = self.log_state().log_start;
+        if visible != current {
+            return Err(WalError::CompactionRefused(format!(
+                "LOG_STATE names log start {visible}, but the log starts at {current}: \
+                 finish the failed release first"
+            )));
+        }
+        Ok(())
     }
 
     /// Removes every segment before the durable log start, then the release records.
@@ -1637,7 +1656,14 @@ impl Wal {
                  {log_start}"
             )));
         }
-        let recorded = if self.shared.front_release == FrontRelease::ElidedOnly {
+        let oldest = {
+            let segments = self.shared.segments.read().expect("segments lock poisoned");
+            segments.keys().next().copied()
+        };
+        // As at open, a record that no segment needs is not read.
+        let needed = self.shared.front_release == FrontRelease::ElidedOnly
+            && oldest.is_some_and(|first| first < upto);
+        let recorded = if needed {
             release::read(&*self.shared.vfs, &self.shared.dir, log_start)?
         } else {
             None
