@@ -149,3 +149,31 @@ In the successor, Finalized marks the end of registered work before
 discarding any unused state. Joined marks the successful return from
 the completion future. The entire sequence still runs independently
 when the first poll suspends. No performance comparison runs here.
+
+## Untimed task allocation and linked code check
+
+On macOS, run the following from the repository root. The output directory
+must be new. The script extracts 9f29d68 and builds the same disposable
+driver with and without the caller-side experiment.
+
+```bash
+python3 -B -m unittest discover -s scripts/warm_trace -p test_cost.py
+python3 -B scripts/warm_trace/cost.py "$work/cost"
+```
+
+The comparison uses Cargo's optimized bench profile with execution disabled
+during compilation. It runs the fixture binaries directly. No timer or
+Criterion samples are involved. The machine code figure comes from
+`size -m` on the uninstrumented executable. The final restored baseline
+must have the original text size.
+
+In the two counted builds the global allocator forwards to the original
+MiMalloc. The per-thread counters are active only around boxing the
+completion future and starting a suspended task. Each cell first checks
+the counter using known 37-byte and 113-byte requests. The five values
+per cell in `cost.json` are the number of boxing allocation calls, their
+requested bytes, the number of suspended tasks, allocation calls during
+spawn, and their requested bytes. Normalize the last field by the number
+of suspended tasks. Keep any extra calls visible. The counters exclude
+other threads and allocation activity outside those scopes. They cannot
+measure allocator rounding, live memory, total insert cost or latency.
