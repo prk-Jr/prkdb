@@ -1464,6 +1464,17 @@ mod forwarding_tests {
     }
 
     #[tokio::test]
+    async fn partitioned_barrier_reaches_the_underlying_wal() {
+        use crate::storage::wal_adapter::fault_injection;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = adapter(dir.path());
+        let mut entered = fault_injection::observe_barrier(dir.path());
+        db.barrier().await.unwrap();
+        entered.try_recv().expect("barrier skipped the WAL");
+    }
+
+    #[tokio::test]
     async fn partitioned_adapter_shares_allocation_and_health_with_its_writer() {
         let dir = tempfile::tempdir().unwrap();
         let db = adapter(dir.path());
