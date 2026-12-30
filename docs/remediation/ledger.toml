@@ -1487,8 +1487,13 @@ regression_tests = [
     "test:crates/prkdb/tests/index_bypass.rs::an_allocation_avoids_the_id_of_a_raw_write_in_flight",
     "test:crates/prkdb/tests/index_bypass.rs::raw_writers_racing_an_allocation_never_reach_the_collection",
     "test:crates/prkdb/tests/index_bypass.rs::sparse_raw_keys_never_exhaust_the_collection_ids",
+    "test:crates/prkdb/tests/index_bypass.rs::creating_collections_walks_the_stored_keys_once_per_open",
+    "test:crates/prkdb/tests/index_bypass.rs::an_unfinished_walk_over_the_stored_keys_is_repeated",
+    "test:crates/prkdb/tests/index_bypass.rs::an_adapter_without_an_allocation_lock_is_asked_for_every_collection",
+    "test:crates/prkdb/tests/index_bypass.rs::a_walk_sees_every_stored_key_while_other_writes_grow_the_map",
+    "test:crates/prkdb/src/catalog.rs::counting_finds_every_free_id_up_to_the_last",
 ]
-changes = ["462da4c537a420efc33a9cb41d20c818ddf1011e", "44ab1b9d2558a8883146d94638b7b44e5326de84", "62654e765f590fc7a91b800dd8ebeef8ec1888fc"]
+changes = ["462da4c537a420efc33a9cb41d20c818ddf1011e", "44ab1b9d2558a8883146d94638b7b44e5326de84", "62654e765f590fc7a91b800dd8ebeef8ec1888fc", "91276ac5abf82e8f82ce996b894e2585a7fcb10c", "281b0664f6d3a166edc032edecf17871e862a91d"]
 
 [[finding]]
 id = "KEY-24"

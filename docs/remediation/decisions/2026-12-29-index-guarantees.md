@@ -45,12 +45,38 @@ A collection belongs to `IndexedStorage` from its first write there. An insert, 
 | `CollectionPartitionedAdapter` writes by collection name | yes |
 | `Catalog::id_for_name` | yes: it hands out an id to write under |
 
-A raw key shaped like a record of a collection id that nobody has is accepted, since it may be any binary key. No collection is ever given that id, whether the key was written before or after the last open (KEY-23): creating a collection first counts the keys in its range. That takes one count if the id is free, and one more for each used id it tries. On the WAL and in-memory backends it looks at every key in the database, but reads no value. The maintainer accepted this cost on 29 December 2026. Creating a collection in a database of 1 million keys took 0.11 to 0.14 s in memory and 0.13 to 0.25 s on the WAL (fastest and median of 15, release build, 100-byte values, Apple silicon at load 70, so an upper bound); below 100,000 keys the count took under 3 ms. While it counts, other collections can't be created, and raw writes to keys shaped like records of an id that is new to this open wait; ordinary keys don't. On the WAL the count also occupies one async worker thread. (It needs an adapter with an `allocation_lock` and prefix scans, and covers the keys `IndexedStorage` can use, those without a namespace.) Each such id used since the open also takes a map entry in memory until the storage closes, so very many random binary keys that start with a zero byte cost memory. Two paths stay unguarded on purpose:
+A raw key shaped like a record of a collection id that nobody has is accepted, since it may be any binary key. No collection is ever given that id, whether the key was written before or after the last open (KEY-23). Raw writes since the open record their ids in memory, one map entry per id until the storage closes, so very many random binary keys that start with a zero byte cost memory. For older keys, creating a collection looks at what is stored:
 
-- **`StorageAdapter` calls (`db.storage()`).** They are the layer underneath, which backup restore and `IndexedStorage` itself use. After writing records there, open a new handle so that its indexes are rebuilt.
+- The in-memory, WAL, collection-partitioned and segmented backends index their keys by hash, so looking means walking all of them (no value is read). They do it once per open, when the first collection is created, and keep the ids found (`StorageAdapter::distinct_prefixes`).
+- sled and SQLite keep keys in order. They count one id's range per collection created, and one more for each used id tried. The search steps over runs of used ids, by at most 1,024 ids at a time, so it can leave free ids behind. It reports that ids have run out only after trying each one that is left.
+- Any other adapter is asked to count per id too, which without its own `count_prefix` reads every value in the range.
+
+Cost of creating one collection in a database of 1 million keys (median of 5 databases, release build, 100-byte values, Fast mode, quiet Apple silicon):
+
+| | First since the open | Each later one | First, with 100 ids in use |
+| --- | --- | --- | --- |
+| In memory, one count per id (`ef6a4b3`) | 12 ms | 9 ms | 79 ms |
+| In memory, one walk per open | 14 ms | 0.002 ms | 14 ms |
+| WAL, one count per id (`ef6a4b3`) | 93 ms | 21 ms | 239 ms |
+| WAL, one walk per open | 98 ms | 0.03 ms | 98 ms |
+
+During the first walk, other collections can't be created, and raw writes to keys shaped like records of an id that is new to this open wait; ordinary keys don't. The WAL gives other tasks a turn every 16,384 keys.
+
+Two paths stay unguarded on purpose:
+
+- **`StorageAdapter` calls (`db.storage()`).** They are the layer underneath, which backup restore and `IndexedStorage` itself use. After writing records there, reopen the storage so that the indexes are rebuilt. A new handle is not enough: every handle over an open storage shares the same loaded indexes.
 - **Multi-raft databases.** Their partitions are not under `IndexedStorage`. The collection catalog there is KEY-05 (Phase 4).
 
 Tests: `crates/prkdb/tests/index_bypass.rs`.
+
+## Where these guarantees do not hold
+
+- **Direct `StorageAdapter` writes (`db.storage()`)** bypass everything here: unique values, index entries and the raw-key protection. A key written this way after the first collection of an open was created is not noticed when later ones are created.
+- **Adapters without an `allocation_lock`.** Two handles over one such storage share neither indexes, unique claims nor the raw-key record, so uniqueness holds within one handle only. That includes a wrapper that doesn't pass on the lock of the adapter inside it.
+- **Adapters without prefix scans.** Indexes cannot be rebuilt after a reopen, and creating a collection cannot see raw keys from before the open, so such a key can join a new collection.
+- **Namespaced databases.** `IndexedStorage` always works in the empty namespace. In a database with a namespace, a raw key that looks like a record of one of its collections is not refused, and a new collection there can be given an id that raw keys use. Those collections have no secondary indexes.
+- **Several processes over one storage** do not coordinate.
+- **Multi-raft databases** (KEY-05, Phase 4).
 
 ## The 64 MiB limit stays
 
@@ -79,6 +105,6 @@ Tests: `crates/prkdb/tests/index_abandoned.rs`.
 - Writing to an `IndexedStorage` collection through another API now fails. Use `IndexedStorage` for it.
 - Restoring a backup with the command line still works for such collections.
 - Batches on a unique collection fail on the segmented backends. Write the records one at a time.
-- `StorageAdapter` has two new methods with defaults, `atomic_batches` and `check_batch_size`. A custom adapter that already applies `submit_batch` atomically must return `true` from the first to keep accepting batches on unique collections.
-- A single put or delete on SQLite is now a transaction of its own, so that an abandoned one cannot land late.
+- `StorageAdapter` has three new methods with defaults, `atomic_batches`, `check_batch_size` and `distinct_prefixes`. A custom adapter that already applies `submit_batch` atomically must return `true` from the first to keep accepting batches on unique collections.
+- A single put or delete on SQLite is now a transaction of its own, so that an abandoned one cannot land late. A put to a local file took 26 µs instead of 17 µs.
 - SQLite and sled batches are now transactions. A batch that fails part way changes nothing.
