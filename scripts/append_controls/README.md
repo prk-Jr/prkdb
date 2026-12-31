@@ -123,3 +123,24 @@ Each variant compiles the complete benchmark and exercises its setup,
 including an append, reopen, record comparison and read. The original
 benchmark stays in place. A future instruction comparison must use the
 same variant on both sides, keep all 15 cases and retain the 5% gate.
+
+### Matched Linux diagnostic
+
+The Phase 2 probe `matched-controls` requires the full dispatch SHA as
+`ref` and an empty `base_ref`. It runs four jobs independently.
+
+* Append and read each compare all 15 cases on 1baf1cb and 9f29d68 using
+  one setup variant on both sides. Both jobs retain the generated source,
+  the two revisions, floors, logs and profiles. The existing 5% rule
+  applies to every case, including the unchanged stream case in each job.
+* Manual Cargo shard 9 of 20 covers the 27 mutations skipped when the
+  unmodified suite failed in run 52897558319.
+* Nextest shard 115 of 256 covers 16 mutations, including the
+  `distinct_prefixes` substitution previously credited only because a
+  shutdown exceeded 200 ms. The full diff inventory uses c460581 as base.
+
+The shard checks require the exact inventories and all outcomes. Both
+runners keep their own time limits and timing-only catch reviews. Logs
+and build synchronization records remain available for 30 days.
+These results cannot certify the full mutation inventory or replace
+the earlier failed performance gate.

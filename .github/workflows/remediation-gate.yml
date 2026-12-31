@@ -26,7 +26,7 @@ on:
         required: false
         default: none
         type: choice
-        options: [none, wal-bench, iai, append-controls, stream-read-profile, stream-read-symbols]
+        options: [none, wal-bench, iai, append-controls, matched-controls, stream-read-profile, stream-read-symbols]
       base_ref:
         description: "Optional baseline for wal-bench or iai. Paired iai requires two full commit SHAs."
         required: false
@@ -324,6 +324,118 @@ jobs:
           # status. Runs even when the Fast rule failed, so both verdicts are visible.
           { echo; echo "## Compaction tail rule"; } >> "$GITHUB_STEP_SUMMARY"
           python3 scripts/wal_fast_rule.py --reps 3 --compaction-tail --head head.md | tee -a "$GITHUB_STEP_SUMMARY"
+
+  probe-matched-controls:
+    name: Matched Linux diagnostic — ${{ matrix.check }}
+    needs: resolve
+    if: ${{ inputs.probe == 'matched-controls' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+          - {check: append, minutes: 60}
+          - {check: read, minutes: 60}
+          - {check: manual, minutes: 90}
+          - {check: nextest, minutes: 45}
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      GUNGRAUN_COLOR: never
+      CASE: ${{ matrix.check }}
+    steps:
+      - name: Require an exact Phase 2 diagnostic dispatch
+        env:
+          VALID: ${{ inputs.phase == '2' && github.sha == needs.resolve.outputs.sha && inputs.ref == github.sha && inputs.base_ref == '' }}
+        run: |
+          set -euo pipefail
+          test "$VALID" = true
+          echo "EVIDENCE=$RUNNER_TEMP/matched" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/matched"
+          echo "Diagnostic only, phase approval remains separate." >> "$GITHUB_STEP_SUMMARY"
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify source and diagnostic contracts
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          original=e56c4bc8e0f825fcc31d08bcad9ba356c40b09b4
+          git merge-base --is-ancestor "$original" HEAD
+          git diff --exit-code "$original" HEAD -- crates Cargo.toml Cargo.lock rust-toolchain.toml .cargo .config
+          git rev-parse HEAD > "$EVIDENCE/revision"
+          test "$(uname -m)" = x86_64
+          uname -a > "$EVIDENCE/platform"
+          python3 -B -m unittest discover -s scripts/append_controls
+          python3 -B scripts/test_paired_iai.py
+      - name: Install Protoc and Valgrind
+        run: |
+          set -euo pipefail
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y protobuf-compiler valgrind
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - run: rustc -Vv > "$EVIDENCE/rustc"
+      - name: Compare all 15 cases with one matched setup change
+        if: matrix.check == 'append' || matrix.check == 'read'
+        run: |
+          set -euo pipefail
+          cargo install gungraun-runner --version 0.19.4 --locked
+          cargo install --list | grep -Fx "gungraun-runner v0.19.4:" > "$EVIDENCE/gungraun"
+          valgrind --version > "$EVIDENCE/valgrind"
+          lscpu > "$EVIDENCE/cpu"
+          python3 -B scripts/append_controls/qualification.py "$CASE"
+          for side in base head; do
+            src="$RUNNER_TEMP/$side"
+            cmp "$EVIDENCE/iai_hot_paths.rs" "$src/crates/prkdb/benches/iai_hot_paths.rs"
+            (
+              cd "$src"
+              export CARGO_TARGET_DIR="$src/target"
+              test ! -e "$CARGO_TARGET_DIR"
+              cargo bench --locked -p prkdb --bench iai_hot_paths -- --save-summary=json \
+                --callgrind-args='--separate-threads=yes'
+            ) 2>&1 | tee "$EVIDENCE/$side.log"
+            mv "$src/target/gungraun" "$EVIDENCE/$side"
+            python3 scripts/perf_gate_deltas.py list-names "$EVIDENCE/$side"
+            python3 scripts/perf_gate_deltas.py floors "$EVIDENCE/$side" scripts/perf_gate_floors.toml \
+              | tee "$EVIDENCE/$side-floors.md" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          python3 scripts/paired_iai.py "$EVIDENCE" | tee "$EVIDENCE/comparison.md" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: taiki-e/install-action@nextest
+        if: matrix.check == 'nextest'
+      - uses: taiki-e/install-action@v2
+        if: matrix.check == 'manual' || matrix.check == 'nextest'
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Run the complete selected mutation shard
+        if: matrix.check == 'manual' || matrix.check == 'nextest'
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          cargo mutants --version > "$EVIDENCE/cargo-mutants"
+          if [[ "$CASE" == nextest ]]; then cargo nextest --version > "$EVIDENCE/nextest"; fi
+          python3 -B scripts/append_controls/qualification.py "$CASE" 2>&1 | tee "$EVIDENCE/mutations.log"
+      - name: Preserve original outcomes even on failure
+        if: always() && (matrix.check == 'manual' || matrix.check == 'nextest')
+        run: |
+          if [[ -d mutants.out ]]; then mv mutants.out "$EVIDENCE/"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matched-${{ matrix.check }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/matched/
+          retention-days: 30
+          if-no-files-found: error
 
   probe-append-controls:
     name: Targeted Linux checks — ${{ matrix.check }}
