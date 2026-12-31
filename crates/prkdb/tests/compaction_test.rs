@@ -7,6 +7,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::TempDir;
 
+// Cargo's libtest runs these workloads together in one process, outside
+// nextest's scheduler. Take the guard before creating any files and keep it
+// through cleanup. Timed cases retain all their internal writer contention.
+static WORKLOADS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// Bind an ephemeral port and return it, so concurrently-running test binaries
 /// cannot collide on a fixed number.
 async fn free_port() -> u16 {
@@ -20,6 +25,7 @@ async fn free_port() -> u16 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_log_compaction() {
+    let _workload = WORKLOADS.read().await;
     // Create storage
     let temp_dir = TempDir::new().unwrap();
     let storage = Arc::new(
@@ -115,6 +121,7 @@ async fn test_log_compaction() {
 /// Compaction keeps exactly the live values, shrinks the log, and survives reopen.
 #[tokio::test(flavor = "multi_thread")]
 async fn compaction_keeps_only_live_values_and_removes_old_segments() {
+    let _workload = WORKLOADS.read().await;
     use prkdb_core::wal::{SyncMode, WalConfig};
     let dir = tempfile::tempdir().unwrap();
     let cfg = || WalConfig {
@@ -168,6 +175,7 @@ async fn compaction_keeps_only_live_values_and_removes_old_segments() {
 /// the put it deleted sat in an older segment.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_compacted_delete_does_not_resurrect_an_older_put() {
+    let _workload = WORKLOADS.read().await;
     use prkdb_core::wal::{SyncMode, WalConfig};
     let dir = tempfile::tempdir().unwrap();
     let cfg = || WalConfig {
@@ -206,6 +214,7 @@ async fn a_compacted_delete_does_not_resurrect_an_older_put() {
 /// Writers keep writing while compaction runs; nothing they wrote is lost or reverted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compaction_races_writers_safely() {
+    let _workload = WORKLOADS.read().await;
     use prkdb_core::wal::{SyncMode, WalConfig};
     use std::sync::Arc;
     let dir = tempfile::tempdir().unwrap();
@@ -315,6 +324,7 @@ fn segment_files(dir: &std::path::Path) -> usize {
 /// invalidate the old checkpoint and require a replacement.
 #[tokio::test(flavor = "multi_thread")]
 async fn removing_every_sealed_segment_still_publishes_a_checkpoint() {
+    let _workload = WORKLOADS.read().await;
     use prkdb::storage::compaction::CompactionStep;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -356,6 +366,7 @@ async fn removing_every_sealed_segment_still_publishes_a_checkpoint() {
 /// point into the middle of rewritten frames.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_crash_before_the_fresh_checkpoint_reopens_by_full_replay() {
+    let _workload = WORKLOADS.read().await;
     use prkdb::storage::compaction::CompactionStep;
     let dir = tempfile::tempdir().unwrap();
     let cfg = || compaction_cfg(dir.path(), 8 * 1024);
@@ -435,6 +446,7 @@ async fn a_crash_before_the_fresh_checkpoint_reopens_by_full_replay() {
 /// and never `None` (no key is ever deleted).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn readers_racing_compaction_never_see_a_wrong_value() {
+    let _workload = WORKLOADS.read().await;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     const KEYS: u32 = 200;
@@ -556,6 +568,7 @@ fn change_version(c: &prkdb_types::replication::Change) -> u64 {
 /// The floor survives reopen, and LSNs are never reused.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_change_stream_refuses_only_cursors_behind_a_dropped_delete() {
+    let _workload = WORKLOADS.read().await;
     // With a live record in the oldest segment, compaction rewrites the segment holding the
     // delete. Without one, it removes that segment as it is.
     for rewritten in [true, false] {
@@ -690,6 +703,7 @@ async fn a_dropped_delete_refuses_only_cursors_behind_it(rewritten: bool) {
 /// stream); the puts it deleted are still dropped.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_within_the_retention_survives_compaction() {
+    let _workload = WORKLOADS.read().await;
     use prkdb::storage::config::StorageConfig;
     use prkdb::storage::CompactionConfig;
     use prkdb_types::replication::Change;
@@ -754,6 +768,7 @@ async fn a_delete_within_the_retention_survives_compaction() {
 /// instead of waiting for the run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_checkpoint_during_a_compaction_run_fails_fast() {
+    let _workload = WORKLOADS.read().await;
     use prkdb::storage::compaction::CompactionStep;
     let dir = tempfile::tempdir().unwrap();
     let db = WalStorageAdapter::new(compaction_cfg(dir.path(), 4 * 1024)).unwrap();
@@ -824,6 +839,7 @@ fn time_outside_syncs_excludes_only_syncs_and_counts_overlaps_once() {
 /// `Locked`), and the unfinished rewrite is gone.
 #[tokio::test(flavor = "multi_thread")]
 async fn dropping_the_adapter_stops_a_background_run_and_frees_the_directory() {
+    let _workload = WORKLOADS.write().await;
     use prkdb::storage::config::StorageConfig;
     use prkdb::storage::CompactionConfig;
     use std::time::{Duration, Instant};
@@ -913,6 +929,7 @@ async fn dropping_the_adapter_stops_a_background_run_and_frees_the_directory() {
 /// Compacting twice with nothing new to drop rewrites nothing the second time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_compaction_with_nothing_dead_changes_nothing() {
+    let _workload = WORKLOADS.read().await;
     let dir = tempfile::tempdir().unwrap();
     let db = WalStorageAdapter::new(compaction_cfg(dir.path(), 4 * 1024)).unwrap();
     for round in 0..10u32 {
@@ -934,6 +951,7 @@ async fn a_second_compaction_with_nothing_dead_changes_nothing() {
 /// enough, without anyone calling `compact`.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_background_task_compacts_when_the_thresholds_are_met() {
+    let _workload = WORKLOADS.read().await;
     use prkdb::storage::config::StorageConfig;
     use prkdb::storage::CompactionConfig;
     use std::time::{Duration, Instant};
@@ -996,6 +1014,7 @@ async fn the_background_task_compacts_when_the_thresholds_are_met() {
 /// Below its thresholds the background task leaves the log alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_background_task_waits_for_its_thresholds() {
+    let _workload = WORKLOADS.read().await;
     use prkdb::storage::config::StorageConfig;
     use prkdb::storage::CompactionConfig;
     use std::time::Duration;
@@ -1034,6 +1053,7 @@ async fn the_background_task_waits_for_its_thresholds() {
 /// for the length of a run, not a few percent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compaction_does_not_stall_writers() {
+    let _workload = WORKLOADS.write().await;
     use prkdb_core::wal::SyncMode;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -1139,6 +1159,7 @@ async fn compaction_does_not_stall_writers() {
 /// more than a map update per key.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_index_update_after_a_swap_does_not_hold_up_writers() {
+    let _workload = WORKLOADS.read().await;
     use std::time::Duration;
     for (segment_bytes, keys) in [(64 * 1024, 500u32), (1 << 20, 8_000), (4 << 20, 32_000)] {
         let dir = tempfile::tempdir().unwrap();
@@ -1182,6 +1203,7 @@ async fn the_index_update_after_a_swap_does_not_hold_up_writers() {
 /// directory reopens to the same contents.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_during_the_renames_keeps_the_renamed_prefix() {
+    let _workload = WORKLOADS.write().await;
     use prkdb::storage::compaction::CompactionStep;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1265,6 +1287,7 @@ async fn a_stop_during_the_renames_keeps_the_renamed_prefix() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn compaction_keeps_live_outbox_entries() {
+    let _workload = WORKLOADS.read().await;
     use prkdb_core::wal::WalConfig;
     let dir = tempfile::tempdir().unwrap();
     let config = || {
@@ -1323,6 +1346,7 @@ async fn compaction_keeps_live_outbox_entries() {
 /// multi-event frame and compacting must not renumber the survivors, before or after reopen.
 #[tokio::test(flavor = "multi_thread")]
 async fn event_ids_survive_compaction_and_reopen() {
+    let _workload = WORKLOADS.read().await;
     use prkdb_core::wal::{SyncMode, WalConfig};
     let dir = tempfile::tempdir().unwrap();
     let cfg = || WalConfig {
@@ -1374,6 +1398,7 @@ async fn event_ids_survive_compaction_and_reopen() {
 /// finish before the compactor is allowed to publish that rewrite.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parked_rewrite_allows_a_durable_put_and_preserves_it_on_reopen() {
+    let _workload = WORKLOADS.read().await;
     use prkdb::storage::compaction::CompactionStep;
     use prkdb_core::wal::SyncMode;
     use std::time::Duration;
@@ -1491,6 +1516,7 @@ async fn check_failed_replacement(
 
 #[tokio::test]
 async fn failed_replacement_cleans_current_and_remaining_scratch_files() {
+    let _workload = WORKLOADS.read().await;
     check_failed_replacement(
         close_trace::ReplacementFault::Rename,
         "injected segment rename failure",
@@ -1501,6 +1527,7 @@ async fn failed_replacement_cleans_current_and_remaining_scratch_files() {
 
 #[tokio::test]
 async fn failed_replacement_sync_keeps_the_installed_segment() {
+    let _workload = WORKLOADS.read().await;
     check_failed_replacement(
         close_trace::ReplacementFault::AfterRename,
         "injected segment sync failure",
@@ -1514,6 +1541,7 @@ async fn failed_replacement_sync_keeps_the_installed_segment() {
 /// filesystem, and a shutdown that arrives during the release waits for all of them.
 #[tokio::test(flavor = "multi_thread")]
 async fn releasing_dead_segments_costs_one_directory_sync() {
+    let _workload = WORKLOADS.read().await;
     use prkdb::storage::compaction::CompactionStep;
     use std::sync::Mutex;
     use std::time::Instant;
@@ -1563,6 +1591,7 @@ async fn releasing_dead_segments_costs_one_directory_sync() {
 /// releasing that prefix, before the second pass writes the replacement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compaction_releases_a_newly_dead_prefix_unless_stopped() {
+    let _workload = WORKLOADS.read().await;
     use prkdb::storage::compaction::CompactionStep;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

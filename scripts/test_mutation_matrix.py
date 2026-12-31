@@ -2,6 +2,7 @@
 import json
 import os
 import pathlib
+import re
 import sys
 import tempfile
 import unittest
@@ -12,6 +13,22 @@ import mutation_matrix as matrix
 
 
 class MatrixTests(unittest.TestCase):
+    def test_cargo_compaction_workloads_follow_nextest_isolation(self):
+        repo = pathlib.Path(__file__).resolve().parents[1]
+        config = (repo / ".config/nextest.toml").read_text()
+        group = config.split("binary(compaction_test) & (", 1)[1].split('"""', 1)[0]
+        exclusive = set(re.findall(r"test\(/\^(\w+)\$/\)", group))
+        self.assertEqual(exclusive, {name.split()[-1] for name in
+                                     (matrix.SHUTDOWN, matrix.RENAME, matrix.WRITERS)})
+        source = (repo / "crates/prkdb/tests/compaction_test.rs").read_text()
+        tests = dict(re.findall(r"^#\[tokio::test.*\]\nasync fn (\w+)\(\) \{\n +([^\n]+)",
+                                source, re.MULTILINE))
+        self.assertEqual(len(tests), source.count("#[tokio::test"))
+        self.assertTrue(exclusive < tests.keys())
+        for name, first_line in tests.items():
+            access = "write" if name in exclusive else "read"
+            self.assertEqual(first_line, f"let _workload = WORKLOADS.{access}().await;", name)
+
     def test_batch_duplicate_guards_match_exact_mutation_pins(self):
         root = pathlib.Path(__file__).resolve().parents[1]
         source = root / "crates/prkdb-core/src/wal/batch.rs"
