@@ -86,3 +86,25 @@ combined crate sources still match e56c4bc. Two independent jobs run once.
 Each job retains its logs for 30 days. This probe makes no performance
 verdict. Keep the original 15-case comparison, its threshold and the
 earlier failure in the qualification record.
+
+### Build writeback diagnostic
+
+Run 52951055689 spent 347.63 ms in required syncs during a 358.43 ms
+shutdown. To investigate overlapping build writes, the compaction job
+uses a fresh private Cargo target. After each build, the Linux Cargo
+runner checks that a temporary file on that filesystem shows dirty
+pages before synchronization and no outstanding writes afterward.
+It scans nonempty regular build outputs once per inode, runs
+`fdatasync` only on outputs with dirty or writeback pages, and scans
+again. Unsupported observations, external hard links, sync errors or
+remaining build writes fail the diagnostic. The runner then replaces
+itself with the original test executable and arguments. No test data
+exists during this preparation for the upcoming suite.
+
+Read `ordinary-build.json` and `chaos-build.json` alongside the test logs.
+Page counts are ordered as cached, dirty and writeback. The latter two
+can overlap. Each scan lists pending files and system-wide memory counters.
+Subtract the monotonic start timestamp from the final scan timestamp
+to obtain preparation time in nanoseconds. Keep the entire 200 ms
+shutdown assertion, including all required syncs. A passing result alone
+cannot establish that build traffic caused the earlier failure.

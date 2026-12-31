@@ -372,7 +372,6 @@ jobs:
           valgrind --version > "$EVIDENCE/valgrind"
       - uses: dtolnay/rust-toolchain@1.100.0
       - name: Record compiler
-        id: checkout_ready
         run: rustc -Vv > "$EVIDENCE/rustc"
       - name: First append controls on both pinned revisions
         if: matrix.check == 'append'
@@ -380,18 +379,32 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest discover -s scripts/append_controls
           python3 -B scripts/append_controls/linux_probe.py "$EVIDENCE" 2>&1 | tee "$EVIDENCE/append.log"
-      - name: Concurrent Cargo compaction
+      - name: Prepare dedicated Cargo output and writeback observer
+        id: build_sync
         if: matrix.check == 'compaction'
         run: |
           set -euo pipefail
-          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
-          cargo test --locked -p prkdb --test compaction_test -- --nocapture 2>&1 | tee "$EVIDENCE/ordinary.log"
-      - name: Chaos compaction with four test threads
-        if: matrix.check == 'compaction' && !cancelled() && steps.checkout_ready.outcome == 'success'
+          test "$(uname -m)" = x86_64
+          mkdir -m 700 "$RUNNER_TEMP/compaction-build"
+          cc -Wall -Werror -fPIC -shared scripts/append_controls/pages.c -o "$RUNNER_TEMP/pages.so"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/compaction-build" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=python3 $GITHUB_WORKSPACE/scripts/append_controls/build_sync.py" >> "$GITHUB_ENV"
+      - name: Concurrent Cargo compaction
+        if: matrix.check == 'compaction'
+        env:
+          BUILD_CASE: ordinary
         run: |
           set -euo pipefail
-          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          cargo test --locked -p prkdb --test compaction_test -- --nocapture 2>&1 | tee "$EVIDENCE/ordinary.log"
+          test -s "$EVIDENCE/ordinary-build.json"
+      - name: Chaos compaction with four test threads
+        if: matrix.check == 'compaction' && !cancelled() && steps.build_sync.outcome == 'success'
+        env:
+          BUILD_CASE: chaos
+        run: |
+          set -euo pipefail
           cargo test --locked -p prkdb --features chaos --test compaction_test -- --test-threads=4 --nocapture 2>&1 | tee "$EVIDENCE/chaos.log"
+          test -s "$EVIDENCE/chaos-build.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
