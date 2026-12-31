@@ -68,7 +68,11 @@ def missed_deadline(duration):
     return float(duration[1]) >= (200 if duration[2] == "ms" else 0.2)
 
 
-def timing_only_catches(root):
+CARGO_FAILURE = re.compile(r"test (\S+) \.\.\. FAILED")
+CARGO_NAMES = {name.split()[-1]: name for name in (SHUTDOWN, RENAME, WRITERS)}
+
+
+def timing_only_catches(root, *, cargo=False):
     """Report ambiguous catches without changing cargo-mutants' evidence."""
     report = json.loads((root / "outcomes.json").read_text())
     caught = [o for o in report["outcomes"] if o["summary"] == "CaughtMutant"]
@@ -85,7 +89,11 @@ def timing_only_catches(root):
         with path.open(encoding="utf-8", errors="replace") as log:
             for line in log:
                 line = ANSI.sub("", line).strip()
-                if failure := FAILURE.match(line):
+                if cargo:
+                    # Cargo prints short libtest names, without a nextest binary prefix.
+                    if failure := CARGO_FAILURE.fullmatch(line):
+                        failures.add(CARGO_NAMES.get(failure[1], failure[1]))
+                elif failure := FAILURE.match(line):
                     # Nextest repeats failed tests in the final summary.
                     failures.add(failure[1])
                 if elapsed := DROP_TIME.match(line):
@@ -99,13 +107,24 @@ def timing_only_catches(root):
                 if P99.fullmatch(line):
                     late.add(WRITERS)
         if not failures:
-            raise ValueError(f"No nextest failure found in {path.name}")
-        if len(failures) == 1 and failures <= late:
-            flagged.append((outcome["scenario"]["Mutant"]["name"], failures.pop()))
+            runner = "Cargo" if cargo else "nextest"
+            raise ValueError(f"No {runner} failure found in {path.name}")
+        if (cargo or len(failures) == 1) and failures <= late:
+            flagged.append((outcome["scenario"]["Mutant"]["name"], ", ".join(sorted(failures))))
     return flagged
 
 
+def review_catches(*, cargo):
+    flagged = timing_only_catches(Path("mutants.out"), cargo=cargo)
+    for name, test in flagged:
+        reason = "Shutdown" if test == SHUTDOWN else "Compaction timing"
+        print(f"{reason}-only catch needs review: {name} ({test})", file=sys.stderr)
+    return 1 if flagged else 0
+
+
 def main():
+    if sys.argv[1:] == ["review-cargo"]:
+        return review_catches(cargo=True)
     with tempfile.TemporaryDirectory() as scratch:
         path = Path(scratch) / "pr.diff"
         path.write_bytes(diff(os.environ["BASE_SHA"]))
@@ -123,11 +142,7 @@ def main():
         status = subprocess.call(args + ["--shard", f"{shard}/{total}"])
         if status or not rows:
             return status
-        flagged = timing_only_catches(Path("mutants.out"))
-        for name, test in flagged:
-            reason = "Shutdown" if test == SHUTDOWN else "Compaction timing"
-            print(f"{reason}-only catch needs review: {name} ({test})", file=sys.stderr)
-        return 1 if flagged else 0
+        return review_catches(cargo=False)
 
 
 if __name__ == "__main__":

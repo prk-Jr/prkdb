@@ -112,7 +112,7 @@ class CatchReviewTests(unittest.TestCase):
         self.root = pathlib.Path(tmp.name)
         (self.root / "log").mkdir()
 
-    def review(self, *logs):
+    def review(self, *logs, cargo=False):
         outcomes = [{"summary": "Success", "scenario": "Baseline"},
                     {"summary": "Unviable"}]
         for index, log in enumerate(logs):
@@ -123,7 +123,50 @@ class CatchReviewTests(unittest.TestCase):
         (self.root / "outcomes.json").write_text(json.dumps({
             "caught": len(logs), "outcomes": outcomes,
         }))
-        return [name for name, _ in matrix.timing_only_catches(self.root)]
+        return [name for name, _ in matrix.timing_only_catches(self.root, cargo=cargo)]
+
+    def test_cargo_detects_only_timing_failures(self):
+        def failed(name):
+            return f"test {name.split()[-1]} ... FAILED\n"
+
+        drop = failed(matrix.SHUTDOWN) + self.elapsed
+        rename = (failed(matrix.RENAME) +
+                  "thread 'a_stop_during_the_renames_keeps_the_renamed_prefix' (22) "
+                  "panicked at crates/prkdb/tests/compaction_test.rs:1155:9:\n201ms\n")
+        writers = (failed(matrix.WRITERS) +
+                   "Durable: p99 put latency went from 2.293801ms to 100.019387ms while compacting\n")
+        self.assertEqual(self.review(drop, rename, writers, drop + rename,
+                                     drop + failed("other"), drop.replace("236.326786", "199"),
+                                     rename.replace("201ms", "wrong prefix"),
+                                     failed("unrelated") + self.elapsed, cargo=True),
+                         ["case 0", "case 1", "case 2", "case 3"])
+
+    def test_cargo_rejects_unrecognized_output(self):
+        with self.assertRaises(ValueError):
+            self.review(self.failed + self.elapsed, cargo=True)
+        with self.assertRaises(ValueError):
+            self.review("test result: FAILED. 1 failed\n", cargo=True)
+        with self.assertRaises(ValueError):
+            self.review("test foo ... FAILED\n")
+
+    def test_manual_job_reviews_success_before_always_uploading(self):
+        path = pathlib.Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+        job = yaml.load(path.read_text(), Loader=yaml.BaseLoader)["jobs"]["mutants"]
+        steps = job["steps"]
+        run = next(i for i, s in enumerate(steps) if "cargo mutants --no-shuffle" in s.get("run", ""))
+        self.assertEqual(steps[run + 1]["run"], "python3 scripts/mutation_matrix.py review-cargo")
+        self.assertEqual(steps[run + 2]["if"], "always()")
+        self.assertEqual(steps[run + 2]["with"]["path"], "mutants.out/")
+        self.assertEqual(job["timeout-minutes"], "90")
+        self.assertEqual(job["strategy"]["max-parallel"], "4")
+
+    def test_review_cargo_fails_on_ambiguous_catch(self):
+        with patch.object(sys, "argv", ["matrix", "review-cargo"]), \
+                patch.object(matrix, "timing_only_catches", return_value=[("case", self.shutdown)]) as audit:
+            self.assertEqual(matrix.main(), 1)
+            audit.assert_called_once_with(pathlib.Path("mutants.out"), cargo=True)
+            audit.return_value = []
+            self.assertEqual(matrix.main(), 0)
 
     def test_repeated_failure_summary_is_one_test(self):
         log = self.failed + self.elapsed + self.failed
