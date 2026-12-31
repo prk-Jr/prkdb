@@ -190,6 +190,8 @@ impl StorageAdapter for SqliteAdapter {
             return Ok(WriteAck::Done);
         }
         let mut tx = self.pool.begin().await.map_err(backend)?;
+        #[cfg(test)]
+        tests::checkpoint(tests::Stage::BatchBegin).await;
         // Deletes first, then puts, as the trait's default orders them.
         for op in &ops {
             if let WriteOp::Delete { key } = op {
@@ -198,6 +200,8 @@ impl StorageAdapter for SqliteAdapter {
                     .execute(&mut *tx)
                     .await
                     .map_err(backend)?;
+                #[cfg(test)]
+                tests::checkpoint(tests::Stage::BatchDelete).await;
             }
         }
         for op in &ops {
@@ -210,6 +214,8 @@ impl StorageAdapter for SqliteAdapter {
                 .execute(&mut *tx)
                 .await
                 .map_err(backend)?;
+                #[cfg(test)]
+                tests::checkpoint(tests::Stage::BatchPut).await;
             }
         }
         tx.commit().await.map_err(backend)?;
@@ -227,10 +233,14 @@ impl StorageAdapter for SqliteAdapter {
         // A delete takes the write lock even if it matches nothing. A plain `BEGIN` for the
         // reason `submit_batch` gives.
         let mut tx = self.pool.begin().await.map_err(unsettled)?;
+        #[cfg(test)]
+        tests::checkpoint(tests::Stage::BarrierBegin).await;
         sqlx::query("DELETE FROM kv WHERE k IS NULL AND k IS NOT NULL")
             .execute(&mut *tx)
             .await
             .map_err(unsettled)?;
+        #[cfg(test)]
+        tests::checkpoint(tests::Stage::BarrierDelete).await;
         tx.rollback().await.map_err(unsettled)
     }
 
@@ -492,10 +502,42 @@ mod tests {
         }
     }
 
-    /// A batch or barrier dropped at any of its await points gives the write lock back.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub(super) enum Stage {
+        BatchBegin,
+        BatchDelete,
+        BatchPut,
+        BarrierBegin,
+        BarrierDelete,
+    }
+
+    tokio::task_local! {
+        static CANCEL: (Stage, std::cell::Cell<bool>);
+    }
+
+    pub(super) async fn checkpoint(stage: Stage) {
+        if CANCEL
+            .try_with(|(target, reached)| {
+                if *target == stage {
+                    reached.set(true);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false)
+        {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// SQLx can finish several statements within one poll. Cancel at each
+    /// transaction boundary even when the worker wins every scheduling race.
     #[tokio::test]
     async fn a_cancelled_batch_never_keeps_the_write_lock() {
         use prkdb_types::storage::WriteOp;
+        use std::task::Poll;
+        use Stage::*;
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}", dir.path().join("kv.db").display());
         let db = SqliteAdapter::connect(&url).await.unwrap();
@@ -510,15 +552,60 @@ mod tests {
                 },
             ])
         };
+        let call = async |barrier: bool| {
+            if barrier {
+                db.barrier().await.unwrap();
+            } else {
+                drop(batch().await.unwrap());
+            }
+        };
+        // Keep this connection checked out so it cannot be the cancelled writer.
+        let mut other = db.pool.acquire().await.unwrap();
+        db.put(b"b", b"original").await.unwrap();
+        for stage in [
+            BatchBegin,
+            BatchDelete,
+            BatchPut,
+            BarrierBegin,
+            BarrierDelete,
+        ] {
+            let barrier = matches!(stage, BarrierBegin | BarrierDelete);
+            CANCEL
+                .scope((stage, false.into()), async {
+                    let mut future = Box::pin(call(barrier));
+                    std::future::poll_fn(|cx| {
+                        use std::future::Future;
+                        assert!(future.as_mut().poll(cx).is_pending(), "missed {stage:?}");
+                        if CANCEL.with(|(_, reached)| reached.get()) {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    drop(future);
+                })
+                .await;
+            sqlx::query("INSERT OR REPLACE INTO kv(k,v) VALUES (x'63', x'31')")
+                .execute(&mut *other)
+                .await
+                .unwrap_or_else(|e| panic!("lock retained after {stage:?}: {e}"));
+            db.barrier().await.unwrap();
+            assert_eq!(db.get(b"a").await.unwrap(), None, "{stage:?}");
+            assert_eq!(
+                db.get(b"b").await.unwrap(),
+                Some(b"original".to_vec()),
+                "{stage:?}"
+            );
+        }
+
+        // Also exercise naturally pending SQLx operations, including inside
+        // begin/commit/rollback. A ready poll can skip any number of awaits.
         for barrier in [false, true] {
             let mut stop_at = 0;
             loop {
-                let mut call: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
-                    if barrier {
-                        Box::pin(async { db.barrier().await.unwrap() })
-                    } else {
-                        Box::pin(async { drop(batch().await.unwrap()) })
-                    };
+                use std::future::Future;
+                let mut call = Box::pin(call(barrier));
                 let mut suspended = 0;
                 let done = std::future::poll_fn(|cx| match call.as_mut().poll(cx) {
                     std::task::Poll::Ready(()) => std::task::Poll::Ready(true),
@@ -540,7 +627,6 @@ mod tests {
                 }
                 stop_at += 1;
             }
-            assert!(stop_at > 1, "never suspended");
         }
     }
 
