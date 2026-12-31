@@ -142,6 +142,8 @@ def main():
             raise ValueError("Expected plan or run")
         shard, total = int(os.environ["SHARD"]), int(os.environ["TOTAL"])
         verify(rows, os.environ["DIGEST"], shard, total)
+        if rows and os.environ.get("MUTATION_BUILD_SYNC") == "1":
+            args = [sys.executable, "scripts/append_controls/mutation_sync.py", "launch", *args]
         status = subprocess.call(args + ["--shard", f"{shard}/{total}"])
         if status or not rows:
             return status

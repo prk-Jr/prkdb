@@ -271,3 +271,25 @@ class CatchReviewTests(unittest.TestCase):
             execute.return_value = 4
             self.assertEqual(matrix.main(), 4)
             self.assertEqual(audit.call_count, 2)
+
+
+class SyncContract(unittest.TestCase):
+    def test_both_workflows_and_unchanged_inventory(self):
+        workflow = pathlib.Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+        jobs = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)["jobs"]
+        manual = next(step for step in jobs["mutants"]["steps"]
+                      if "cargo mutants --no-shuffle" in step.get("run", ""))
+        self.assertIn("mutation_sync.py launch cargo mutants --no-shuffle --timeout 600", manual["run"])
+        pr = next(step for step in jobs["mutants-diff"]["steps"]
+                  if "scripts/mutation_matrix.py run" in step.get("run", ""))
+        self.assertEqual(pr["env"]["MUTATION_BUILD_SYNC"], "1")
+        env = dict(SHARD="0", TOTAL="1", BASE_SHA="a"*40,
+                   DIGEST=matrix.plan(["a"])["digest"][0], MUTATION_BUILD_SYNC="1")
+        with patch.dict(os.environ, env), patch.object(sys, "argv", ["matrix", "run"]), \
+                patch.object(matrix, "diff", return_value=b"diff"), \
+                patch.object(matrix.subprocess, "check_output", return_value="a\n") as listing, \
+                patch.object(matrix.subprocess, "call", return_value=7) as execute:
+            self.assertEqual(matrix.main(), 7)
+            cmd = execute.call_args.args[0]
+            self.assertEqual(cmd[:3], [sys.executable, "scripts/append_controls/mutation_sync.py", "launch"])
+            self.assertEqual(cmd[3:], listing.call_args.args[0][:-1] + ["--shard", "0/1"])
