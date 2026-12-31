@@ -29,6 +29,13 @@ class MatrixTests(unittest.TestCase):
             access = "write" if name in exclusive else "read"
             self.assertEqual(first_line, f"let _workload = WORKLOADS.{access}().await;", name)
 
+        helper = (repo / "crates/prkdb/tests/helpers/close_trace.rs").read_text()
+        sync = source + helper
+        guards = re.findall(r"#\[test\]\n *fn \w+\(\) \{\n +([^\n]+)", sync)
+        self.assertEqual(len(guards), sync.count("#[test]"))
+        for first_line in guards:
+            self.assertEqual(first_line, "let _workload = crate::WORKLOADS.blocking_read();")
+
     def test_batch_duplicate_guards_match_exact_mutation_pins(self):
         root = pathlib.Path(__file__).resolve().parents[1]
         source = root / "crates/prkdb-core/src/wal/batch.rs"

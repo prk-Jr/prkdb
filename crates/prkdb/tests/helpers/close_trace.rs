@@ -74,6 +74,7 @@ pub fn kernel_io() -> String {
 
 #[test]
 fn kernel_io_names_every_source_whether_or_not_it_can_be_read() {
+    let _workload = crate::WORKLOADS.blocking_read();
     let state = kernel_io();
     for source in ["meminfo", "pressure/io", "pressure/cpu", "diskstats"] {
         assert!(state.contains(&format!("/proc/{source}: ")), "{state}");
@@ -487,6 +488,7 @@ mod timeline {
 
     #[test]
     fn shutdown_trace_checks_causal_edges_without_requiring_a_send_return_first() {
+        let _workload = crate::WORKLOADS.blocking_read();
         let caller = std::thread::current().id();
         let writer = std::thread::spawn(|| std::thread::current().id())
             .join()
@@ -566,6 +568,7 @@ mod timeline {
 
 #[test]
 fn final_file_and_lock_drops_are_diagnostics_only() {
+    let _workload = crate::WORKLOADS.blocking_read();
     let dir = tempfile::tempdir().unwrap();
     let trace = CloseTrace::default();
     let lock_path = dir.path().join("LOCK");

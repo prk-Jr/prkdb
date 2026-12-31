@@ -810,6 +810,7 @@ mod close_trace;
 /// from the start to the return, and nothing else.
 #[test]
 fn time_outside_syncs_excludes_only_syncs_and_counts_overlaps_once() {
+    let _workload = crate::WORKLOADS.blocking_read();
     let ms = std::time::Duration::from_millis;
     let origin = std::time::Instant::now();
     let trace = close_trace::CloseTrace::default();
