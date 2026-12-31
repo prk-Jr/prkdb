@@ -11,7 +11,7 @@ class LinuxProbe(unittest.TestCase):
         self.assertEqual(driver.count("stop_instrumentation();"), 1)
         self.assertIn("let reopened = open_stream", driver)
 
-    def test_only_three_reconciled_threads(self):
+    def test_require_three_reconciled_threads(self):
         def thread(i):
             return f"pid: 75\ncmd:  /bin/bench shared cold\nthread: {i}\nevents: Ir\ntotals: {i}\n"
         rows = list(map(thread, [1, 2, 3]))
@@ -31,6 +31,28 @@ class LinuxProbe(unittest.TestCase):
         for bad in ("", log + log, log.replace("6", "7")):
             with self.assertRaises(ValueError):
                 parse(rows, bad)
+
+    def test_retain_only_empty_extra_terminal_profiles(self):
+        def row(thread, total):
+            return (f"pid: 22708\ncmd:  /bench shared cold\nthread: {thread}\n"
+                    f"desc: Trigger: Program termination\nevents: Ir\nsummary: 0\n\ntotals: {total}\n")
+
+        rows = [row(1, 47620), row(2, 3556), row(3, 271099)]
+        extra = row(4, 0)
+
+        def parse(files, total=322275):
+            return probe.reconcile(files, f"==22708== Collected : {total}\n", "/bench shared cold")
+
+        self.assertEqual(parse([extra] + rows), [47620, 3556, 271099, 0])
+        with self.assertRaises(ValueError):
+            parse(rows + [row(4, 1)], 322276)
+        for bad in (rows[:2] + [extra], rows + [row(5, 0)], rows + [extra, extra],
+                    rows + [extra.replace("termination", "start")],
+                    rows + [extra.replace("summary: 0", "summary: 1")],
+                    rows + [extra.replace("summary:", "0 7\nsummary:")],
+                    rows + [extra.replace("totals:", "0 7\ntotals:")]):
+            with self.assertRaises(ValueError):
+                parse(bad)
 
     def test_diagnostic_is_not_a_gate(self):
         text = (check.REPO / ".github/workflows/remediation-gate.yml").read_text()

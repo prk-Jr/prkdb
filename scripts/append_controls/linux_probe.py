@@ -36,14 +36,23 @@ def reconcile(files, stderr, command):
         thread = int(field("thread"))
         if thread in threads:
             raise ValueError("duplicate thread")
+        # Callgrind can report additional threads at process exit after the
+        # instrumented interval. Keep their IDs and reject any attributed work.
+        if thread > 3:
+            if (field("desc: Trigger") != "Program termination"
+                    or field("totals") != "0" or field("summary") != "0"
+                    or re.search(r"^\s*[*+0-9-]", text, re.M)
+                    or not re.fullmatch(r"0\s+totals: 0\s*", text.partition("summary: ")[2])):
+                raise ValueError("unexpected additional thread activity")
         threads[thread] = int(field("totals"))
     pid, = pids
-    if set(threads) != {1, 2, 3} or threads[1] <= 0 or threads[2] < 0 or threads[3] <= 0:
+    if (len(threads) < 3 or sorted(threads) != list(range(1, len(threads) + 1))
+            or threads[1] <= 0 or threads[2] < 0 or threads[3] <= 0):
         raise ValueError("missing or invalid caller, opener or writer")
     if re.findall(r"^==(\d+)== Collected\s+:\s+([\d,]+)$", stderr, re.M) != [
             (str(pid), str(sum(threads.values())))]:
         raise ValueError("process and thread totals disagree")
-    return [threads[i] for i in (1, 2, 3)]
+    return [threads[i] for i in sorted(threads)]
 
 
 def profile(revision, tree, evidence):

@@ -74,7 +74,10 @@ combined crate sources still match e56c4bc. Two independent jobs run once.
 * The append job builds disposable archives of 1baf1cb and 9f29d68 with
   the pinned driver. Only the first append is instrumented. Callgrind
   records each thread separately. The parser checks the command, process,
-  three thread IDs and instruction totals against the tool's process total.
+  three required thread IDs and instruction totals against the tool's process total.
+  Run 52951055689 also emitted an empty fourth profile. Keep extra consecutive
+  thread IDs only for terminal profiles with a zero summary, zero total and
+  no intervening cost records. Any additional work stops the diagnostic.
   Each process also checks the original 100 records after reopen.
 * The compaction job runs the ordinary Cargo integration binary, then the
   chaos variant with four test threads. Both keep the original deadlines.
