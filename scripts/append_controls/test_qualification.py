@@ -14,13 +14,12 @@ class Qualification(unittest.TestCase):
         job = workflow.split("  probe-matched-controls:\n")[1].split("  probe-append-controls:\n")[0]
         for item in ("inputs.probe == 'matched-controls'", "github.sha == needs.resolve.outputs.sha",
                      "inputs.ref == github.sha", "inputs.phase == '2'", "fail-fast: false",
-                     "timeout-minutes: ${{ matrix.minutes }}", "if: always()", "retention-days: 30",
+                     "timeout-minutes: ${{ matrix.check == 'manual' && 90 || matrix.check == 'nextest' && 45 || 60 }}", "if: always()", "retention-days: 30",
                      "scripts/paired_iai.py", "scripts/perf_gate_deltas.py floors",
                      "cargo bench --locked", "--separate-threads=yes", "set -euo pipefail"):
             self.assertIn(item, job)
         self.assertNotIn("continue-on-error", job)
-        for mode, minutes in (("append", 60), ("read", 60), ("manual", 90), ("nextest", 45)):
-            self.assertEqual(job.count(f"check: {mode}, minutes: {minutes}"), 1)
+        self.assertIn("""|| '["append","read","manual","nextest"]'""", job)
 
     def test_manual_command_matches_ci(self):
         text = (check.REPO / ".github/workflows/ci.yml").read_text()

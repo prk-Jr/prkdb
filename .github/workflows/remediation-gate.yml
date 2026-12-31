@@ -26,7 +26,7 @@ on:
         required: false
         default: none
         type: choice
-        options: [none, wal-bench, iai, append-controls, matched-controls, stream-read-profile, stream-read-symbols]
+        options: [none, wal-bench, iai, append-controls, matched-controls, matched-mutations, stream-read-profile, stream-read-symbols]
       base_ref:
         description: "Optional baseline for wal-bench or iai. Paired iai requires two full commit SHAs."
         required: false
@@ -328,18 +328,14 @@ jobs:
   probe-matched-controls:
     name: Matched Linux diagnostic — ${{ matrix.check }}
     needs: resolve
-    if: ${{ inputs.probe == 'matched-controls' }}
+    if: ${{ inputs.probe == 'matched-controls' || inputs.probe == 'matched-mutations' }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ matrix.minutes }}
+    timeout-minutes: ${{ matrix.check == 'manual' && 90 || matrix.check == 'nextest' && 45 || 60 }}
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        include:
-          - {check: append, minutes: 60}
-          - {check: read, minutes: 60}
-          - {check: manual, minutes: 90}
-          - {check: nextest, minutes: 45}
+        check: ${{ fromJSON(inputs.probe == 'matched-mutations' && '["manual","nextest"]' || '["append","read","manual","nextest"]') }}
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: never

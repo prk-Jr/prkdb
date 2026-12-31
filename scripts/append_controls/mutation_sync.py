@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 import build_sync
 
@@ -67,12 +68,14 @@ def launch(args):
     base = Path(tempfile.mkdtemp(dir=os.environ["RUNNER_TEMP"])).resolve()
     subprocess.run(["cc", "-Wall", "-Werror", "-fPIC", "-shared", str(PROXY.with_name("pages.c")),
                     "-o", str(base / "pages.so")], check=True)
-    cargo = subprocess.check_output(["rustup", "which", "cargo"], text=True).strip()
+    pin = tomllib.loads((PROXY.parents[2] / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+    cargo = subprocess.check_output(["rustup", "which", "--toolchain", pin, "cargo"], text=True).strip()
     env = dict(os.environ, CARGO=str(PROXY), REAL_MUTATION_CARGO=cargo,
                MUTATION_BUILD=str(base), CARGO_TARGET_DIR=str(base / "target"),
                CARGO_INCREMENTAL="0")
-    # Direct invocation preserves CARGO, which the Cargo dispatcher would replace.
-    status = subprocess.call(["cargo-mutants", *args[1:]], env=env)
+    # Keep Cargo's rustup environment for compiler subprocesses. Dispatch the
+    # plugin via rustup because Cargo itself would overwrite the proxy path.
+    status = subprocess.call(["rustup", "run", pin, "cargo-mutants", *args[1:]], env=env)
     output = Path("mutants.out")
     evidence = output / "build-sync"
     if output.is_dir():

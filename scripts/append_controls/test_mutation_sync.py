@@ -1,3 +1,4 @@
+from contextlib import chdir
 import json
 from pathlib import Path
 import tempfile
@@ -43,3 +44,24 @@ class MutationSync(unittest.TestCase):
             phase["argv"][0] = "cargo"
             with self.assertRaises(ValueError):
                 sync.audit(report, [ok, ok])
+
+    def test_launch_keeps_rustup_selection_and_cargo_proxy(self):
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp), patch.dict(sync.os.environ, {"RUNNER_TEMP": tmp}), \
+                patch.object(sync.subprocess, "run"), \
+                patch.object(sync.subprocess, "check_output", return_value="/toolchain/bin/cargo\n") as which, \
+                patch.object(sync.subprocess, "call", return_value=4) as run:
+            for tool in ("cargo", "nextest"):
+                args = ["cargo", "mutants", "--test-tool", tool, "--no-shuffle"]
+                self.assertEqual(sync.launch(args), 4)
+                self.assertEqual(run.call_args.args[0],
+                                 ["rustup", "run", "1.100.0", "cargo-mutants", *args[1:]])
+                which.assert_called_with(["rustup", "which", "--toolchain", "1.100.0", "cargo"], text=True)
+                env = run.call_args.kwargs["env"]
+                self.assertEqual(env["CARGO"], str(sync.PROXY))
+                self.assertEqual(env["REAL_MUTATION_CARGO"], "/toolchain/bin/cargo")
+
+    def test_mutation_only_dispatch_never_runs_comparisons(self):
+        path = sync.PROXY.parents[2] / ".github/workflows/remediation-gate.yml"
+        job = path.read_text().split("  probe-matched-controls:\n")[1].split("  probe-append-controls:\n")[0]
+        self.assertIn("inputs.probe == 'matched-mutations'", job)
+        self.assertIn("""inputs.probe == 'matched-mutations' && '["manual","nextest"]'""", job)
