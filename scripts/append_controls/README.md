@@ -1,0 +1,85 @@
+# First stream append controls
+
+[Linux 52900711387](https://github.com/prk-Jr/prkdb/actions/runs/52900711387)
+reported 316,700 instructions on 1baf1cb and 333,689 on 9f29d68 for
+`bench_stream_append_100`. The 5.3644% increase exceeds the 5% limit.
+Keep that failure. The official benchmark measures the whole process.
+
+## What varied
+
+The earlier [comparison](https://github.com/prk-Jr/prkdb/actions/runs/52745551159)
+used the same baseline revision. Callgrind totals for each measured thread
+sum to the recorded counts in both runs.
+
+| Run and source | Caller | Tokio blocking worker | WAL writer | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Earlier 1baf1cb | 45,524 | 0 | 284,331 | 329,855 |
+| Earlier 60313ca | 46,043 | 3,279 | 284,322 | 333,644 |
+| Current 1baf1cb | 45,730 | 0 | 270,970 | 316,700 |
+| Current 9f29d68 | 46,031 | 3,373 | 284,285 | 333,689 |
+
+The current candidate's second thread includes completion of
+`StreamLog::open_with_vfs`. The baseline writer's allocator initialization
+also differs between runs. For example, the current baseline records no
+instructions directly in `_mi_theap_init` on the writer. The current
+candidate records 1,089. Thread totals alone cannot establish causality.
+Do not subtract those costs from the gate or substitute an earlier run.
+
+## Untimed checks
+
+From the repository root with both commits available locally, run
+
+```sh
+python3 -B scripts/append_controls/test_check.py
+python3 -B scripts/append_controls/check.py
+```
+
+The script extracts each revision into a fresh temporary directory. It
+checks the hashes of the original benchmark and shared stream configuration,
+copies the exact record generator and stream open helper, and replaces
+only the disposable storage bench driver. Cargo builds the driver in the
+development profile. Each cell runs in a new process with a new directory.
+
+| Control | Operation before the first append |
+| --- | --- |
+| shared | Open on the same current-thread runtime as the append. |
+| joined | Open on a separate current-thread runtime, drop it and require a worker stop notification. |
+| cold | Send no request to the writer after open. |
+| sync | Wait for a sync request on the empty stream and verify its position. |
+
+The empty sync forces a round trip to the writer. It does not establish
+allocator readiness or prove that the writer is parked. The joined control
+also changes runtime lifetime. Neither control is a replacement benchmark.
+All cells must append the first 100 keyed 1 KiB records in a single call,
+sync, reopen, and preserve every offset, key, value, header and watermark.
+The driver collects no timing or instruction data. A change to a benchmark
+or a hosted comparison needs separate review.
+
+## Untimed result
+
+On macOS both pinned revisions passed all four cells with identical driver
+SHA-256 `d1417671a20753af1d5649dc9743ecd94ad0ff6ddbbef50b655bace74e6c299e`.
+Each produced 100 records with 102,400 value bytes. The first fixture
+incorrectly expected the resume cursor to equal the high watermark.
+The validated driver checks the resume position immediately after the
+last record and checks the next frame boundary separately. Resuming at
+the cursor must yield no duplicate record.
+
+## Targeted Linux diagnostic
+
+The Phase 2 `append-controls` probe accepts the full workflow commit as
+`ref` and requires an empty `base_ref`. The workflow verifies that the
+combined crate sources still match e56c4bc. Two independent jobs run once.
+
+* The append job builds disposable archives of 1baf1cb and 9f29d68 with
+  the pinned driver. Only the first append is instrumented. Callgrind
+  records each thread separately. The parser checks the command, process,
+  three thread IDs and instruction totals against the tool's process total.
+  Each process also checks the original 100 records after reopen.
+* The compaction job runs the ordinary Cargo integration binary, then the
+  chaos variant with four test threads. Both keep the original deadlines.
+  A failure in the first test step remains visible even if the second passes.
+
+Each job retains its logs for 30 days. This probe makes no performance
+verdict. Keep the original 15-case comparison, its threshold and the
+earlier failure in the qualification record.

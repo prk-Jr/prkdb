@@ -26,7 +26,7 @@ on:
         required: false
         default: none
         type: choice
-        options: [none, wal-bench, iai, stream-read-profile, stream-read-symbols]
+        options: [none, wal-bench, iai, append-controls, stream-read-profile, stream-read-symbols]
       base_ref:
         description: "Optional baseline for wal-bench or iai. Paired iai requires two full commit SHAs."
         required: false
@@ -324,6 +324,81 @@ jobs:
           # status. Runs even when the Fast rule failed, so both verdicts are visible.
           { echo; echo "## Compaction tail rule"; } >> "$GITHUB_STEP_SUMMARY"
           python3 scripts/wal_fast_rule.py --reps 3 --compaction-tail --head head.md | tee -a "$GITHUB_STEP_SUMMARY"
+
+  probe-append-controls:
+    name: Targeted Linux checks — ${{ matrix.check }}
+    needs: resolve
+    if: ${{ inputs.probe == 'append-controls' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [append, compaction]
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Require the dispatcher and test revision to match
+        env:
+          VALID: ${{ inputs.phase == '2' && github.sha == needs.resolve.outputs.sha && inputs.ref == github.sha && inputs.base_ref == '' }}
+        run: |
+          set -euo pipefail
+          test "$VALID" = true
+          echo "EVIDENCE=$RUNNER_TEMP/targeted" >> "$GITHUB_ENV"
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check pinned sources
+        run: |
+          set -euo pipefail
+          mkdir "$EVIDENCE"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor e56c4bc8e0f825fcc31d08bcad9ba356c40b09b4 HEAD
+          git diff --exit-code e56c4bc8e0f825fcc31d08bcad9ba356c40b09b4 HEAD -- crates Cargo.toml Cargo.lock rust-toolchain.toml
+          git rev-parse HEAD > "$EVIDENCE/revision"
+          uname -a > "$EVIDENCE/platform"
+      - name: Install Protoc and Valgrind
+        run: |
+          set -euo pipefail
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y protobuf-compiler valgrind
+          valgrind --version > "$EVIDENCE/valgrind"
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - name: Record compiler
+        id: checkout_ready
+        run: rustc -Vv > "$EVIDENCE/rustc"
+      - name: First append controls on both pinned revisions
+        if: matrix.check == 'append'
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s scripts/append_controls
+          python3 -B scripts/append_controls/linux_probe.py "$EVIDENCE" 2>&1 | tee "$EVIDENCE/append.log"
+      - name: Concurrent Cargo compaction
+        if: matrix.check == 'compaction'
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          cargo test --locked -p prkdb --test compaction_test -- --nocapture 2>&1 | tee "$EVIDENCE/ordinary.log"
+      - name: Chaos compaction with four test threads
+        if: matrix.check == 'compaction' && !cancelled() && steps.checkout_ready.outcome == 'success'
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          cargo test --locked -p prkdb --features chaos --test compaction_test -- --test-threads=4 --nocapture 2>&1 | tee "$EVIDENCE/chaos.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: targeted-${{ matrix.check }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/targeted/
+          retention-days: 30
+          if-no-files-found: error
 
   probe-iai:
     name: Probe — instruction counts (Linux)
