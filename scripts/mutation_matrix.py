@@ -59,7 +59,10 @@ FAILURE = re.compile(r"^\s*FAIL\s+\[[^]]+\]\s+(?:\([^)]*\)\s+)?(.+)$")
 DROP_TIME = re.compile(r"^\s*drop during a background run returned in (\d+(?:\.\d+)?)(ms|s),")
 RENAME = "prkdb::compaction_test a_stop_during_the_renames_keeps_the_renamed_prefix"
 WRITERS = "prkdb::compaction_test compaction_does_not_stall_writers"
-PANIC = re.compile(r"panicked at (?:.*/)?compaction_test\.rs:\d+:\d+:$")
+RENAME_PANIC = re.compile(
+    rf"thread '{re.escape(RENAME.split()[-1])}' (?:\(\d+\) )?"
+    r"panicked at (?:.*/)?compaction_test\.rs:\d+:\d+:$"
+)
 DURATION = re.compile(r"(\d+(?:\.\d+)?)(ms|s)")
 P99 = re.compile(r"(?:Durable|Fast): p99 put latency went from \S+ to \S+ while compacting")
 
@@ -85,7 +88,7 @@ def timing_only_catches(root, *, cargo=False):
             raise ValueError("Unexpected mutation log path")
         failures = set()
         late = set()
-        after_panic = False
+        after_rename_panic = False
         with path.open(encoding="utf-8", errors="replace") as log:
             for line in log:
                 line = ANSI.sub("", line).strip()
@@ -100,10 +103,10 @@ def timing_only_catches(root, *, cargo=False):
                     if missed_deadline(elapsed):
                         late.add(SHUTDOWN)
                 # The rename test also prints a trace before checking correctness.
-                # Only the deadline assertion panics with a bare duration.
-                if after_panic and (elapsed := DURATION.fullmatch(line)) and missed_deadline(elapsed):
+                # Shutdown also panics with a bare duration. Bind it to the named test.
+                if after_rename_panic and (elapsed := DURATION.fullmatch(line)) and missed_deadline(elapsed):
                     late.add(RENAME)
-                after_panic = bool(PANIC.search(line))
+                after_rename_panic = bool(RENAME_PANIC.search(line))
                 if P99.fullmatch(line):
                     late.add(WRITERS)
         if not failures:

@@ -141,6 +141,17 @@ class CatchReviewTests(unittest.TestCase):
                                      failed("unrelated") + self.elapsed, cargo=True),
                          ["case 0", "case 1", "case 2", "case 3"])
 
+    def test_cargo_shutdown_panic_cannot_explain_a_wrong_renamed_prefix(self):
+        shutdown = matrix.SHUTDOWN.split()[-1]
+        rename = matrix.RENAME.split()[-1]
+        failures = f"test {shutdown} ... FAILED\ntest {rename} ... FAILED\n"
+        panic = "panicked at crates/prkdb/tests/compaction_test.rs:892:5:\n"
+        drop = self.elapsed + f"thread '{shutdown}' (53225) " + panic + "236.326786ms\n"
+        prefix = f"thread '{rename}' (53226) " + panic + "wrong prefix\n"
+        self.assertEqual(self.review(failures + drop + prefix, failures + prefix + drop,
+                                     failures + drop + prefix.replace("wrong prefix", "201ms"),
+                                     cargo=True), ["case 2"])
+
     def test_cargo_rejects_unrecognized_output(self):
         with self.assertRaises(ValueError):
             self.review(self.failed + self.elapsed, cargo=True)
