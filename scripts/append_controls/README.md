@@ -108,3 +108,18 @@ Subtract the monotonic start timestamp from the final scan timestamp
 to obtain preparation time in nanoseconds. Keep the entire 200 ms
 shutdown assertion, including all required syncs. A passing result alone
 cannot establish that build traffic caused the earlier failure.
+
+### Matched benchmark setup
+
+Run `python3 -B scripts/append_controls/matched.py` for untimed checks.
+It prepares disposable archives of 1baf1cb and 9f29d68, verifies both
+input hashes and the generated source hashes, and checks each variant
+independently. The append variant opens the stream on a separate runtime
+and requires its blocking worker to stop before returning the fixture.
+The first append still uses a cold writer. The read variant reproduces
+04037ab and caps the blocking pool at one thread for this fixture only.
+
+Each variant compiles the complete benchmark and exercises its setup,
+including an append, reopen, record comparison and read. The original
+benchmark stays in place. A future instruction comparison must use the
+same variant on both sides, keep all 15 cases and retain the 5% gate.
