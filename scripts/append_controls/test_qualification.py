@@ -46,7 +46,7 @@ class Qualification(unittest.TestCase):
                 q.verify(names, bad)
 
     def test_only_exact_sources(self):
-        bench = (check.REPO / check.BENCH).read_bytes()
+        bench = q.matched.original_source()
         support = (check.REPO / check.SUPPORT).read_bytes()
         for mode in ("append", "read"):
             self.assertEqual(q.harness(mode, [(bench, support)] * 2), q.matched.generate(bench, support, mode))

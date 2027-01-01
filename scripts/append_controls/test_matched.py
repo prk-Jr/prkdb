@@ -7,7 +7,7 @@ import matched
 
 class MatchedSetup(unittest.TestCase):
     def setUp(self):
-        self.source = (check.REPO / check.BENCH).read_bytes()
+        self.source = matched.original_source()
         self.support = (check.REPO / check.SUPPORT).read_bytes()
 
     def test_append_only_changes_setup(self):
@@ -37,3 +37,14 @@ class MatchedSetup(unittest.TestCase):
         with patch.dict(matched.PINS, append="0" * 64):
             with self.assertRaises(ValueError):
                 matched.generate(self.source, self.support, "append")
+
+    def test_official_setup_is_exact_union_of_reviewed_variants(self):
+        official = (check.REPO / check.BENCH).read_bytes()
+        append = matched.generate(self.source, self.support, "append")
+        read = matched.generate(self.source, self.support, "read")
+        boundary = b"// Setup for `bench_stream_read_100`"
+        self.assertEqual(official, append[:append.index(boundary)] + read[read.index(boundary):])
+        self.assertEqual(official.count(b"#[library_benchmark("), self.source.count(b"#[library_benchmark("))
+        self.assertEqual(official.count(b"drop(setup);"), 1)
+        self.assertEqual(official.count(b".max_blocking_threads(1)"), 1)
+        self.assertEqual(check.generate(official, self.support), check.generate(self.source, self.support))

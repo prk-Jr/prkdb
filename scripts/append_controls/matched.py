@@ -37,6 +37,21 @@ fn setup_stream_read() -> (Runtime, TempDir, StreamLog) {
 '''
 
 
+def original_source():
+    """Recover the pinned control input without requiring pre-squash Git history."""
+    current = (check.REPO / check.BENCH).read_bytes()
+    if hashlib.sha256(current).hexdigest() != check.STREAM_SETUP_HASH:
+        raise ValueError("unexpected combined stream setup")
+    original = current.replace(APPEND.encode(), b"    let log = open_stream(&rt, dir.path());\n")
+    original = original.replace(
+        READ.encode(),
+        b"fn setup_stream_read() -> (Runtime, TempDir, StreamLog) {\n    let rt = current_thread_runtime();\n",
+    )
+    if hashlib.sha256(original).hexdigest() != check.ORIGINAL_HASH:
+        raise ValueError("unexpected original benchmark")
+    return original
+
+
 def generate(source, support, mode):
     check.generate(source, support)  # Require both official source hashes.
     text = source.decode()

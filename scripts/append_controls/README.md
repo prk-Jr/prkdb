@@ -121,8 +121,8 @@ The first append still uses a cold writer. The read variant reproduces
 
 Each variant compiles the complete benchmark and exercises its setup,
 including an append, reopen, record comparison and read. The original
-benchmark stays in place. A future instruction comparison must use the
-same variant on both sides, keep all 15 cases and retain the 5% gate.
+diagnostic revisions stay pinned. For qualification, use the same
+benchmark source on both sides, all 15 cases and the 5% gate.
 
 ### Matched Linux diagnostic
 
@@ -144,3 +144,20 @@ runners keep their own time limits and timing-only catch reviews. Logs
 and build synchronization records remain available for 30 days.
 These results cannot certify the full mutation inventory or replace
 the earlier failed performance gate.
+
+
+### Combined benchmark
+
+The tracked harness combines the independently checked append and read
+setups from [run 53000962213](https://github.com/prk-Jr/prkdb/actions/runs/53000962213).
+The append control recorded zero opener instructions on both revisions.
+Only the stream setup functions change. The measured bodies, records,
+first unsynced append, floors and historical six-case overlay stay fixed.
+
+For the paired iai comparison, use the matching baseline commit 8dfe19f
+based on 1baf1cb. The benchmark and its hash allowlist are the only
+changes on that baseline. The ordinary paired workflow requires identical
+benchmark files. Retain the original +5.3644% failure until the combined
+comparison passes. The earlier diagnostic workflows validate the entire
+crate tree against e56c4bc, so use their original pinned commits when
+inspecting those experiments.
