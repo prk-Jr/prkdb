@@ -782,3 +782,60 @@ where
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn only_indexable_default_namespace_writes_need_index_admission() {
+        // Record name lookups after resolution. Admission needs the persisted
+        // name, but ordinary bincode and namespaced writes already have an ID.
+        static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Debug, Clone, Serialize, serde::Deserialize)]
+        struct Record(u64);
+        impl Collection for Record {
+            type Id = u64;
+
+            fn id(&self) -> &Self::Id {
+                &self.0
+            }
+
+            fn persisted_name() -> std::borrow::Cow<'static, str> {
+                LOOKUPS.fetch_add(1, Ordering::Relaxed);
+                "record".into()
+            }
+        }
+
+        for namespace in ["", "other"] {
+            let db = PrkDb::builder()
+                .with_storage(crate::storage::InMemoryAdapter::new())
+                .with_namespace(namespace)
+                .build()
+                .unwrap();
+            let handle = CollectionHandle::<Record>::new(db);
+            for indexable in [false, true] {
+                let coll = Resolved {
+                    id: CollectionId(1),
+                    indexable,
+                };
+                let mut written = false;
+                LOOKUPS.store(0, Ordering::Relaxed);
+                handle
+                    .unless_indexed(coll, 1, async {
+                        written = true;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                assert!(written);
+                assert_eq!(
+                    LOOKUPS.load(Ordering::Relaxed) > 0,
+                    indexable && namespace.is_empty(),
+                    "namespace={namespace:?}, indexable={indexable}"
+                );
+            }
+        }
+    }
+}
