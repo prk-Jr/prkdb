@@ -1352,6 +1352,12 @@ mod tests {
             barriers: barriers.clone(),
         });
         let cat = Arc::new(Catalog::new(log.clone(), vec![]));
+        // The queued write below requires ID 1. If every ID looks occupied,
+        // the fallback search can scan the entire u32 range before queuing it.
+        assert!(
+            !cat.has_stored_keys(CollectionId(1)).await.unwrap(),
+            "first collection ID must be free"
+        );
         let allocate = || {
             let cat = cat.clone();
             tokio::spawn(async move { cat.id_for_name("members").await })
