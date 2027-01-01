@@ -215,6 +215,16 @@ class CatchReviewTests(unittest.TestCase):
                                      self.failed + self.elapsed.replace("236.326786ms", "199.99ms"),
                                      self.elapsed + other, self.failed), [])
 
+    def test_nextest_reviews_all_timing_failures_together(self):
+        shutdown = self.failed + self.elapsed
+        writers = self.failed.replace(self.shutdown, matrix.WRITERS)
+        latency = "Fast: p99 put latency went from 1ms to 90ms while compacting\n"
+        both = shutdown + writers + latency
+        other = self.failed.replace(self.shutdown, "prkdb::compaction_test wrong_data")
+        self.assertEqual(self.review(both, writers + latency + shutdown,
+                                     both + other, shutdown + writers + "no segments rewritten\n"),
+                         ["case 0", "case 1"])
+
     def test_rename_requires_the_duration_panic_not_just_a_late_trace(self):
         test = "a_stop_during_the_renames_keeps_the_renamed_prefix"
         fail = self.failed.replace(self.shutdown, "prkdb::compaction_test " + test)

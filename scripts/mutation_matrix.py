@@ -112,7 +112,7 @@ def timing_only_catches(root, *, cargo=False):
         if not failures:
             runner = "Cargo" if cargo else "nextest"
             raise ValueError(f"No {runner} failure found in {path.name}")
-        if (cargo or len(failures) == 1) and failures <= late:
+        if failures <= late:
             flagged.append((outcome["scenario"]["Mutant"]["name"], ", ".join(sorted(failures))))
     return flagged
 
