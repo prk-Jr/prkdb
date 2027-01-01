@@ -925,6 +925,20 @@ mod tests {
     use super::*;
     use crate::storage::InMemoryAdapter;
 
+    #[test]
+    fn stored_id_prefix_layout() {
+        for id in [0_u32, 1, 0x0102_0304, u32::MAX] {
+            let prefix = crate::keys::collection_prefix(&[], CollectionId(id));
+            assert_eq!(prefix.len(), 5);
+            assert_eq!(prefix[0], 0);
+            assert_eq!(&prefix[1..], &id.to_be_bytes());
+            assert_eq!(
+                prefix.len() - size_of::<u32>(),
+                prefix.len() / size_of::<u32>()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn counting_skips_reserved_ids_and_rechecks_gaps_before_exhaustion() {
         let storage = Arc::new(InMemoryAdapter::new());

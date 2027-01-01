@@ -22,6 +22,10 @@
 # The same discipline as `scripts/check_ignore_reasons.sh` and the `EXEMPT` map in
 # `scripts/check_wrapper_completeness.sh`.
 exclude_re = [
+    # Catalog::stored_ids always passes an empty namespace. The prefix has one
+    # length byte and a four-byte ID, so both 5 - 4 and integer 5 / 4 give 1.
+    # stored_id_prefix_layout checks the premise. Revisit if the namespace changes.
+    '^crates/prkdb/src/catalog\.rs:376:33: replace - with / in Catalog::stored_ids$',
     # Linux 52704064338 shard 5. The only inner type is Arc<WalStorageAdapter>,
     # whose atomic_batches always returns true. The forwarding test checks both
     # capabilities. Keep false and every other adapter substitution in scope.
