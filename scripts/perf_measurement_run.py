@@ -24,6 +24,7 @@ LEGACY_HASH = '98f6fb5d44cfc8ef358472794e4031b5a01f8c34e3f48ed925443283dd53612b'
 MEASURED = 'scripts/testdata/perf_measurement_fixed.rs.txt'
 MEASURED_HASH = '1c7f79ac615d31d41075ffd9a6b41b2a33b78f85820a1bd28e9a6de0ffbfc4ed'
 PHASE_TWO_HASH = 'ec4eb2d034a7096614fac95231c51a15999a6e9ab0d67a74f1ca2336da2c2ea4'
+PHASE_TWO_STREAM_SETUP_HASH = '01d2f389c179c08a39fdf1f3086a976d389f10410384439e15851ba0e8371c0d'
 BENCH = 'crates/prkdb/benches/iai_hot_paths.rs'
 SUPPORT = 'crates/prkdb/benches/support/perf_gate_measurement.rs'
 CONTRACT = 'crates/prkdb/tests/perf_measurement_contract.rs'
@@ -83,7 +84,7 @@ def checked_harness(source):
 def needs_legacy(base_harness):
     if hashlib.sha256(base_harness).hexdigest() == LEGACY_HASH:
         return True
-    gate.require(hashlib.sha256(base_harness).hexdigest() in (MEASURED_HASH, PHASE_TWO_HASH),
+    gate.require(hashlib.sha256(base_harness).hexdigest() in (MEASURED_HASH, PHASE_TWO_HASH, PHASE_TWO_STREAM_SETUP_HASH),
                  'unknown baseline measurement definition requires explicit protocol review')
     return False
 

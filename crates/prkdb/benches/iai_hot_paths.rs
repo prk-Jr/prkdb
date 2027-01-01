@@ -227,7 +227,17 @@ fn open_stream(rt: &Runtime, dir: &std::path::Path) -> StreamLog {
 fn setup_stream_append() -> (Runtime, TempDir, StreamLog, Vec<Record>) {
     let rt = current_thread_runtime();
     let dir = tempfile::tempdir().unwrap();
-    let log = open_stream(&rt, dir.path());
+    // Finish opening on a disposable runtime before process-wide instrumentation.
+    // Do not send a sync or an append to prepare the WAL writer.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let setup = Builder::new_current_thread()
+        .enable_all()
+        .on_thread_stop(move || tx.send(()).unwrap())
+        .build()
+        .unwrap();
+    let log = open_stream(&setup, dir.path());
+    drop(setup);
+    assert!(rx.try_recv().is_ok(), "opener did not exit");
     (rt, dir, log, stream_records())
 }
 
@@ -245,8 +255,16 @@ fn bench_stream_append_100(
 
 // Setup for `bench_stream_read_100`: a stream holding one 100-record frame, read once
 // already so the blocking-pool thread `read_from` uses exists before measuring.
+//
+// That thread may still be finishing the first read when the measured one is submitted.
+// Tokio does not count it as idle then, and would start a second thread, whose start-up
+// is about 3 % of this benchmark. With one thread allowed, the read waits for it instead.
 fn setup_stream_read() -> (Runtime, TempDir, StreamLog) {
-    let rt = current_thread_runtime();
+    let rt = Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime builds");
     let dir = tempfile::tempdir().unwrap();
     let log = open_stream(&rt, dir.path());
     rt.block_on(log.append(stream_records())).unwrap();
