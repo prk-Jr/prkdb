@@ -22,6 +22,13 @@
 # The same discipline as `scripts/check_ignore_reasons.sh` and the `EXEMPT` map in
 # `scripts/check_wrapper_completeness.sh`.
 exclude_re = [
+    # Run 53111666698, shard 36. The guard requires a closing quote.
+    # len / 1 includes only that extra byte in the body. Neither the NUL
+    # nor the backslash predicate can observe it. Revisit if body uses change.
+    '^crates/prkdb/src/index_maintenance\.rs:341:40: replace - with / in encode_owned_json_value$',
+    # Shard 39. The fraction is masked to bits 0..51, disjoint from bit 52.
+    # Setting that implicit bit by OR or XOR gives the same mantissa.
+    '^crates/prkdb/src/index_maintenance\.rs:434:24: replace \| with \^ in write_float$',
     # Catalog::stored_ids always passes an empty namespace. The prefix has one
     # length byte and a four-byte ID, so both 5 - 4 and integer 5 / 4 give 1.
     # stored_id_prefix_layout checks the premise. Revisit if the namespace changes.
