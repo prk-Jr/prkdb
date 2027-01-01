@@ -172,12 +172,8 @@ impl Partitioner {
 
     /// Get the partition ID for a given key
     pub fn get_partition(&self, key: &[u8]) -> usize {
-        // Simple hash-based partitioning
-        let hash = ahash::AHasher::default();
-        use std::hash::{Hash, Hasher};
-        let mut hasher = hash;
-        key.hash(&mut hasher);
-        (hasher.finish() as usize) % self.num_partitions
+        // Fixed-seed hash so a key maps to the same partition in every process (KEY-03).
+        (seahash::hash(key) as usize) % self.num_partitions
     }
 
     /// Get the node ID responsible for a given key
@@ -204,6 +200,24 @@ impl Partitioner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_keys_keep_their_partition_when_owners_change() {
+        // Fixed SeaHash vectors for KEY-03, including an empty key.
+        for (count, partitions) in [(8, [1, 5, 7, 0]), (16, [9, 13, 7, 0])] {
+            let mut router = Partitioner::new(count, vec![11, 22, 33]);
+            for owners in [vec![11, 22, 33], vec![44, 55]] {
+                for (key, partition) in ["", "a", "b", "beta"].into_iter().zip(partitions) {
+                    assert_eq!(router.get_partition(key.as_bytes()), partition);
+                    assert_eq!(
+                        router.get_node(key.as_bytes()),
+                        Some(owners[partition % owners.len()])
+                    );
+                }
+                router.rebalance(vec![44, 55]);
+            }
+        }
+    }
 
     #[test]
     fn test_consistent_hash_ring_basic() {

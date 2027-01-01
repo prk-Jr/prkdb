@@ -1,0 +1,85 @@
+# Minimum plausible instruction counts for the perf gate (TST-09). A benchmark whose Ir
+# falls below `min_ratio * Ir(reference)` measured nothing and fails the gate, whatever
+# its delta says. Reference benchmarks are pure single-threaded CPU work: since Task 2.8d,
+# `Batch::encode`/`Batch::decode` of one 1 KiB put (the single WAL's frame payload codec),
+# replacing the old `LogRecord` encode/decode.
+[floors.bench_wal_put_100]
+reference = "bench_batch_encode"
+min_ratio = 100.0   # 100 puts must at least encode 100 batches
+
+[floors.bench_wal_get_one]
+reference = "bench_batch_decode"
+# The fixture evicts the key from cache before the measured get (see
+# setup_wal_get_one's doc comment in iai_hot_paths.rs), so this is an index lookup plus
+# a real WAL read (frame CRC) and a batch decode, not a cache hit. Set at 3.0 against
+# the old LogRecord decode reference (7351 Ir vs 1385 Ir, a 5.3x ratio, probe
+# https://github.com/prk-Jr/prkdb/actions/runs/36074847032), with headroom for jitter
+# while still rejecting the old cache-hit version of this benchmark (a 1.4x ratio).
+# Re-checked against bench_batch_decode by the Task 2.8d probe=iai run.
+min_ratio = 3.0
+
+[floors.bench_wal_batch_of_100]
+reference = "bench_batch_encode"
+min_ratio = 50.0
+
+[floors.bench_indexed_insert_one]
+reference = "bench_batch_encode"
+min_ratio = 1.0
+
+# The stored key of one typed record (KEY-01, review M1): a header plus a memcomparable id
+# in one allocation, a few hundred Ir against the reference's ~5.9 K. Floors from the
+# Linux probe=iai run https://github.com/prk-Jr/prkdb/actions/runs/36955636796 (at
+# c7609dd): u64 158 Ir, string 420 Ir, uuid 776 Ir, bench_batch_encode 5857 Ir — ratios
+# 0.027, 0.072, 0.132. Each floor sits at roughly 3/4 of its measured ratio (117, 293 and
+# 586 Ir): headroom for instruction-count jitter and small codec changes, while a
+# benchmark whose measured region lost the encode (an empty or optimised-away region)
+# falls below it. A regression shows in the delta, not here. (These were 0.005 before,
+# i.e. 29 Ir: a floor that could never fail. check_perf_gate_floors.sh now refuses any
+# floor under 0.01.)
+[floors.bench_encode_record_key_u64]
+reference = "bench_batch_encode"
+min_ratio = 0.02
+
+[floors.bench_encode_record_key_string]
+reference = "bench_batch_encode"
+min_ratio = 0.05
+
+[floors.bench_encode_record_key_uuid]
+reference = "bench_batch_encode"
+min_ratio = 0.1
+
+# The stream frame payload codec (Task 2.15b.2), on the reference's data (one keyed 1 KiB
+# record) and on 100 of them. Wall clock on macOS (crates/prkdb-core/benches/
+# frame_payload_codecs.rs): one record encodes in ~0.25x and decodes in ~0.8x the
+# Batch reference's time; 100 records in ~16x and ~60x. Floors sit well below those, so
+# they reject only a benchmark that counted nothing; a regression shows in the delta.
+[floors.bench_records_encode]
+reference = "bench_batch_encode"
+min_ratio = 0.05
+
+[floors.bench_records_decode]
+reference = "bench_batch_decode"
+min_ratio = 0.2
+
+[floors.bench_records_encode_100]
+reference = "bench_batch_encode"
+min_ratio = 3.0
+
+[floors.bench_records_decode_100]
+reference = "bench_batch_decode"
+min_ratio = 10.0
+
+# The stream's append and read of 100 keyed 1 KiB records (Task 2.15b.8, design note
+# §11.3). Each must at least do the record batch codec's work on the same data, so the
+# floors sit at the codec benchmarks' own floors against the same references.
+# Provisional plausibility floors only: Step 2 must record the first Linux stream
+# instruction totals and calibrate their measured floors (design note §11.3),
+# while retaining the unchanged >5% regression rule. No instruction counts have
+# been measured for these new stream cells here.
+[floors.bench_stream_append_100]
+reference = "bench_batch_encode"
+min_ratio = 3.0
+
+[floors.bench_stream_read_100]
+reference = "bench_batch_decode"
+min_ratio = 10.0

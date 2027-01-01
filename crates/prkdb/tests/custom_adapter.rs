@@ -1,8 +1,15 @@
 use async_trait::async_trait;
 use prkdb_macros::Collection;
 use prkdb_types::error::StorageError;
+use prkdb_types::event::EventSeq;
 use prkdb_types::storage::StorageAdapter;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 use tokio::sync::RwLock;
 
 #[derive(Clone, Default)]
@@ -12,6 +19,7 @@ struct MemoryAdapter {
 
 #[derive(Default)]
 struct Inner {
+    next_seq: AtomicU64,
     data: RwLock<HashMap<Vec<u8>, Vec<u8>>>,
     outbox: RwLock<Vec<(String, Vec<u8>)>>,
 }
@@ -68,6 +76,26 @@ impl StorageAdapter for MemoryAdapter {
         ob.push((outbox_id.to_string(), outbox_payload.to_vec()));
         Ok(())
     }
+
+    async fn put_with_event(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        let mut data = self.inner.data.write().await;
+        let mut ob = self.inner.outbox.write().await;
+        let raw = self
+            .inner
+            .next_seq
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| StorageError::Validation("event sequence exhausted".into()))?;
+        let seq = EventSeq::from_raw(raw);
+        data.insert(key.to_vec(), value.to_vec());
+        ob.push((format!("{stream}:{seq}"), payload.to_vec()));
+        Ok(seq)
+    }
 }
 
 #[derive(Collection, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -100,7 +128,30 @@ async fn custom_adapter_put_get_and_outbox() {
     let outbox = adapter.outbox_list().await.expect("outbox list");
     assert_eq!(outbox.len(), 1);
     assert!(
-        outbox[0].0.contains("Widget"),
-        "outbox id should include type hint"
+        outbox[0].0.starts_with("widget:"),
+        "outbox id should start with the collection's persisted name, got {}",
+        outbox[0].0
+    );
+}
+
+#[tokio::test]
+async fn unsupported_event_operations_leave_data_and_outbox_unchanged() {
+    let adapter = MemoryAdapter::default();
+    let seq = adapter
+        .put_with_event(b"key", b"value", "s:0", b"put")
+        .await
+        .unwrap();
+    assert!(matches!(
+        adapter.event_append("s:0", b"extra").await,
+        Err(StorageError::UnsupportedCapability(_))
+    ));
+    assert!(matches!(
+        adapter.delete_with_event(b"key", "s:0", b"delete").await,
+        Err(StorageError::UnsupportedCapability(_))
+    ));
+    assert_eq!(adapter.get(b"key").await.unwrap(), Some(b"value".to_vec()));
+    assert_eq!(
+        adapter.outbox_list().await.unwrap(),
+        vec![(format!("s:0:{seq}"), b"put".to_vec())]
     );
 }

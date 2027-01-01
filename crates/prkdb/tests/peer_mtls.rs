@@ -357,7 +357,37 @@ async fn without_a_client_ca_mtls_admits_nobody() {
 async fn peers_dial_each_other_over_mtls() {
     use prkdb::raft::rpc_client::PeerTls;
 
+    use std::io::Write;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::filter::Targets;
+    use tracing_subscriber::prelude::*;
+
+    // Write directly so nextest keeps the last phase even if the process is killed
+    // before libtest can flush its capture. Scope the pool's existing channel-ready
+    // debug event to these two calls, without logging certificates or RPC payloads.
+    let started = std::time::Instant::now();
+    let phase = |label: &str| {
+        writeln!(
+            std::io::stderr().lock(),
+            "peer probe: {label} at {:?}",
+            started.elapsed()
+        )
+        .unwrap();
+    };
+    let trace = tracing::Dispatch::new(
+        tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(std::io::stderr)
+                .with_filter(
+                    Targets::new().with_target("prkdb::raft::rpc_client", tracing::Level::DEBUG),
+                ),
+        ),
+    );
+
+    phase("generating certificates");
     let pki = pki();
+    phase("starting listener");
     let (url, _shutdown, _dir) = start(&pki, true).await;
     let addr = url.trim_start_matches("https://").to_string();
 
@@ -370,19 +400,25 @@ async fn peers_dial_each_other_over_mtls() {
 
     // A plaintext pool cannot reach this server at all — that is the state before the fix.
     let plain = RpcClientPool::new(3);
+    phase("plaintext AppendEntries");
     assert!(
         plain
             .send_append_entries(1, &addr, append_entries(), 0)
+            .with_subscriber(trace.clone())
             .await
             .is_err(),
         "a plaintext dial must fail against a TLS listener; if this succeeds the server \
          is not actually requiring TLS and the rest of this test proves nothing"
     );
 
+    phase("plaintext rejected");
+
     // The TLS pool gets through. It may still be refused on Raft grounds; what matters is
     // that it is not refused for authentication, which is what the interceptor decides.
+    phase("mTLS AppendEntries");
     let outcome = pool
         .send_append_entries(1, &addr, append_entries(), 0)
+        .with_subscriber(trace.clone())
         .await;
     assert!(
         outcome.is_ok(),
@@ -390,6 +426,7 @@ async fn peers_dial_each_other_over_mtls() {
          the service; got: {:?}",
         outcome.err()
     );
+    phase("mTLS response received");
 }
 
 /// A three-node cluster elects a leader and replicates with mTLS active end to end.
@@ -435,5 +472,8 @@ async fn a_cluster_elects_and_replicates_over_mtls() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("a committed write did not replicate to every node over mTLS");
+    panic!(
+        "a committed write did not replicate to every node over mTLS: {:?}",
+        cluster.replication_report(b"users:mtls").await
+    );
 }

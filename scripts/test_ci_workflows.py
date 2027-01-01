@@ -23,6 +23,15 @@ def workflow(name):
 
 
 class WorkflowContracts(unittest.TestCase):
+    def test_single_wal_benchmark_entry_point(self):
+        jobs = workflow("benchmarks.yml")["jobs"]
+        commands = "\n".join(step.get("run", "") for job in jobs.values() for step in job.get("steps", []))
+        self.assertTrue((ROOT / "crates/prkdb/examples/throughput_bench.rs").is_file())
+        self.assertIn("--example throughput_bench", commands)
+        self.assertIn("examples/throughput_bench 10000000 --producer-only", commands)
+        self.assertNotRegex(commands, r"(comprehensive|partitioned)_bench")
+        self.assertIn("is empty: throughput_bench", commands)
+
     def test_local_and_ordinary_ci_compilers_agree(self):
         pin = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
         self.assertEqual(pin, "1.100.0")
@@ -33,6 +42,54 @@ class WorkflowContracts(unittest.TestCase):
                     action = step.get("uses", "")
                     if action.startswith("dtolnay/rust-toolchain@"):
                         self.assertIn(action.split("@", 1)[1], (pin, "nightly"), path.name)
+
+    def test_performance_setup_requires_callgrind_and_runtime_clang(self):
+        jobs = workflow("perf-gate.yml")["jobs"]
+        for name in ("same-harness", "phase-two"):
+            job = jobs[name]
+            self.assertEqual(job["runs-on"], "ubuntu-24.04")
+            steps = job["steps"]
+            install, = [step for step in steps if step.get("name") == "Install Valgrind"]
+            setup = install["run"]
+            before = "\n".join(s.get("run", "") for s in steps[:steps.index(install)])
+            self.assertIn("sudo apt-get update", before)
+            self.assertIn("sudo apt-get install -y --no-install-recommends valgrind libclang1-18", setup)
+            self.assertNotIn("libclang-dev", setup)
+            # Simulate missing tools as well as a working image. A later
+            # successful probe must never hide a failed install.
+            for failure in ("sudo", "valgrind", "python3", ""):
+                stubs = """
+                sudo() { [[ $FAILURE != sudo ]]; }
+                valgrind() { [[ $* == '--tool=callgrind --callgrind-out-file=/dev/null /usr/bin/true' && $FAILURE != valgrind ]]; }
+                python3() { [[ $FAILURE != python3 ]]; }
+                """
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", stubs + setup],
+                                        env=dict(os.environ, FAILURE=failure))
+                self.assertEqual(result.returncode == 0, not failure, (name, failure))
+        commands = "\n".join(s.get("run", "") for s in jobs["same-harness"]["steps"])
+        self.assertIn("assert elapsed <= 240,", commands)
+        self.assertEqual(jobs["same-harness"]["timeout-minutes"], "45")
+
+    def test_required_performance_context_needs_both_measurements(self):
+        jobs = workflow("perf-gate.yml")["jobs"]
+        gate = jobs["instruction-count-gate"]
+        self.assertEqual(gate["name"], "Instruction-count regression gate")
+        self.assertEqual(set(gate["needs"]), {"phase-two", "same-harness"})
+        self.assertEqual(gate["if"], "always()")
+        step, = gate["steps"]
+        self.assertEqual(step["env"], {"PHASE_TWO": "${{ needs.phase-two.result }}",
+                                        "PAIRED": "${{ needs.same-harness.result }}"})
+        for side in step["env"]:
+            for outcome in ("success", "failure", "cancelled", "skipped", ""):
+                env = dict(os.environ, PHASE_TWO="success", PAIRED="success")
+                env[side] = outcome
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], env=env)
+                self.assertEqual(result.returncode == 0, outcome == "success")
+        for job, check in (("phase-two", "perf_gate_deltas.py floors"),
+                           ("same-harness", "perf_measurement_run.py")):
+            commands = "\n".join(s.get("run", "") for s in jobs[job]["steps"])
+            self.assertIn(check, commands)
+            self.assertIn("perf_gate_deltas.py justify ", commands)
 
     def test_forward_looking_nightly_check_remains(self):
         actions = [s.get("uses", "") for s in workflow("ci.yml")["jobs"]["nightly-check"]["steps"]]

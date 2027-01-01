@@ -11,6 +11,47 @@ pub enum CompactionPolicy {
     SizeWindow(u64), // bytes
 }
 
+/// When a write is acknowledged (spec §6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncMode {
+    /// Ack after the group-commit batch containing the write is fsynced.
+    #[default]
+    Durable,
+    /// Ack after the write reaches the OS. A sync starts once `sync_interval_ms` has
+    /// passed since the oldest unsynced write, at the writer's next batch boundary or
+    /// idle wake-up.
+    ///
+    /// `sync_interval_ms` is a target, not a bound on what a power cut can take: the sync
+    /// starts only when the writer gets to it and then takes as long as the disk takes,
+    /// so under load or on a slow device the unsynced window is longer. The guarantee is
+    /// `Wal::durable_lsn`: every write at or below it survives a power cut, and any
+    /// acknowledged write above it may be lost. `Wal::sync` (the storage adapter's
+    /// `flush`) makes every write acknowledged so far durable.
+    Fast,
+}
+
+/// What may release segments from the front of the log (Task 2.15b.1, streaming log
+/// design note §8.3). Fixed when the `Wal` opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FrontRelease {
+    /// Keyed directories: only segments compaction fully elided may be released, and
+    /// `Wal::open` refuses a segment below the log start that still holds a live frame.
+    #[default]
+    ElidedOnly,
+    /// Stream directories: retention releases sealed segments whatever they hold, and
+    /// `Wal::open` removes any whole segment left below the log start. The data in them
+    /// is deleted on purpose. Only the stream sets this; `WalOptions::from_config` never
+    /// does.
+    Retention,
+}
+
+impl SyncMode {
+    /// The old name for [`SyncMode::Fast`].
+    #[deprecated(note = "renamed to SyncMode::Fast")]
+    #[allow(non_upper_case_globals)]
+    pub const Performance: SyncMode = SyncMode::Fast;
+}
+
 /// Configuration for Write-Ahead Log
 #[derive(Debug, Clone)]
 pub struct WalConfig {
@@ -39,20 +80,23 @@ pub struct WalConfig {
     /// Max time to wait for batch flush (milliseconds, default: 10)
     pub flush_interval_ms: u64,
 
-    /// Number of parallel segments (default: 4)
-    pub segment_count: usize,
-
-    /// Number of WAL shards for parallel writes (default: 16)
-    /// Valid range: 1-32. Higher values = more parallelism but more overhead.
-    /// Recommended: 8-16 for most workloads, matching CPU core count.
-    /// Set to 1 to disable sharding (single WAL mode).
-    pub shard_count: Option<usize>,
-
     /// Workload profile (default: Balanced)
     pub workload_profile: WorkloadProfile,
 
     /// Adaptive batching configuration
     pub adaptive_config: AdaptiveBatchConfig,
+
+    /// Acknowledgement policy. Default `Durable` everywhere, including `test_config()`
+    /// (controller decision: Durable is the default everywhere, spec §6.2).
+    pub sync_mode: SyncMode,
+    /// Fast mode's sync target in milliseconds (default 10): how long after the oldest
+    /// unsynced write a sync is started. Not a bound on what a power cut can lose; see
+    /// [`SyncMode::Fast`].
+    pub sync_interval_ms: u64,
+    /// Largest group-commit write (default 16 MiB).
+    pub max_batch_bytes: usize,
+    /// Admission bound: bytes queued for the writer before appenders wait (default 64 MiB).
+    pub max_queued_bytes: usize,
 }
 
 impl Default for WalConfig {
@@ -66,10 +110,12 @@ impl Default for WalConfig {
             compression: CompressionConfig::default(), // LZ4 by default
             batch_size: 100,
             flush_interval_ms: 10,
-            segment_count: 4,
-            shard_count: Some(16), // 16 WAL shards for maximum parallelism
             workload_profile: WorkloadProfile::Balanced,
             adaptive_config: AdaptiveBatchConfig::default(),
+            sync_mode: SyncMode::Durable,
+            sync_interval_ms: 10,
+            max_batch_bytes: 16 * 1024 * 1024,
+            max_queued_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -96,10 +142,12 @@ impl WalConfig {
             compression: CompressionConfig::none(),
             batch_size: 10,
             flush_interval_ms: 10,
-            segment_count: 4,
-            shard_count: Some(4), // Fewer shards for testing
             workload_profile: WorkloadProfile::Balanced,
             adaptive_config: AdaptiveBatchConfig::default(),
+            sync_mode: SyncMode::Durable,
+            sync_interval_ms: 10,
+            max_batch_bytes: 16 * 1024 * 1024,
+            max_queued_bytes: 64 * 1024 * 1024,
         }
     }
 
@@ -114,10 +162,12 @@ impl WalConfig {
             compression: CompressionConfig::none(),
             batch_size: 1000,
             flush_interval_ms: 10,
-            segment_count: 8,
-            shard_count: Some(16), // Maximum sharding for benchmarks
             workload_profile: WorkloadProfile::Balanced,
             adaptive_config: AdaptiveBatchConfig::default(),
+            sync_mode: SyncMode::Durable,
+            sync_interval_ms: 10,
+            max_batch_bytes: 16 * 1024 * 1024,
+            max_queued_bytes: 64 * 1024 * 1024,
         }
     }
 
@@ -132,10 +182,12 @@ impl WalConfig {
             compression: CompressionConfig::default(),
             batch_size: 100,
             flush_interval_ms: 10,
-            segment_count: 4,
-            shard_count: Some(16), // 16 shards for production
             workload_profile: WorkloadProfile::Balanced,
             adaptive_config: AdaptiveBatchConfig::default(),
+            sync_mode: SyncMode::Durable,
+            sync_interval_ms: 10,
+            max_batch_bytes: 16 * 1024 * 1024,
+            max_queued_bytes: 64 * 1024 * 1024,
         }
     }
 
@@ -150,10 +202,12 @@ impl WalConfig {
             compression: CompressionConfig::compression_optimized(),
             batch_size: 100,
             flush_interval_ms: 10,
-            segment_count: 4,
-            shard_count: Some(16), // 16 shards
             workload_profile: WorkloadProfile::Balanced,
             adaptive_config: AdaptiveBatchConfig::default(),
+            sync_mode: SyncMode::Durable,
+            sync_interval_ms: 10,
+            max_batch_bytes: 16 * 1024 * 1024,
+            max_queued_bytes: 64 * 1024 * 1024,
         }
     }
 }

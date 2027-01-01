@@ -84,7 +84,10 @@ async fn a_committed_write_replicates_to_every_node() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("a committed write did not reach every node within 10s");
+    panic!(
+        "a committed write did not reach every node within 10s: {:?}",
+        cluster.replication_report(b"users:alpha").await
+    );
 }
 
 /// Two clusters in one process must not interfere. This is the property that makes the
@@ -204,6 +207,25 @@ mod partitions {
                 "the cluster did not reconverge on a single leader within 20s"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replication_report_distinguishes_an_empty_log_from_pending_application() {
+    let cluster = InProcessCluster::new(3).await.unwrap();
+    let report = cluster.replication_report(b"missing").await;
+    assert_eq!(report.len(), cluster.node_ids().len());
+    for (row, id) in report.iter().zip(cluster.node_ids()) {
+        assert!(row.starts_with(&format!("node {id} ")), "{row}");
+        for field in [
+            "leader=",
+            "log_entries=0 ",
+            "commit=0 ",
+            "applied=0 ",
+            "term_after=",
+        ] {
+            assert!(row.contains(field), "{row}");
         }
     }
 }

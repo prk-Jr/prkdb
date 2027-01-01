@@ -1,19 +1,36 @@
+#![allow(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_future,
+    reason = "not yet audited for spec §8: phase 3 TXN-02"
+)]
 #![allow(clippy::type_complexity)]
 //! # IndexedStorage - High-Performance Storage with Secondary Indexes
 //!
 //! This module provides a generic storage adapter with secondary index support,
-//! enabling fast queries by any indexed field. It uses lock-free DashMap data
-//! structures for concurrent access, achieving **878K batch writes/sec** and
-//! **894K indexed queries/sec**.
+//! enabling fast queries by any indexed field. Field indexes are derived from the stored
+//! records and maintained under a per-collection write lock
+//! ([`crate::index_maintenance`], KEY-02/KEY-04); it previously claimed **878K batch
+//! writes/sec** and **894K indexed queries/sec** (see Performance below).
 //!
 //! ## Features
 //!
-//! - **Lock-free indexes** - DashMap-based concurrent access
-//! - **Secondary indexes** - Query by any `#[index]` field
+//! - **Secondary indexes** - Query by any `#[index]` field, rebuilt from the records on
+//!   first use after a restart; `#[index(unique)]` enforced on every write (`None` counts
+//!   as a value: one record may hold it)
 //! - **Full-text search** - Tokenized text search with ranking
 //! - **Batch operations** - Optimized `insert_batch`, `delete_batch`, `upsert_batch`
 //! - **Change notifications** - Subscribe to insert/delete events
 //! - **Auto-sync** - Periodic index persistence to disk
+//!
+//! ## Storage backends
+//!
+//! A write of several records to a collection with a unique field needs a backend that
+//! applies it completely or not at all ([`StorageAdapter::atomic_batches`]): the WAL,
+//! in-memory, sled and SQLite adapters do. On any other it is refused with
+//! [`StorageError::UnsupportedCapability`] before it changes anything.
+//!
+//! Once `IndexedStorage` has written a collection, the other write APIs (`CollectionHandle`,
+//! the name-based record API, raw `PrkDb` writes) refuse it: they would bypass its indexes.
 //!
 //! ## Quick Start
 //!
@@ -75,8 +92,13 @@
 //! own figures on your machine, which is the only hardware whose numbers describe your
 //! deployment.
 
+use crate::catalog::{Allocation, Catalog, CollectionType};
+use crate::index_maintenance::{
+    self as im, encode_query_value, encode_string_prefix, index_values_of, CollectionIndex,
+    CollectionWrites, IndexRegistry, IndexSpec, IndexValues, NextRecord, PendingWrite,
+};
+use crate::keys::{collection_prefix, encode_id, encode_key, encode_record_key, CollectionId};
 use crate::storage::WalStorageAdapter;
-use dashmap::DashMap;
 use prkdb_types::collection::Collection;
 use prkdb_types::error::StorageError;
 use prkdb_types::index::Indexed;
@@ -137,7 +159,8 @@ impl std::fmt::Display for IndexStats {
     }
 }
 
-/// In-memory index structure
+/// Compound and full-text indexes, and the saved-index-file shape. Field indexes live in
+/// [`crate::index_maintenance`]; `indexes` here is only what `save_indexes` writes.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 struct MemoryIndex {
     /// field_name -> (indexed_value -> primary_keys)
@@ -151,73 +174,6 @@ struct MemoryIndex {
 impl MemoryIndex {
     fn new() -> Self {
         Self::default()
-    }
-
-    /// Add an entry to an index
-    fn add(&mut self, field: &str, value: Vec<u8>, primary_key: Vec<u8>) {
-        self.indexes
-            .entry(field.to_string())
-            .or_default()
-            .entry(value)
-            .or_default()
-            .push(primary_key);
-    }
-
-    /// Remove an entry from an index
-    fn remove(&mut self, field: &str, value: &[u8], primary_key: &[u8]) {
-        if let Some(field_index) = self.indexes.get_mut(field) {
-            if let Some(keys) = field_index.get_mut(value) {
-                keys.retain(|k| k != primary_key);
-                if keys.is_empty() {
-                    field_index.remove(value);
-                }
-            }
-        }
-    }
-
-    /// Query by exact value
-    fn query(&self, field: &str, value: &[u8]) -> Vec<Vec<u8>> {
-        self.indexes
-            .get(field)
-            .and_then(|idx| idx.get(value))
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// Query by range (using BTreeMap's efficient range)
-    fn query_range(&self, field: &str, start: &[u8], end: &[u8]) -> Vec<Vec<u8>> {
-        self.indexes
-            .get(field)
-            .map(|idx| {
-                idx.range(start.to_vec()..end.to_vec())
-                    .flat_map(|(_, pks)| pks.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// Query by prefix (for string fields)
-    fn query_prefix(&self, field: &str, prefix: &[u8]) -> Vec<Vec<u8>> {
-        self.indexes
-            .get(field)
-            .map(|idx| {
-                // Find all keys that start with this prefix
-                idx.range(prefix.to_vec()..)
-                    .take_while(|(k, _)| k.starts_with(prefix))
-                    .flat_map(|(_, pks)| pks.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// Get all primary keys (for filter scan)
-    fn all_keys(&self) -> Vec<Vec<u8>> {
-        self.indexes
-            .values()
-            .flat_map(|idx| idx.values().flatten().cloned())
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect()
     }
 
     /// Add to compound index
@@ -250,27 +206,6 @@ impl MemoryIndex {
             .and_then(|idx| idx.get(composite_value))
             .cloned()
             .unwrap_or_default()
-    }
-
-    /// Get index statistics
-    pub fn stats(&self) -> IndexStats {
-        let mut total_entries = 0;
-        let mut total_keys = 0;
-
-        for index in self.indexes.values() {
-            total_keys += index.len();
-            for pks in index.values() {
-                total_entries += pks.len();
-            }
-        }
-
-        IndexStats {
-            field_count: self.indexes.len(),
-            unique_values: total_keys,
-            total_entries,
-            compound_indexes: self.compound_indexes.len(),
-            text_indexes: self.text_indexes.len(),
-        }
     }
 
     /// Tokenize text into searchable tokens
@@ -308,7 +243,6 @@ impl MemoryIndex {
     }
 
     /// Search full-text index, returns primary keys ranked by match count
-    #[allow(dead_code)]
     fn search_text(&self, field: &str, query: &str) -> Vec<(Vec<u8>, usize)> {
         let tokens = Self::tokenize(query);
         let mut scores: std::collections::HashMap<Vec<u8>, usize> =
@@ -333,13 +267,14 @@ impl MemoryIndex {
 /// Change event types for watch/subscribe
 #[derive(Debug, Clone)]
 pub enum ChangeEvent {
-    /// Record inserted
+    /// Record inserted. `collection` is the persisted name, `id` the record's id as
+    /// [`encode_id`](crate::keys::encode_id) writes it.
     Inserted {
         collection: String,
         id: Vec<u8>,
         data: Vec<u8>,
     },
-    /// Record deleted
+    /// Record deleted (fields as for `Inserted`).
     Deleted { collection: String, id: Vec<u8> },
 }
 
@@ -837,7 +772,7 @@ where
     /// # }
     /// ```
     pub fn explain(&self) -> QueryPlan {
-        let collection = std::any::type_name::<T>().to_string();
+        let collection = T::persisted_name().into_owned();
         let uses_preload = self.preloaded.is_some();
 
         let description = if uses_preload {
@@ -3106,16 +3041,23 @@ where
 /// Buffered operation for transaction
 #[derive(Debug, Clone)]
 enum TxOperation {
+    /// `collection` is the persisted name and `id` the encoded id; the stored key is built
+    /// at commit, where the catalog can be asked for the collection's id.
     Insert {
         collection: String,
-        key: Vec<u8>,
+        ty: crate::catalog::CollectionType,
+        spec: IndexSpec,
+        id: Vec<u8>,
         data: Vec<u8>,
-        index_values: Vec<(String, Vec<u8>)>,
+        index_values: IndexValues,
     },
+    /// Deletes whatever is stored under the id: its index entries are found from the
+    /// stored record, not from the record passed to [`Transaction::delete`].
     Delete {
         collection: String,
-        key: Vec<u8>,
-        index_values: Vec<(String, Vec<u8>)>,
+        ty: crate::catalog::CollectionType,
+        spec: IndexSpec,
+        id: Vec<u8>,
     },
 }
 
@@ -3219,24 +3161,21 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
 
     /// Buffer an insert operation
     pub fn insert<T: Indexed + Collection>(&mut self, record: &T) -> Result<(), StorageError> {
-        let collection_name = std::any::type_name::<T>();
-        let primary_key = serde_json::to_vec(record.id())
-            .map_err(|e| StorageError::Serialization(format!("Failed to serialize id: {}", e)))?;
-        let data = serde_json::to_vec(record).map_err(|e| {
+        let collection_name = T::persisted_name();
+        let id = encode_id(record.id())?;
+        let mut data = crate::record_json::to_vec(record).map_err(|e| {
             StorageError::Serialization(format!("Failed to serialize record: {}", e))
         })?;
-
-        let index_values: Vec<(String, Vec<u8>)> = record
-            .index_values()
-            .into_iter()
-            .map(|(f, v)| (f.to_string(), v))
-            .collect();
+        data.shrink_to_fit();
 
         self.operations.push(TxOperation::Insert {
-            collection: collection_name.to_string(),
-            key: primary_key,
+            collection: collection_name.into_owned(),
+            ty: crate::catalog::CollectionType::of::<T>()
+                .with_encoding(crate::catalog::ValueEncoding::Json),
+            spec: IndexSpec::of::<T>(),
+            id,
             data,
-            index_values,
+            index_values: index_values_of(record)?,
         });
 
         Ok(())
@@ -3244,20 +3183,15 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
 
     /// Buffer a delete operation
     pub fn delete<T: Indexed + Collection>(&mut self, record: &T) -> Result<(), StorageError> {
-        let collection_name = std::any::type_name::<T>();
-        let primary_key = serde_json::to_vec(record.id())
-            .map_err(|e| StorageError::Serialization(format!("Failed to serialize id: {}", e)))?;
-
-        let index_values: Vec<(String, Vec<u8>)> = record
-            .index_values()
-            .into_iter()
-            .map(|(f, v)| (f.to_string(), v))
-            .collect();
+        let collection_name = T::persisted_name();
+        let id = encode_id(record.id())?;
 
         self.operations.push(TxOperation::Delete {
-            collection: collection_name.to_string(),
-            key: primary_key,
-            index_values,
+            collection: collection_name.into_owned(),
+            ty: crate::catalog::CollectionType::of::<T>()
+                .with_encoding(crate::catalog::ValueEncoding::Json),
+            spec: IndexSpec::of::<T>(),
+            id,
         });
 
         Ok(())
@@ -3305,78 +3239,154 @@ impl<'a, S: StorageAdapter + 'static> Transaction<'a, S> {
         }
     }
 
-    /// Commit all buffered operations atomically
+    /// Commit all buffered operations.
+    ///
+    /// Returns the number of accepted requested operations, including duplicate or absent
+    /// delete requests. Every collection's unique index is checked
+    /// against the transaction's final state before anything is written: a violation
+    /// ([`StorageError::UniqueViolation`]) writes nothing. The writes then go to storage as
+    /// one `submit_batch` (KEY-02): one WAL frame on `WalStorageAdapter`. Isolation from
+    /// concurrent readers is still TXN-02's (Phase 3).
     pub async fn commit(mut self) -> Result<usize, StorageError> {
+        self.committed = true; // Whatever comes of it, the caller did commit.
+        self.check_first().await?;
         let count = self.operations.len();
-
-        // Apply all operations
+        let mut groups: im::Groups = smallvec::SmallVec::new();
         for op in self.operations.drain(..) {
-            match op {
+            let (collection, coll, spec, write) = match op {
                 TxOperation::Insert {
                     collection,
-                    key,
+                    ty,
+                    spec,
+                    id,
                     data,
                     index_values,
                 } => {
-                    // Store record
-                    self.storage.storage.put(&key, &data).await?;
-
-                    // Update legacy indexes
-                    let mut indexes = self.storage.indexes.write().await;
-                    let collection_index = indexes
-                        .entry(collection.clone())
-                        .or_insert_with(MemoryIndex::new);
-
-                    for (field, value) in &index_values {
-                        collection_index.add(field, value.clone(), key.clone());
+                    let Allocation { id: coll, created } =
+                        self.storage.catalog.id_for_type(ty, &collection).await?;
+                    if created {
+                        let index = self.storage.field_indexes.collection(coll, &collection);
+                        im::adopt_new(&index, spec).await?;
                     }
-
-                    // Update lock-free indexes
-                    let col_idx = self
-                        .storage
-                        .lock_free_indexes
-                        .entry(collection.clone())
-                        .or_default();
-
-                    for (field, value) in index_values {
-                        let field_idx = col_idx.entry(field).or_default();
-                        field_idx.entry(value).or_default().push(key.clone());
-                    }
+                    let write = PendingWrite::new(
+                        encode_key(&[], coll, &id)?,
+                        Some(NextRecord {
+                            data: bytes::Bytes::from(data),
+                            values: index_values,
+                        }),
+                    );
+                    (collection, coll, spec, write)
                 }
                 TxOperation::Delete {
                     collection,
-                    key,
-                    index_values,
+                    ty,
+                    spec,
+                    id,
                 } => {
-                    // Delete record
-                    self.storage.storage.delete(&key).await?;
-
-                    // Update legacy indexes
-                    let mut indexes = self.storage.indexes.write().await;
-                    if let Some(collection_index) = indexes.get_mut(&collection) {
-                        for (field, value) in &index_values {
-                            collection_index.remove(field, value, &key);
-                        }
-                    }
-
-                    // Update lock-free indexes
-                    if let Some(col_idx) = self.storage.lock_free_indexes.get(&collection) {
-                        for (field, value) in index_values {
-                            if let Some(field_idx) = col_idx.get(&field) {
-                                if let Some(mut keys) = field_idx.get_mut(&value) {
-                                    keys.retain(|k| k != &key);
-                                    // Optimization: Remove empty key lists could be done here but locking might make it tricky if we don't have write access to parent map easily
-                                    // DashMap allows modification of value.
-                                }
-                            }
-                        }
-                    }
+                    // Like a non-transactional delete, never allocates: a collection that
+                    // was never written has nothing to delete.
+                    let Some(coll) = self.storage.catalog.lookup_type(ty, &collection).await?
+                    else {
+                        continue;
+                    };
+                    let write = PendingWrite::new(encode_key(&[], coll, &id)?, None);
+                    (collection, coll, spec, write)
                 }
+            };
+            match groups.iter_mut().find(|g| g.coll == coll) {
+                Some(group) => group.writes.push(write),
+                None => groups.push(CollectionWrites {
+                    coll,
+                    name: Arc::from(collection),
+                    spec,
+                    writes: smallvec::smallvec![write],
+                    index: None,
+                }),
             }
         }
-
-        self.committed = true;
+        if groups.is_empty() {
+            return Ok(count);
+        }
+        for group in &mut groups {
+            let index = self
+                .storage
+                .field_indexes
+                .collection(group.coll, &group.name);
+            self.storage.manage(group.coll, &index, group.spec).await?;
+            group.index = Some(index);
+        }
+        self.storage.commit_groups(groups, None, false).await?;
         Ok(count)
+    }
+
+    /// Refuses what the backend cannot apply safely ([`im::check_first`]) before
+    /// [`Self::commit`] allocates or adopts any of its collections. Does nothing once all of
+    /// them are managed: `im::commit` checks before it writes.
+    async fn check_first(&self) -> Result<(), StorageError> {
+        // By collection name: whether it exists (or an earlier operation creates it).
+        let mut exists: smallvec::SmallVec<[(&str, bool); 2]> = Default::default();
+        let mut managed = true;
+        for op in &self.operations {
+            let (TxOperation::Insert { collection, ty, .. }
+            | TxOperation::Delete { collection, ty, .. }) = op;
+            if exists.iter().any(|(name, _)| name == collection) {
+                continue;
+            }
+            let coll = self.storage.catalog.lookup_type(*ty, collection).await?;
+            managed &= coll.is_some_and(|coll| {
+                let index = self.storage.field_indexes.collection(coll, collection);
+                index.is_marked()
+            });
+            exists.push((collection, coll.is_some()));
+        }
+        if managed {
+            return Ok(());
+        }
+        let mut groups: im::Groups = smallvec::SmallVec::new();
+        for op in &self.operations {
+            let (collection, spec, id, next) = match op {
+                TxOperation::Insert {
+                    collection,
+                    spec,
+                    id,
+                    data,
+                    index_values,
+                    ..
+                } => {
+                    for (name, exists) in &mut exists {
+                        *exists |= name == collection;
+                    }
+                    let next = NextRecord {
+                        data: bytes::Bytes::copy_from_slice(data),
+                        values: index_values.clone(),
+                    };
+                    (collection, *spec, id, Some(next))
+                }
+                TxOperation::Delete {
+                    collection,
+                    spec,
+                    id,
+                    ..
+                } => {
+                    if exists.contains(&(collection, false)) {
+                        continue; // deletes nothing, as in `commit`
+                    }
+                    (collection, *spec, id, None)
+                }
+            };
+            let write = PendingWrite::new(encode_key(&[], UNALLOCATED, id)?, next);
+            match groups.iter_mut().find(|g| *g.name == **collection) {
+                Some(group) => group.writes.push(write),
+                None => groups.push(CollectionWrites {
+                    coll: UNALLOCATED,
+                    name: Arc::from(collection.as_str()),
+                    spec,
+                    writes: smallvec::smallvec![write],
+                    index: None,
+                }),
+            }
+        }
+        im::check_first(&*self.storage.storage, groups).map(drop)
     }
 
     /// Rollback transaction, discarding all buffered operations
@@ -3399,25 +3409,50 @@ impl<'a, S: StorageAdapter> Drop for Transaction<'a, S> {
     }
 }
 
+/// Stands in for the id of a collection not allocated yet, in keys that are only measured.
+const UNALLOCATED: CollectionId = CollectionId(u32::MAX);
+
+/// The stored key `pk` with `prefix` (a [`crate::keys::collection_prefix`]) instead of its own
+/// of the same length, in place unless something else still holds the key.
+fn with_prefix(pk: bytes::Bytes, prefix: &[u8]) -> bytes::Bytes {
+    match pk.try_into_mut() {
+        Ok(mut pk) => {
+            pk[..prefix.len()].copy_from_slice(prefix);
+            pk.freeze()
+        }
+        Err(shared) => [prefix, &shared[prefix.len()..]].concat().into(),
+    }
+}
+
+/// The encoded id inside a stored key built by this module (empty namespace), without
+/// encoding it a second time.
+fn id_of(primary_key: &[u8]) -> Vec<u8> {
+    crate::keys::decode_key(primary_key)
+        .map(|(_, _, id)| id.to_vec())
+        .unwrap_or_default()
+}
+
 /// Generic storage adapter with secondary index support
 /// Works with any StorageAdapter implementation (WAL, SQL, memory, etc.)
 pub struct IndexedStorage<S: StorageAdapter> {
     /// Underlying storage
     storage: Arc<S>,
-    /// In-memory indexes by collection (legacy - uses RwLock)
+    /// Collection ids for the key codec (KEY-01), in the empty namespace.
+    catalog: Arc<Catalog>,
+    /// Compound and full-text indexes by collection (built on request, not maintained).
     indexes: Arc<RwLock<BTreeMap<String, MemoryIndex>>>,
-    /// Lock-free indexes using DashMap for concurrent access
-    /// Structure: collection_name -> field_name -> value -> primary_keys
-    lock_free_indexes: Arc<DashMap<String, DashMap<String, DashMap<Vec<u8>, Vec<Vec<u8>>>>>>,
-    /// Lock-free text indexes for full-text search
-    /// Structure: collection_name -> field_name -> token -> primary_keys
-    lock_free_text_indexes: Arc<DashMap<String, DashMap<String, DashMap<String, Vec<Vec<u8>>>>>>,
+    /// Secondary field indexes and per-collection write locks, shared by every
+    /// `IndexedStorage` over this storage ([`crate::index_maintenance`]).
+    field_indexes: Arc<IndexRegistry>,
+    /// Per type: its collection id and indexes, once the collection exists and carries the
+    /// catalog's "managed" mark. Read without locks on every write.
+    resolved: papaya::HashMap<std::any::TypeId, (CollectionId, Arc<CollectionIndex>)>,
     /// Broadcast channel for change notifications
     change_tx: tokio::sync::broadcast::Sender<ChangeEvent>,
     /// Path for auto-sync (if enabled)
     sync_path: Option<std::path::PathBuf>,
     /// Shutdown signal for background sync
-    shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl<S: StorageAdapter + 'static> IndexedStorage<S> {
@@ -3425,43 +3460,386 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     pub fn new(storage: Arc<S>) -> Self {
         let (change_tx, _) = tokio::sync::broadcast::channel(1024);
         Self {
+            catalog: Arc::new(Catalog::new(storage.clone(), Vec::new())),
+            field_indexes: im::registry_for(storage.allocation_lock(), &[]),
+            resolved: papaya::HashMap::new(),
             storage,
             indexes: Arc::new(RwLock::new(BTreeMap::new())),
-            lock_free_indexes: Arc::new(DashMap::new()),
-            lock_free_text_indexes: Arc::new(DashMap::new()),
             change_tx,
             sync_path: None,
             shutdown_tx: None,
         }
     }
 
-    /// Query the lock-free index for primary keys matching a field value
-    ///
-    /// Returns empty vec if collection/field/value not found.
-    /// This is lock-free and O(1) lookup.
-    fn query_lockfree_index(&self, collection: &str, field: &str, value: &[u8]) -> Vec<Vec<u8>> {
-        self.lock_free_indexes
-            .get(collection)
-            .and_then(|col_idx| {
-                col_idx
-                    .get(field)
-                    .and_then(|field_idx| field_idx.get(value).map(|v| v.clone()))
-            })
-            .unwrap_or_default()
+    /// The stored key of `id` in `T`'s collection: the key codec over the catalog id of
+    /// `T::persisted_name()` (KEY-01), without allocating: `None` if `T` was never
+    /// written. Writes allocate in [`Self::put_records`].
+    async fn existing_key<T: Collection>(
+        &self,
+        id: &T::Id,
+    ) -> Result<Option<(Vec<u8>, Arc<CollectionIndex>)>, StorageError> {
+        match self.catalog.lookup_for::<T>().await? {
+            Some(coll) => Ok(Some((
+                encode_record_key(&[], coll, id)?,
+                self.field_indexes.collection(coll, &T::persisted_name()),
+            ))),
+            None => Ok(None),
+        }
     }
 
-    /// Get all primary keys for a collection from lock-free index
-    #[allow(dead_code)]
-    fn all_keys_lockfree(&self, collection: &str) -> Vec<Vec<u8>> {
-        let mut keys = Vec::new();
-        if let Some(col_idx) = self.lock_free_indexes.get(collection) {
-            for field_entry in col_idx.iter() {
-                for value_entry in field_entry.value().iter() {
-                    keys.extend(value_entry.value().clone());
-                }
+    /// Every stored record of `T`, read by a prefix scan of its collection (not from the
+    /// in-memory indexes, which miss records written by another process or before a
+    /// restart), sorted by stored key, i.e. by encoded id.
+    async fn scan_collection<T: Collection + DeserializeOwned>(
+        &self,
+    ) -> Result<Vec<(Vec<u8>, T)>, StorageError> {
+        let Some(coll) = self.catalog.lookup_for::<T>().await? else {
+            return Ok(Vec::new());
+        };
+        let index = self.field_indexes.collection(coll, &T::persisted_name());
+        let prefix = collection_prefix(&[], coll);
+        let mut rows = index
+            .healthy_wait(self.storage.scan_prefix(&prefix))
+            .await??;
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows.into_iter()
+            .map(|(key, data)| {
+                let record = serde_json::from_slice(&data).map_err(|e| {
+                    StorageError::Deserialization(format!("Failed to deserialize: {}", e))
+                })?;
+                Ok((key, record))
+            })
+            .collect()
+    }
+
+    /// `T`'s field indexes, loaded (rebuilt from the stored records on first use, KEY-04);
+    /// `None` if `T` was never written.
+    async fn field_index<T: Indexed + Collection>(
+        &self,
+    ) -> Result<Option<Arc<CollectionIndex>>, StorageError> {
+        let Some(coll) = self.catalog.lookup_for::<T>().await? else {
+            return Ok(None);
+        };
+        im::loaded(
+            &*self.storage,
+            &self.field_indexes,
+            coll,
+            &T::persisted_name(),
+            IndexSpec::of::<T>(),
+        )
+        .await
+        .map(Some)
+    }
+
+    /// Primary keys `f` picks from `T`'s field indexes; empty if `T` was never written.
+    async fn index_keys<T: Indexed + Collection>(
+        &self,
+        f: impl FnOnce(&im::FieldIndexes<'_>) -> Vec<Vec<u8>>,
+    ) -> Result<(Option<Arc<CollectionIndex>>, Vec<Vec<u8>>), StorageError> {
+        let Some(index) = self.field_index::<T>().await? else {
+            return Ok((None, Vec::new()));
+        };
+        let mut f = Some(f);
+        loop {
+            // `None`: a failed write dropped the indexes since they were loaded; load them
+            // again rather than answer from an empty index.
+            if let Some(keys) = index.read(|fields| {
+                f.take()
+                    .ok_or_else(|| {
+                        StorageError::Internal("index query callback was already consumed".into())
+                    })
+                    .map(|f| f(fields))
+            }) {
+                return Ok((Some(index), keys?));
+            }
+            self.field_index::<T>().await?;
+        }
+    }
+
+    /// The records stored under `primary_keys` whose `field` still satisfies `keep`. The
+    /// index is read without the write lock, so a record may change between the lookup
+    /// and the read; re-checking keeps a stale entry from returning it (KEY-02).
+    async fn fetch_matching<T: Indexed + DeserializeOwned>(
+        &self,
+        index: Option<&CollectionIndex>,
+        primary_keys: Vec<Vec<u8>>,
+        field: &str,
+        keep: impl Fn(&[u8]) -> bool,
+    ) -> Result<Vec<T>, StorageError> {
+        let Some(index) = index else {
+            return Ok(Vec::new());
+        };
+        index.check_healthy()?;
+        let mut results = Vec::with_capacity(primary_keys.len());
+        for pk in primary_keys {
+            let Some(data) = index.healthy_wait(self.storage.get(&pk)).await?? else {
+                continue;
+            };
+            let record: T = serde_json::from_slice(&data).map_err(|e| {
+                StorageError::Deserialization(format!("Failed to deserialize: {}", e))
+            })?;
+            if index_values_of(&record)?
+                .iter()
+                .any(|(f, v)| *f == field && keep(v))
+            {
+                results.push(record);
             }
         }
-        keys
+        index.check_healthy()?;
+        Ok(results)
+    }
+
+    /// Takes `T`'s collection `coll` for a read-modify-write ([`im::Exclusive`]), managed
+    /// by `IndexedStorage` first ([`Self::manage`]).
+    async fn hold_collection<T: Indexed + Collection>(
+        &self,
+        coll: CollectionId,
+    ) -> Result<im::Exclusive, StorageError> {
+        let index = self.field_indexes.collection(coll, &T::persisted_name());
+        self.manage(coll, &index, IndexSpec::of::<T>()).await?;
+        im::exclusive(
+            &*self.storage,
+            &self.field_indexes,
+            coll,
+            &T::persisted_name(),
+            IndexSpec::of::<T>(),
+        )
+        .await
+    }
+
+    /// Before a typed write to `coll`: marks it as managed by `IndexedStorage` in the
+    /// catalog, once per collection and storage ([`im::adopt`]).
+    async fn manage(
+        &self,
+        coll: CollectionId,
+        index: &CollectionIndex,
+        spec: IndexSpec,
+    ) -> Result<(), StorageError> {
+        if index.is_marked() {
+            return Ok(());
+        }
+        // Not enough that the catalog has the mark: a cancelled or unconfirmed `adopt` may
+        // have written it, with a name-based write admitted before it landed still out.
+        let mark = self.catalog.mark_indexed(&index.name);
+        im::adopt(&*self.storage, index, coll, spec, mark).await
+    }
+
+    /// Commits `writes` to `T`'s collection `coll`. `want_existed`: see [`im::commit`].
+    async fn commit_one<T: Indexed + Collection>(
+        &self,
+        (coll, index): (CollectionId, Arc<CollectionIndex>),
+        writes: im::Writes,
+        want_existed: bool,
+    ) -> Result<im::CommittedList, StorageError> {
+        let group = CollectionWrites {
+            coll,
+            name: index.name.clone(),
+            spec: IndexSpec::of::<T>(),
+            writes,
+            index: Some(index),
+        };
+        self.commit_groups(smallvec::smallvec![group], None, want_existed)
+            .await
+    }
+
+    /// `T`'s collection id and indexes, the collection allocated if `allocate`, and the
+    /// catalog's "managed" mark written; `None` if it does not exist and `allocate` is
+    /// false. Cached per type after the first call.
+    async fn resolve<T: Indexed + Collection>(
+        &self,
+        allocate: bool,
+    ) -> Result<Option<(CollectionId, Arc<CollectionIndex>)>, StorageError> {
+        let ty = std::any::TypeId::of::<T>();
+        if let Some(hit) = self.resolved.pin().get(&ty) {
+            return Ok(Some(hit.clone()));
+        }
+        let json = crate::catalog::ValueEncoding::Json;
+        let Allocation { id: coll, created } = if allocate {
+            let ty = CollectionType::of::<T>().with_encoding(json);
+            self.catalog.id_for_type(ty, &T::persisted_name()).await?
+        } else {
+            match self.catalog.lookup_for_encoded::<T>(json).await? {
+                Some(found) => Allocation {
+                    id: found.id,
+                    created: false,
+                },
+                None => return Ok(None),
+            }
+        };
+        let index = self.field_indexes.collection(coll, &T::persisted_name());
+        if created {
+            im::adopt_new(&index, IndexSpec::of::<T>()).await?;
+        } else {
+            self.manage(coll, &index, IndexSpec::of::<T>()).await?;
+        }
+        self.resolved.pin().insert(ty, (coll, index.clone()));
+        Ok(Some((coll, index)))
+    }
+
+    /// Canonical records after a bulk hold drained every prior registered mutation.
+    async fn scan_held<T: Indexed + Collection + DeserializeOwned>(
+        &self,
+        held: &im::Exclusive,
+        coll: CollectionId,
+    ) -> Result<Vec<(Vec<u8>, T)>, StorageError> {
+        let prefix = collection_prefix(&[], coll);
+        let rows = held
+            .index()
+            .healthy_wait(self.storage.scan_prefix(&prefix))
+            .await??;
+        rows.into_iter()
+            .map(|(key, data)| {
+                let record = serde_json::from_slice(&data).map_err(|e| {
+                    StorageError::Deserialization(format!("Failed to deserialize: {}", e))
+                })?;
+                Ok((key, record))
+            })
+            .collect()
+    }
+
+    fn group<T: Indexed + Collection>(coll: CollectionId, writes: im::Writes) -> CollectionWrites {
+        CollectionWrites {
+            coll,
+            name: Arc::from(T::persisted_name()),
+            spec: IndexSpec::of::<T>(),
+            writes,
+            index: None,
+        }
+    }
+
+    /// The one write path (KEY-02, [`im::commit`]): unique indexes checked and the write
+    /// registered in a short critical section, submitted and acknowledged outside every
+    /// lock, index entries moved after the acknowledgement. Emits a change event per stored
+    /// or deleted record.
+    async fn commit_groups(
+        &self,
+        groups: im::Groups,
+        held: Option<im::Exclusive>,
+        want_existed: bool,
+    ) -> Result<im::CommittedList, StorageError> {
+        // Capture event eligibility before choosing an exact deletion-existence fence.
+        // A new subscriber during an admission-only delete cannot get speculative effects.
+        let emit_events = self.change_tx.receiver_count() > 0;
+        let want_existed = want_existed
+            || (emit_events
+                && groups
+                    .iter()
+                    .any(|group| group.writes.iter().any(|write| write.next.is_none())));
+        let done = im::commit(
+            self.storage.clone(),
+            &self.field_indexes,
+            groups,
+            held,
+            want_existed,
+            if emit_events {
+                im::PayloadRetention::Retain
+            } else {
+                im::PayloadRetention::Transfer
+            },
+        )
+        .await?;
+        if emit_events {
+            for c in &done {
+                // Ignore send errors: a subscriber may have gone since the count.
+                let _ = self.change_tx.send(match c.kind {
+                    im::WriteKind::Put => ChangeEvent::Inserted {
+                        collection: c.collection.to_string(),
+                        id: id_of(&c.pk),
+                        data: c
+                            .data
+                            .as_ref()
+                            .ok_or_else(|| {
+                                StorageError::Internal(
+                                    "acknowledged insertion has no retained event payload".into(),
+                                )
+                            })?
+                            .to_vec(),
+                    },
+                    im::WriteKind::Delete if c.existed => ChangeEvent::Deleted {
+                        collection: c.collection.to_string(),
+                        id: id_of(&c.pk),
+                    },
+                    im::WriteKind::Delete => continue,
+                });
+            }
+        }
+        Ok(done)
+    }
+
+    /// A put of `record` into collection `coll`.
+    fn put_write<T: Indexed + Collection>(
+        coll: CollectionId,
+        record: &T,
+    ) -> Result<PendingWrite, StorageError> {
+        let mut data = crate::record_json::to_vec(record).map_err(|e| {
+            StorageError::Serialization(format!("Failed to serialize record: {}", e))
+        })?;
+        // Normalize once before either Retain or Transfer owns serializer bytes.
+        data.shrink_to_fit();
+        Ok(PendingWrite::new(
+            encode_record_key(&[], coll, record.id())?,
+            Some(NextRecord {
+                data: bytes::Bytes::from(data),
+                values: index_values_of(record)?,
+            }),
+        ))
+    }
+
+    /// Stores `records` (replacing any stored under their ids) as one write; returns what
+    /// each distinct key's write did. `want_existed`: see [`im::commit`].
+    async fn put_records<'r, T: Indexed + Collection + 'r>(
+        &self,
+        records: impl IntoIterator<Item = &'r T>,
+        want_existed: bool,
+    ) -> Result<im::CommittedList, StorageError> {
+        let hit = (self.resolved.pin())
+            .get(&std::any::TypeId::of::<T>())
+            .cloned();
+        let coll = hit.as_ref().map_or(UNALLOCATED, |(coll, _)| *coll);
+        let mut writes = records
+            .into_iter()
+            .map(|record| Self::put_write(coll, record))
+            .collect::<Result<im::Writes, _>>()?;
+        let resolved = match hit {
+            Some(resolved) => resolved,
+            None => {
+                let group = Self::group::<T>(UNALLOCATED, writes);
+                let checked = im::check_first(&*self.storage, smallvec::smallvec![group])?;
+                let resolved = self.resolve::<T>(true).await?.ok_or_else(|| {
+                    StorageError::Internal(
+                        "allocating indexed collection lookup returned no collection".into(),
+                    )
+                })?;
+                writes = checked.into_iter().flat_map(|g| g.writes).collect();
+                let prefix = crate::keys::collection_prefix(&[], resolved.0);
+                for write in &mut writes {
+                    write.pk = with_prefix(std::mem::take(&mut write.pk), &prefix);
+                }
+                resolved
+            }
+        };
+        self.commit_one::<T>(resolved, writes, want_existed).await
+    }
+
+    /// Deletes the records stored under `ids` as one write.
+    async fn delete_ids<'r, T: Indexed + Collection + 'r>(
+        &self,
+        ids: impl IntoIterator<Item = &'r T::Id>,
+    ) -> Result<im::CommittedList, StorageError> {
+        let Some(resolved) = self.resolve::<T>(false).await? else {
+            // The collection was never written, so neither was any record of it.
+            return Ok(im::CommittedList::new());
+        };
+        let writes = ids
+            .into_iter()
+            .map(|id| {
+                Ok(PendingWrite::new(
+                    encode_record_key(&[], resolved.0, id)?,
+                    None,
+                ))
+            })
+            .collect::<Result<im::Writes, StorageError>>()?;
+        self.commit_one::<T>(resolved, writes, false).await
     }
 
     /// Start a transaction for atomic operations
@@ -3666,36 +4044,12 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         storage: Arc<S>,
         index_path: P,
     ) -> Result<Self, StorageError> {
-        let (change_tx, _) = tokio::sync::broadcast::channel(1024);
-
-        let indexes = match tokio::fs::read(index_path.as_ref()).await {
-            Ok(data) => {
-                let (persisted, _): (PersistedIndexes, _) =
-                    bincode::serde::decode_from_slice(&data, bincode::config::standard())
-                        .map_err(|e| StorageError::Deserialization(format!("Index file: {}", e)))?;
-                persisted.collections
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // No index file yet, start fresh
-                BTreeMap::new()
-            }
-            Err(e) => {
-                return Err(StorageError::BackendError(format!(
-                    "Failed to read index file: {}",
-                    e
-                )));
-            }
-        };
-
-        Ok(Self {
-            storage,
-            indexes: Arc::new(RwLock::new(indexes)),
-            lock_free_indexes: Arc::new(DashMap::new()),
-            lock_free_text_indexes: Arc::new(DashMap::new()),
-            change_tx,
-            sync_path: Some(index_path.as_ref().to_path_buf()),
-            shutdown_tx: None,
-        })
+        let mut db = Self::new(storage);
+        if let Some(persisted) = Self::read_index_file(index_path.as_ref()).await? {
+            db.restore_unmaintained(persisted).await;
+        }
+        db.sync_path = Some(index_path.as_ref().to_path_buf());
+        Ok(db)
     }
 
     /// Start background auto-sync of indexes to disk
@@ -3783,22 +4137,18 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             None => return, // No path configured, can't auto-sync
         };
 
-        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
         self.shutdown_tx = Some(shutdown_tx);
 
         let indexes = Arc::clone(&self.indexes);
+        let fields = Arc::clone(&self.field_indexes);
 
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(interval) => {
                         // Save indexes
-                        let idx = indexes.read().await;
-                        let persisted = PersistedIndexes {
-                            version: 1,
-                            collections: idx.clone(),
-                        };
-                        drop(idx); // Release lock before IO
+                        let persisted = Self::snapshot_indexes(&indexes, &fields).await;
 
                         if let Ok(data) = bincode::serde::encode_to_vec(&persisted, bincode::config::standard()) {
                             let temp_path = sync_path.with_extension("db.tmp");
@@ -3807,11 +4157,8 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
                             }
                         }
                     }
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
+                    // Explicit stop and dropping the owner both end the task.
+                    _ = &mut shutdown_rx => break,
                 }
             }
         });
@@ -3820,7 +4167,25 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     /// Stop background auto-sync
     pub fn stop_auto_sync(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(true);
+            let _ = tx.send(());
+        }
+    }
+
+    async fn snapshot_indexes(
+        indexes: &RwLock<BTreeMap<String, MemoryIndex>>,
+        fields: &IndexRegistry,
+    ) -> PersistedIndexes {
+        let mut collections = indexes.read().await.clone();
+        // Field postings are for inspection. Load rebuilds them from canonical records.
+        for index in fields.all() {
+            collections
+                .entry(index.name.to_string())
+                .or_default()
+                .indexes = index.read(|fields| fields.export()).unwrap_or_default();
+        }
+        PersistedIndexes {
+            version: 1,
+            collections,
         }
     }
 
@@ -3903,50 +4268,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         &self,
         index_path: P,
     ) -> Result<(), StorageError> {
-        // Collect data from lock-free indexes to persist
-        // We prioritize lock_free_indexes as they contain the most recent data (including batch inserts)
-        let mut collections_map = BTreeMap::new();
-
-        for entry in self.lock_free_indexes.iter() {
-            let col_name = entry.key().clone();
-            let col_idx = entry.value();
-
-            let mut mem_index = MemoryIndex::default();
-
-            // Convert field indexes
-            for field_entry in col_idx.iter() {
-                let field = field_entry.key().clone();
-                let values_map = field_entry.value();
-
-                let mut field_btree = BTreeMap::new();
-                for val_entry in values_map.iter() {
-                    field_btree.insert(val_entry.key().clone(), val_entry.value().clone());
-                }
-                mem_index.indexes.insert(field, field_btree);
-            }
-
-            // Convert text indexes
-            if let Some(text_col) = self.lock_free_text_indexes.get(&col_name) {
-                for field_entry in text_col.iter() {
-                    let field = field_entry.key().clone();
-                    let tokens_map = field_entry.value();
-
-                    let mut token_btree = BTreeMap::new();
-                    for token_entry in tokens_map.iter() {
-                        token_btree.insert(token_entry.key().clone(), token_entry.value().clone());
-                    }
-                    mem_index.text_indexes.insert(field, token_btree);
-                }
-            }
-
-            collections_map.insert(col_name, mem_index);
-        }
-
-        let persisted = PersistedIndexes {
-            version: 1,
-            collections: collections_map,
-        };
-
+        let persisted = Self::snapshot_indexes(&self.indexes, &self.field_indexes).await;
         let data = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
             .map_err(|e| StorageError::Serialization(format!("Index serialization: {}", e)))?;
 
@@ -3965,64 +4287,68 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         Ok(())
     }
 
+    /// Restores the compound and full-text indexes saved by [`Self::save_indexes`].
+    ///
+    /// Field (`#[index]`) indexes in the file are **not** restored: they are always
+    /// rebuilt from the stored records on a collection's first use (KEY-04), because a file
+    /// older than the data would hide records from `query_by` and let a unique index admit
+    /// a duplicate.
     pub async fn load_indexes<P: AsRef<std::path::Path>>(
         &self,
         index_path: P,
     ) -> Result<(), StorageError> {
-        let path = index_path.as_ref();
-        let data = tokio::fs::read(path)
-            .await
-            .map_err(|e| StorageError::BackendError(format!("Failed to read index file: {}", e)))?;
-
-        let persisted: PersistedIndexes =
-            bincode::serde::decode_from_slice(&data, bincode::config::standard())
-                .map_err(|e| {
-                    StorageError::Deserialization(format!("Index deserialization: {}", e))
-                })?
-                .0;
-
-        // 1. Restore legacy indexes
-        let mut indexes_lock = self.indexes.write().await;
-        *indexes_lock = persisted.collections.clone();
-
-        // 2. Restore lock-free indexes
-        self.lock_free_indexes.clear();
-        self.lock_free_text_indexes.clear();
-
-        for (col_name, mem_index) in &persisted.collections {
-            // Restore field values indexes
-            let col_idx = self.lock_free_indexes.entry(col_name.clone()).or_default();
-
-            for (field, values) in &mem_index.indexes {
-                let field_idx = col_idx.entry(field.clone()).or_default();
-                for (val, keys) in values {
-                    field_idx.insert(val.clone(), keys.clone());
-                }
-            }
-
-            // Restore text indexes
-            let text_col_idx = self
-                .lock_free_text_indexes
-                .entry(col_name.clone())
-                .or_default();
-
-            for (field, tokens) in &mem_index.text_indexes {
-                let field_idx = text_col_idx.entry(field.clone()).or_default();
-                for (token, keys) in tokens {
-                    field_idx.insert(token.clone(), keys.clone());
-                }
-            }
-        }
-
+        let persisted = Self::read_index_file(index_path.as_ref())
+            .await?
+            .ok_or_else(|| {
+                StorageError::BackendError(format!(
+                    "Failed to read index file: {} does not exist",
+                    index_path.as_ref().display()
+                ))
+            })?;
+        self.restore_unmaintained(persisted).await;
         Ok(())
     }
 
-    /// Get number of indexed records per collection
+    /// A saved index file; `None` if there is none.
+    async fn read_index_file(
+        path: &std::path::Path,
+    ) -> Result<Option<PersistedIndexes>, StorageError> {
+        let data = match tokio::fs::read(path).await {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(StorageError::BackendError(format!(
+                    "Failed to read index file: {}",
+                    e
+                )))
+            }
+        };
+        // Bounded decode (Task 2.23): the file is read from disk, so untrusted.
+        let (persisted, _): (PersistedIndexes, _) = prkdb_types::codec::decode_serde_file(&data)
+            .map_err(|e| StorageError::Deserialization(format!("Index file: {}", e)))?;
+        Ok(Some(persisted))
+    }
+
+    /// Installs a saved file's compound and full-text indexes; its field indexes are
+    /// dropped (see [`Self::load_indexes`]).
+    async fn restore_unmaintained(&self, persisted: PersistedIndexes) {
+        let mut legacy = self.indexes.write().await;
+        legacy.clear();
+        for (name, mut mem_index) in persisted.collections {
+            mem_index.indexes.clear();
+            legacy.insert(name, mem_index);
+        }
+    }
+
+    /// Number of indexed records per collection, for the collections used so far.
     pub async fn index_stats(&self) -> BTreeMap<String, usize> {
-        let indexes = self.indexes.read().await;
-        indexes
-            .iter()
-            .map(|(name, idx)| (name.clone(), idx.all_keys().len()))
+        self.field_indexes
+            .all()
+            .into_iter()
+            .map(|index| {
+                let count = index.read(|f| f.record_count()).unwrap_or(0);
+                (index.name.to_string(), count)
+            })
             .collect()
     }
 
@@ -4125,31 +4451,28 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         T: Indexed + Collection + DeserializeOwned,
         F: Fn(&T) -> &str,
     {
-        let collection_name = std::any::type_name::<T>();
-        let all_records: Vec<T> = self.all().await?;
+        let collection_name = T::persisted_name();
+        let all_records = self.scan_collection::<T>().await?;
 
         let mut indexes = self.indexes.write().await;
         let collection_index = indexes
-            .entry(collection_name.to_string())
+            .entry(collection_name.into_owned())
             .or_insert_with(MemoryIndex::new);
 
+        collection_index.text_indexes.remove(field);
         let mut count = 0;
-        for record in &all_records {
+        for (primary_key, record) in &all_records {
             let text = text_fn(record);
-            let primary_key = serde_json::to_vec(record.id()).map_err(|e| {
-                StorageError::Serialization(format!("Failed to serialize id: {}", e))
-            })?;
-            collection_index.add_text(field, text, &primary_key);
+            collection_index.add_text(field, text, primary_key);
             count += 1;
         }
 
         Ok(count)
     }
 
-    /// Search full-text index (lock-free)
+    /// Search full-text index
     ///
     /// Returns records ranked by relevance (number of matching tokens)
-    /// Uses lock-free DashMap for concurrent text search.
     ///
     /// # Example
     /// ```no_run
@@ -4230,84 +4553,29 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         field: &str,
         query: &str,
     ) -> Result<Vec<T>, StorageError> {
-        let collection_name = std::any::type_name::<T>();
-
-        // Tokenize query (simple whitespace split + lowercase)
-        let tokens: Vec<String> = query.split_whitespace().map(|s| s.to_lowercase()).collect();
-
-        if tokens.is_empty() {
+        let collection_name = T::persisted_name();
+        let Some(coll) = self.catalog.lookup_for::<T>().await? else {
             return Ok(Vec::new());
-        }
+        };
+        let index = self.field_indexes.collection(coll, &collection_name);
+        index.check_healthy()?;
 
-        // Score primary keys by number of matching tokens (lock-free!)
-        let mut scores: std::collections::HashMap<Vec<u8>, usize> =
-            std::collections::HashMap::new();
-
-        if let Some(col_idx) = self.lock_free_text_indexes.get(collection_name) {
-            if let Some(field_idx) = col_idx.get(field) {
-                for token in &tokens {
-                    if let Some(keys) = field_idx.get(token) {
-                        for key in keys.value() {
-                            *scores.entry(key.clone()).or_default() += 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Sort by score descending
-        let mut ranked: Vec<_> = scores.into_iter().collect();
-        ranked.sort_by_key(|(_, score)| Reverse(*score));
-
-        // Fetch records
-        let mut results = Vec::new();
-        for (primary_key, _score) in ranked {
-            if let Ok(Some(data)) = self.storage.get(&primary_key).await {
-                if let Ok(record) = serde_json::from_slice::<T>(&data) {
-                    results.push(record);
-                }
-            }
-        }
-
-        Ok(results)
+        let ranked = index
+            .healthy_wait(self.indexes.read())
+            .await?
+            .get(collection_name.as_ref())
+            .map(|idx| idx.search_text(field, query))
+            .unwrap_or_default();
+        self.fetch_records(&index, ranked.into_iter().map(|(key, _)| key).collect())
+            .await
     }
 
-    /// Insert a record with automatic index updates
-    ///
-    /// Uses lock-free DashMap for concurrent index updates.
+    /// Insert a record with automatic index updates. Over an existing id the record is
+    /// replaced. Fails with [`StorageError::UniqueViolation`], writing nothing, if a
+    /// `#[index(unique)]` field's value is held by another record.
     pub async fn insert<T: Indexed + Collection>(&self, record: &T) -> Result<(), StorageError> {
-        let collection_name = std::any::type_name::<T>().to_string();
-        let primary_key = serde_json::to_vec(record.id())
-            .map_err(|e| StorageError::Serialization(format!("Failed to serialize id: {}", e)))?;
-        let data = serde_json::to_vec(record).map_err(|e| {
-            StorageError::Serialization(format!("Failed to serialize record: {}", e))
-        })?;
-
-        // Store the main record
-        self.storage.put(&primary_key, &data).await?;
-
-        // Lock-free index update using DashMap
-        let collection_idx = self
-            .lock_free_indexes
-            .entry(collection_name.clone())
-            .or_default();
-
-        for (field, value) in record.index_values() {
-            let field_idx = collection_idx.entry(field.to_string()).or_default();
-            field_idx
-                .entry(value)
-                .or_default()
-                .push(primary_key.clone());
-        }
-
-        // Emit change event (ignore if no subscribers)
-        let _ = self.change_tx.send(ChangeEvent::Inserted {
-            collection: collection_name,
-            id: primary_key,
-            data,
-        });
-
-        Ok(())
+        // Over an existing id this replaces the record, and its index entries with it.
+        self.put_records([record], false).await.map(|_| ())
     }
 
     /// Insert a record with lifecycle hooks
@@ -4628,18 +4896,47 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     where
         T: Indexed + Collection + prkdb_types::Timestamped,
     {
-        let primary_key = serde_json::to_vec(record.id())
-            .map_err(|e| StorageError::Serialization(format!("Failed to serialize id: {}", e)))?;
-
-        let exists = self.storage.get(&primary_key).await?.is_some();
-
+        let (coll, index) = self.resolve::<T>(true).await?.ok_or_else(|| {
+            StorageError::Internal(
+                "allocating indexed collection lookup returned no collection".into(),
+            )
+        })?;
+        let pk = encode_record_key(&[], coll, record.id())?;
+        let held = im::reserve(
+            &*self.storage,
+            &self.field_indexes,
+            coll,
+            &index.name,
+            IndexSpec::of::<T>(),
+            vec![pk.clone().into()],
+        )
+        .await
+        .map_err(im::callback_not_run)?;
+        let exists = held
+            .index()
+            .healthy_wait(self.storage.get(&pk))
+            .await
+            .map_err(im::callback_not_run)??
+            .is_some();
         if exists {
-            record.touch(); // Just update updated_at
+            record.touch();
         } else {
-            record.init_timestamps(); // Set both
+            record.init_timestamps();
         }
-
-        self.upsert(record).await
+        let write = Self::put_write(coll, record)?;
+        if &*write.pk != pk.as_slice() {
+            return Err(StorageError::Validation(
+                "timestamp callbacks must preserve the primary key".into(),
+            ));
+        }
+        // Carry the same reservation through registration; reacquiring it would deadlock.
+        self.commit_groups(
+            smallvec::smallvec![Self::group::<T>(coll, smallvec::smallvec![write])],
+            Some(held),
+            false,
+        )
+        .await?;
+        Ok(exists)
     }
 
     /// Upsert a record (insert or update if exists)
@@ -4722,21 +5019,10 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     /// # }
     /// ```
     pub async fn upsert<T: Indexed + Collection>(&self, record: &T) -> Result<bool, StorageError> {
-        let primary_key = serde_json::to_vec(record.id())
-            .map_err(|e| StorageError::Serialization(format!("Failed to serialize id: {}", e)))?;
-
-        // Check if exists
-        let exists = self.storage.get(&primary_key).await?.is_some();
-
-        if exists {
-            // Delete old record first (to update indexes correctly)
-            self.delete(record).await?;
-        }
-
-        // Insert new record
-        self.insert(record).await?;
-
-        Ok(exists) // true if updated, false if inserted
+        // The prior record is read under the collection's write lock and its index entries
+        // replaced by the new record's (KEY-02).
+        let done = self.put_records([record], true).await?;
+        Ok(done.iter().any(|c| c.existed)) // true if updated, false if inserted
     }
 
     /// Check if a record exists by ID
@@ -4817,10 +5103,13 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     /// # }
     /// ```
     pub async fn exists<T: Collection>(&self, id: &T::Id) -> Result<bool, StorageError> {
-        let primary_key = serde_json::to_vec(id)
-            .map_err(|e| StorageError::Serialization(format!("Failed to serialize id: {}", e)))?;
-
-        Ok(self.storage.get(&primary_key).await?.is_some())
+        match self.existing_key::<T>(id).await? {
+            Some((primary_key, index)) => Ok(index
+                .healthy_wait(self.storage.get(&primary_key))
+                .await??
+                .is_some()),
+            None => Ok(false),
+        }
     }
 
     /// Update a record using a closure
@@ -4909,18 +5198,43 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         T: Indexed + Collection + DeserializeOwned,
         F: FnOnce(&mut T),
     {
-        // Load existing record
-        let mut record = match self.get::<T>(id).await? {
-            Some(r) => r,
-            None => return Ok(None),
+        let Some((coll, _)) = self.resolve::<T>(false).await? else {
+            return Ok(None);
         };
-
-        // Apply update
+        let pk = encode_record_key(&[], coll, id)?;
+        let held = im::reserve(
+            &*self.storage,
+            &self.field_indexes,
+            coll,
+            &T::persisted_name(),
+            IndexSpec::of::<T>(),
+            vec![pk.clone().into()],
+        )
+        .await
+        .map_err(im::callback_not_run)?;
+        let current = held
+            .index()
+            .healthy_wait(self.storage.get(&pk))
+            .await
+            .map_err(im::callback_not_run)??;
+        let Some(data) = current else {
+            return Ok(None);
+        };
+        let mut record: T = serde_json::from_slice(&data)
+            .map_err(|e| StorageError::Deserialization(format!("Failed to deserialize: {}", e)))?;
         update_fn(&mut record);
-
-        // Save (upsert handles index updates)
-        self.upsert(&record).await?;
-
+        let write = Self::put_write(coll, &record)?;
+        if &*write.pk != pk.as_slice() {
+            return Err(StorageError::Validation(
+                "update callbacks must preserve the primary key".into(),
+            ));
+        }
+        self.commit_groups(
+            smallvec::smallvec![Self::group::<T>(coll, smallvec::smallvec![write])],
+            Some(held),
+            false,
+        )
+        .await?;
         Ok(Some(record))
     }
 
@@ -5009,13 +5323,10 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     where
         T: Indexed + Collection + DeserializeOwned + prkdb_types::SoftDeletable,
     {
-        if let Some(mut record) = self.get::<T>(id).await? {
-            record.mark_deleted();
-            self.upsert(&record).await?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        Ok(self
+            .update::<T, _>(id, |record| record.mark_deleted())
+            .await?
+            .is_some())
     }
 
     /// Restore a soft-deleted record
@@ -5098,13 +5409,10 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     where
         T: Indexed + Collection + DeserializeOwned + prkdb_types::SoftDeletable,
     {
-        if let Some(mut record) = self.get::<T>(id).await? {
-            record.restore();
-            self.upsert(&record).await?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        Ok(self
+            .update::<T, _>(id, |record| record.restore())
+            .await?
+            .is_some())
     }
 
     /// Query only active (non-deleted) records
@@ -5190,34 +5498,20 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         Ok(all.into_iter().filter(|r| r.is_active()).collect())
     }
 
-    /// Query by indexed field
-    ///
-    /// Uses lock-free DashMap for concurrent access.
+    /// Query by indexed field. Every returned record is re-checked against `value`.
     pub async fn query_by<T: Indexed + Collection + DeserializeOwned>(
         &self,
         field: &str,
         value: &impl Serialize,
     ) -> Result<Vec<T>, StorageError> {
-        let collection_name = std::any::type_name::<T>();
-        let search_value = serde_json::to_vec(value).map_err(|e| {
-            StorageError::Serialization(format!("Failed to serialize query value: {}", e))
-        })?;
-
-        // Lock-free DashMap lookup
-        let primary_keys = self.query_lockfree_index(collection_name, field, &search_value);
-
-        // Fetch records
-        let mut results = Vec::new();
-        for pk in primary_keys {
-            if let Some(data) = self.storage.get(&pk).await? {
-                let record: T = serde_json::from_slice(&data).map_err(|e| {
-                    StorageError::Deserialization(format!("Failed to deserialize: {}", e))
-                })?;
-                results.push(record);
-            }
-        }
-
-        Ok(results)
+        let value = encode_query_value(value)?;
+        let (index, primary_keys) = self
+            .index_keys::<T>(|fields| fields.lookup(field, &value))
+            .await?;
+        self.fetch_matching(index.as_deref(), primary_keys, field, |v| {
+            v == value.as_slice()
+        })
+        .await
     }
 
     /// Query for unique index (returns Option)
@@ -5230,36 +5524,11 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         Ok(results.into_iter().next())
     }
 
-    /// Delete a record and update indexes
-    ///
-    /// Uses lock-free DashMap for concurrent index updates.
+    /// Delete the record stored under `record`'s id and its index entries.
     pub async fn delete<T: Indexed + Collection>(&self, record: &T) -> Result<(), StorageError> {
-        let collection_name = std::any::type_name::<T>().to_string();
-        let primary_key = serde_json::to_vec(record.id())
-            .map_err(|e| StorageError::Serialization(format!("Failed to serialize id: {}", e)))?;
-
-        // Remove from lock-free DashMap indexes
-        if let Some(col_idx) = self.lock_free_indexes.get(&collection_name) {
-            for (field, value) in record.index_values() {
-                if let Some(field_idx) = col_idx.get(field) {
-                    field_idx.alter(&value, |_, mut keys| {
-                        keys.retain(|k| k != &primary_key);
-                        keys
-                    });
-                }
-            }
-        }
-
-        // Delete main record
-        self.storage.delete(&primary_key).await?;
-
-        // Emit change event (ignore if no subscribers)
-        let _ = self.change_tx.send(ChangeEvent::Deleted {
-            collection: collection_name,
-            id: primary_key,
-        });
-
-        Ok(())
+        // Deletes by id; the index entries removed are the stored record's, whatever
+        // `record`'s other fields say (KEY-02).
+        self.delete_ids::<T>([record.id()]).await.map(|_| ())
     }
 
     /// Get by primary key
@@ -5270,10 +5539,10 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     where
         T::Id: Serialize,
     {
-        let primary_key = serde_json::to_vec(id)
-            .map_err(|e| StorageError::Serialization(format!("Failed to serialize id: {}", e)))?;
-
-        match self.storage.get(&primary_key).await? {
+        let Some((primary_key, index)) = self.existing_key::<T>(id).await? else {
+            return Ok(None);
+        };
+        match index.healthy_wait(self.storage.get(&primary_key)).await?? {
             Some(data) => {
                 let record: T = serde_json::from_slice(&data).map_err(|e| {
                     StorageError::Deserialization(format!("Failed to deserialize: {}", e))
@@ -5284,7 +5553,8 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         }
     }
 
-    /// Query by range on indexed field
+    /// Query by range on indexed field: from `start` up to, not including, `end`
+    /// ([`Self::query_range_lockfree`] includes both).
     /// Uses BTreeMap's efficient range iteration - O(log n + k) where k = results
     pub async fn query_range<T: Indexed + Collection + DeserializeOwned>(
         &self,
@@ -5292,30 +5562,25 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         start: &impl Serialize,
         end: &impl Serialize,
     ) -> Result<Vec<T>, StorageError> {
-        let collection_name = std::any::type_name::<T>();
-        let start_bytes = serde_json::to_vec(start).map_err(|e| {
-            StorageError::Serialization(format!("Failed to serialize start: {}", e))
-        })?;
-        let end_bytes = serde_json::to_vec(end)
-            .map_err(|e| StorageError::Serialization(format!("Failed to serialize end: {}", e)))?;
-
-        // Get matching primary keys from index
-        let primary_keys = {
-            let indexes = self.indexes.read().await;
-            indexes
-                .get(collection_name)
-                .map(|idx| idx.query_range(field, &start_bytes, &end_bytes))
-                .unwrap_or_default()
-        };
-
-        // Fetch records
-        self.fetch_records(primary_keys).await
+        let start = encode_query_value(start)?;
+        let end = encode_query_value(end)?;
+        let (index, primary_keys) = self
+            .index_keys::<T>(|fields| {
+                fields.range(
+                    field,
+                    std::ops::Bound::Included(&start),
+                    std::ops::Bound::Excluded(&end),
+                )
+            })
+            .await?;
+        self.fetch_matching(index.as_deref(), primary_keys, field, |v| {
+            v >= start.as_slice() && v < end.as_slice()
+        })
+        .await
     }
 
-    /// Lock-free range query on indexed field
-    ///
-    /// Uses DashMap for concurrent access. Results are sorted by value.
-    /// Slightly slower than BTreeMap range due to post-sorting, but lock-free.
+    /// Range query on an indexed field, both bounds inclusive. Results are in value order;
+    /// values sort as values (numbers numerically), not as their JSON text.
     ///
     /// # Example
     /// ```no_run
@@ -5397,36 +5662,24 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         start: &impl Serialize,
         end: &impl Serialize,
     ) -> Result<Vec<T>, StorageError> {
-        let collection_name = std::any::type_name::<T>();
-        let start_bytes = serde_json::to_vec(start).map_err(|e| {
-            StorageError::Serialization(format!("Failed to serialize start: {}", e))
-        })?;
-        let end_bytes = serde_json::to_vec(end)
-            .map_err(|e| StorageError::Serialization(format!("Failed to serialize end: {}", e)))?;
-
-        // Collect matching primary keys from lock-free DashMap
-        let mut primary_keys = Vec::new();
-
-        if let Some(col_idx) = self.lock_free_indexes.get(collection_name) {
-            if let Some(field_idx) = col_idx.get(field) {
-                for entry in field_idx.iter() {
-                    let value = entry.key();
-                    if value >= &start_bytes && value <= &end_bytes {
-                        primary_keys.extend(entry.value().clone());
-                    }
-                }
-            }
-        }
-
-        // Sort by key for consistent ordering
-        primary_keys.sort();
-        primary_keys.dedup();
-
-        // Fetch records
-        self.fetch_records(primary_keys).await
+        let start = encode_query_value(start)?;
+        let end = encode_query_value(end)?;
+        let (index, primary_keys) = self
+            .index_keys::<T>(|fields| {
+                fields.range(
+                    field,
+                    std::ops::Bound::Included(&start),
+                    std::ops::Bound::Included(&end),
+                )
+            })
+            .await?;
+        self.fetch_matching(index.as_deref(), primary_keys, field, |v| {
+            v >= start.as_slice() && v <= end.as_slice()
+        })
+        .await
     }
 
-    /// Query with cursor-based pagination (lock-free)
+    /// Query with cursor-based pagination
     ///
     /// Efficient for large datasets - only fetches `limit` records.
     /// Returns records and next cursor for continuation.
@@ -5517,33 +5770,18 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         cursor: Option<&[u8]>,
         limit: usize,
     ) -> Result<(Vec<T>, Option<Vec<u8>>), StorageError> {
-        let collection_name = std::any::type_name::<T>();
-        let search_value = serde_json::to_vec(value).map_err(|e| {
-            StorageError::Serialization(format!("Failed to serialize query value: {}", e))
-        })?;
+        let value = encode_query_value(value)?;
 
-        // Get matching primary keys from lock-free DashMap
-        let mut primary_keys = self.query_lockfree_index(collection_name, field, &search_value);
-
-        // Sort for consistent cursor behavior
-        primary_keys.sort();
-
-        // Apply cursor filter
-        let filtered_keys: Vec<Vec<u8>> = if let Some(last_key) = cursor {
-            primary_keys
-                .into_iter()
-                .filter(|k| k.as_slice() > last_key)
-                .collect()
-        } else {
-            primary_keys
-        };
-
-        // Take limit + 1 to determine if there are more results
-        let take_count = limit + 1;
-        let paginated: Vec<Vec<u8>> = filtered_keys.into_iter().take(take_count).collect();
-
-        let has_more = paginated.len() > limit;
-        let keys_to_fetch: Vec<Vec<u8>> = paginated.into_iter().take(limit).collect();
+        // Primary keys in key order, after the cursor.
+        let (index, primary_keys) = self
+            .index_keys::<T>(|fields| fields.lookup(field, &value))
+            .await?;
+        let mut keys_to_fetch = primary_keys;
+        if let Some(last_key) = cursor {
+            keys_to_fetch.retain(|key| key.as_slice() > last_key);
+        }
+        let has_more = keys_to_fetch.len() > limit;
+        keys_to_fetch.truncate(limit);
 
         // Get next cursor (last key of current page)
         let next_cursor = if has_more {
@@ -5552,8 +5790,11 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
             None
         };
 
-        // Fetch records
-        let records = self.fetch_records(keys_to_fetch).await?;
+        let records = self
+            .fetch_matching(index.as_deref(), keys_to_fetch, field, |v| {
+                v == value.as_slice()
+            })
+            .await?;
 
         Ok((records, next_cursor))
     }
@@ -5565,75 +5806,49 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         field: &str,
         prefix: &str,
     ) -> Result<Vec<T>, StorageError> {
-        let collection_name = std::any::type_name::<T>();
-        let prefix_bytes = serde_json::to_vec(prefix).map_err(|e| {
-            StorageError::Serialization(format!("Failed to serialize prefix: {}", e))
-        })?;
-
-        // Get matching primary keys from index
-        let primary_keys = {
-            let indexes = self.indexes.read().await;
-            indexes
-                .get(collection_name)
-                .map(|idx| idx.query_prefix(field, &prefix_bytes))
-                .unwrap_or_default()
-        };
-
-        // Fetch records
-        self.fetch_records(primary_keys).await
+        let prefix = encode_string_prefix(prefix);
+        let (index, primary_keys) = self
+            .index_keys::<T>(|fields| fields.prefix(field, &prefix))
+            .await?;
+        self.fetch_matching(index.as_deref(), primary_keys, field, |v| {
+            v.starts_with(&prefix)
+        })
+        .await
     }
 
     /// Filter all records using a predicate
     /// Note: This is O(n) - scans all records. Use indexed queries when possible.
     ///
-    /// Uses lock-free DashMap for concurrent access.
     pub async fn filter<T, F>(&self, predicate: F) -> Result<Vec<T>, StorageError>
     where
         T: Indexed + Collection + DeserializeOwned,
         F: Fn(&T) -> bool,
     {
-        let collection_name = std::any::type_name::<T>();
-
-        // Get all unique primary keys from DashMap (lock-free)
-        let mut primary_keys = std::collections::HashSet::new();
-        if let Some(col_idx) = self.lock_free_indexes.get(collection_name) {
-            for field_entry in col_idx.iter() {
-                for value_entry in field_entry.value().iter() {
-                    primary_keys.extend(value_entry.value().iter().cloned());
-                }
-            }
-        }
-
-        // Fetch and filter records
-        let mut results = Vec::new();
-        for pk in primary_keys {
-            if let Some(data) = self.storage.get(&pk).await? {
-                let record: T = serde_json::from_slice(&data).map_err(|e| {
-                    StorageError::Deserialization(format!("Failed to deserialize: {}", e))
-                })?;
-                if predicate(&record) {
-                    results.push(record);
-                }
-            }
-        }
-
-        Ok(results)
+        Ok(self
+            .scan_collection::<T>()
+            .await?
+            .into_iter()
+            .map(|(_, record)| record)
+            .filter(|record| predicate(record))
+            .collect())
     }
 
     /// Helper to fetch records by primary keys
     async fn fetch_records<T: DeserializeOwned>(
         &self,
+        index: &CollectionIndex,
         primary_keys: Vec<Vec<u8>>,
     ) -> Result<Vec<T>, StorageError> {
         let mut results = Vec::new();
         for pk in primary_keys {
-            if let Some(data) = self.storage.get(&pk).await? {
+            if let Some(data) = index.healthy_wait(self.storage.get(&pk)).await?? {
                 let record: T = serde_json::from_slice(&data).map_err(|e| {
                     StorageError::Deserialization(format!("Failed to deserialize: {}", e))
                 })?;
                 results.push(record);
             }
         }
+        index.check_healthy()?;
         Ok(results)
     }
 
@@ -5727,19 +5942,19 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         T: Indexed + Collection + DeserializeOwned,
         F: Fn(&T) -> Vec<String>,
     {
-        let collection_name = std::any::type_name::<T>();
-        let records: Vec<T> = self.all().await?;
+        let collection_name = T::persisted_name();
+        let records = self.scan_collection::<T>().await?;
         let count = records.len();
 
         let mut indexes = self.indexes.write().await;
         let collection_index = indexes
-            .entry(collection_name.to_string())
+            .entry(collection_name.into_owned())
             .or_insert_with(MemoryIndex::new);
+        // Rebuilt from the stored records: entries of an earlier build may be stale.
+        collection_index.compound_indexes.remove(index_name);
 
-        for record in &records {
-            let primary_key = serde_json::to_vec(record.id()).map_err(|e| {
-                StorageError::Serialization(format!("Failed to serialize id: {}", e))
-            })?;
+        for (primary_key, record) in records {
+            let record = &record;
 
             // Create composite key from multiple field values
             let fields = key_fn(record);
@@ -5833,20 +6048,24 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         index_name: &str,
         values: Vec<String>,
     ) -> Result<Vec<T>, StorageError> {
-        let collection_name = std::any::type_name::<T>();
+        let collection_name = T::persisted_name();
+        let Some(coll) = self.catalog.lookup_for::<T>().await? else {
+            return Ok(Vec::new());
+        };
+        let index = self.field_indexes.collection(coll, &collection_name);
         let composite_key = serde_json::to_vec(&values).map_err(|e| {
             StorageError::Serialization(format!("Failed to serialize compound key: {}", e))
         })?;
 
         let primary_keys = {
-            let indexes = self.indexes.read().await;
+            let indexes = index.healthy_wait(self.indexes.read()).await?;
             indexes
-                .get(collection_name)
+                .get(collection_name.as_ref())
                 .map(|idx| idx.query_compound(index_name, &composite_key))
                 .unwrap_or_default()
         };
 
-        self.fetch_records(primary_keys).await
+        self.fetch_records(&index, primary_keys).await
     }
 
     // =========================================================================
@@ -5857,7 +6076,7 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     ///
     /// This method is optimized for high throughput:
     /// - Bulk WAL write (single I/O operation for all records)
-    /// - Lock-free DashMap for concurrent index updates
+    /// - Unique values checked against the store and within the batch before the write
     /// - No RwLock contention - multiple threads can insert simultaneously
     ///
     /// # Performance
@@ -5948,54 +6167,16 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         if records.is_empty() {
             return Ok(0);
         }
-
-        let collection_name = std::any::type_name::<T>().to_string();
-
-        // Step 1: Serialize all records
-        let serialized: Vec<_> = records
-            .iter()
-            .map(|record| {
-                let primary_key = serde_json::to_vec(record.id()).map_err(|e| {
-                    StorageError::Serialization(format!("Failed to serialize id: {}", e))
-                })?;
-                let data = serde_json::to_vec(record).map_err(|e| {
-                    StorageError::Serialization(format!("Failed to serialize record: {}", e))
-                })?;
-                let index_values: Vec<(String, Vec<u8>)> = record
-                    .index_values()
-                    .into_iter()
-                    .map(|(f, v)| (f.to_string(), v))
-                    .collect();
-                Ok((primary_key, data, index_values))
-            })
-            .collect::<Result<Vec<_>, StorageError>>()?;
-
-        // Step 2: Bulk WAL write (single I/O operation!)
-        let wal_entries: Vec<(Vec<u8>, Vec<u8>)> = serialized
-            .iter()
-            .map(|(key, data, _)| (key.clone(), data.clone()))
-            .collect();
-        self.storage.put_batch(wal_entries).await?;
-
-        // Step 3: Lock-free index updates using DashMap
-        let collection_idx = self.lock_free_indexes.entry(collection_name).or_default();
-
-        for (primary_key, _data, index_values) in &serialized {
-            for (field, value) in index_values {
-                let field_idx = collection_idx.entry(field.clone()).or_default();
-                field_idx
-                    .entry(value.clone())
-                    .or_default()
-                    .push(primary_key.clone());
-            }
-        }
-
+        // One `submit_batch` (one WAL frame); unique values are checked against the
+        // indexes, in-flight writes and the rest of the batch before it is written.
+        self.put_records(records, false).await?;
         Ok(records.len())
     }
 
     /// Delete multiple records in a batch with automatic index updates
     ///
-    /// Optimized for bulk operations using parallel index removal.
+    /// Returns the number of accepted requested records, including duplicates and absent
+    /// ids. One `submit_batch` (one WAL frame) removes the stored records' index values.
     pub async fn delete_batch<T: Indexed + Collection + Send + Sync>(
         &self,
         records: &[T],
@@ -6003,64 +6184,20 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         if records.is_empty() {
             return Ok(0);
         }
-
-        let collection_name = std::any::type_name::<T>().to_string();
-
-        // Step 1: Collect all primary keys and prepare for deletion
-        let mut keys_to_delete = Vec::with_capacity(records.len());
-        let mut index_removals = Vec::with_capacity(records.len());
-
-        for record in records {
-            let primary_key = serde_json::to_vec(record.id()).map_err(|e| {
-                StorageError::Serialization(format!("Failed to serialize id: {}", e))
-            })?;
-            let index_values: Vec<_> = record
-                .index_values()
-                .into_iter()
-                .map(|(f, v)| (f.to_string(), v))
-                .collect();
-            keys_to_delete.push(primary_key.clone());
-            index_removals.push((primary_key, index_values));
-        }
-
-        // Step 2: Remove from lock-free DashMap indexes (parallel-safe)
-        if let Some(col_idx) = self.lock_free_indexes.get(&collection_name) {
-            for (primary_key, index_values) in &index_removals {
-                for (field, value) in index_values {
-                    if let Some(field_idx) = col_idx.get(field) {
-                        field_idx.alter(value, |_, mut keys| {
-                            keys.retain(|k| k != primary_key);
-                            keys
-                        });
-                    }
-                }
-            }
-        }
-
-        // Step 3: Delete from storage (individual deletes, as no bulk delete API)
-        for key in &keys_to_delete {
-            self.storage.delete(key).await?;
-        }
-
-        // Step 4: Emit delete events
-        for key in keys_to_delete {
-            let _ = self.change_tx.send(ChangeEvent::Deleted {
-                collection: collection_name.clone(),
-                id: key,
-            });
-        }
-
+        // One `submit_batch` (one WAL frame).
+        self.delete_ids::<T>(records.iter().map(|record| record.id()))
+            .await?;
         Ok(records.len())
     }
 
     /// Upsert multiple records in a batch (optimized)
     ///
-    /// Uses bulk operations to reduce overhead:
-    /// 1. Check which records already exist (lock-free index lookup)
-    /// 2. Use insert_batch for new records
-    /// 3. Update existing records individually
+    /// Checks unique values against the indexes, in-flight writes and the rest of the batch
+    /// (records may trade unique values among themselves), then writes every record as one
+    /// `submit_batch` (one WAL frame).
     ///
-    /// Returns count of updated records (vs newly inserted).
+    /// Returns the count of distinct existing keys updated. Prior existence is read
+    /// from canonical storage after all earlier writes to those keys have settled.
     pub async fn upsert_batch<T: Indexed + Collection + Clone>(
         &self,
         records: &[T],
@@ -6068,50 +6205,8 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         if records.is_empty() {
             return Ok(0);
         }
-
-        let collection_name = std::any::type_name::<T>();
-
-        // Step 1: Check which records exist using lock-free index
-        let mut new_records = Vec::with_capacity(records.len());
-        let mut existing_records = Vec::with_capacity(records.len() / 4); // Usually fewer updates
-
-        for record in records {
-            let pk = serde_json::to_vec(record.id()).map_err(|e| {
-                StorageError::Serialization(format!("Failed to serialize id: {}", e))
-            })?;
-
-            // Check if exists in lock-free index
-            let exists = if let Some(col_idx) = self.lock_free_indexes.get(collection_name) {
-                col_idx.iter().any(|field_entry| {
-                    field_entry
-                        .value()
-                        .iter()
-                        .any(|value_entry| value_entry.value().contains(&pk))
-                })
-            } else {
-                false
-            };
-
-            if exists {
-                existing_records.push(record.clone());
-            } else {
-                new_records.push(record.clone());
-            }
-        }
-
-        let updated_count = existing_records.len();
-
-        // Step 2: Bulk insert new records (highly optimized!)
-        if !new_records.is_empty() {
-            self.insert_batch(&new_records).await?;
-        }
-
-        // Step 3: Update existing records (need to reindex)
-        for record in &existing_records {
-            self.upsert(record).await?;
-        }
-
-        Ok(updated_count)
+        let done = self.put_records(records, true).await?;
+        Ok(done.iter().filter(|c| c.existed).count())
     }
 
     /// Delete all records matching a predicate
@@ -6196,10 +6291,30 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         T: Indexed + Collection + DeserializeOwned,
         F: Fn(&T) -> bool,
     {
-        let to_delete: Vec<T> = self.find_all(predicate).await?;
-        let count = to_delete.len();
-        for record in &to_delete {
-            self.delete(record).await?;
+        let Some((coll, _)) = self.resolve::<T>(false).await? else {
+            return Ok(0);
+        };
+        // Select and delete as one write, with no other write registering in between.
+        let held = self
+            .hold_collection::<T>(coll)
+            .await
+            .map_err(im::callback_not_run)?;
+        let writes: im::Writes = self
+            .scan_held::<T>(&held, coll)
+            .await
+            .map_err(im::callback_not_run)?
+            .into_iter()
+            .filter(|(_, record)| predicate(record))
+            .map(|(pk, _)| PendingWrite::new(pk, None))
+            .collect();
+        let count = writes.len();
+        if count > 0 {
+            self.commit_groups(
+                smallvec::smallvec![Self::group::<T>(coll, writes)],
+                Some(held),
+                false,
+            )
+            .await?;
         }
         Ok(count)
     }
@@ -6293,11 +6408,39 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         P: Fn(&T) -> bool,
         U: Fn(&mut T),
     {
-        let mut to_update: Vec<T> = self.find_all(&predicate).await?;
-        let count = to_update.len();
-        for record in &mut to_update {
-            update_fn(record);
-            self.upsert(record).await?;
+        let Some((coll, _)) = self.resolve::<T>(false).await? else {
+            return Ok(0);
+        };
+        // Select, change and write as one write, with no other write registering between.
+        let held = self
+            .hold_collection::<T>(coll)
+            .await
+            .map_err(im::callback_not_run)?;
+        let mut writes = im::Writes::new();
+        for (pk, mut record) in self
+            .scan_held::<T>(&held, coll)
+            .await
+            .map_err(im::callback_not_run)?
+        {
+            if predicate(&record) {
+                update_fn(&mut record);
+                let write = Self::put_write(coll, &record)?;
+                if &*write.pk != pk.as_slice() {
+                    return Err(StorageError::Validation(
+                        "update callbacks must preserve the primary key".into(),
+                    ));
+                }
+                writes.push(write);
+            }
+        }
+        let count = writes.len();
+        if count > 0 {
+            self.commit_groups(
+                smallvec::smallvec![Self::group::<T>(coll, writes)],
+                Some(held),
+                false,
+            )
+            .await?;
         }
         Ok(count)
     }
@@ -6308,20 +6451,18 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
 
     /// Count all records of a collection
     ///
-    /// Uses lock-free DashMap for concurrent access.
     pub async fn count<T: Indexed + Collection>(&self) -> Result<usize, StorageError> {
-        let collection_name = std::any::type_name::<T>();
-
-        // Count unique primary keys from DashMap indexes
-        let mut unique_keys = std::collections::HashSet::new();
-        if let Some(col_idx) = self.lock_free_indexes.get(collection_name) {
-            for field_entry in col_idx.iter() {
-                for value_entry in field_entry.value().iter() {
-                    unique_keys.extend(value_entry.value().iter().cloned());
-                }
-            }
-        }
-        Ok(unique_keys.len())
+        // A key-only count of the collection's prefix: the in-memory indexes miss records
+        // that have no indexed field, and everything written before a restart; reading
+        // every value just to count them would make `count` a full scan.
+        let Some(coll) = self.catalog.lookup_for::<T>().await? else {
+            return Ok(0);
+        };
+        let index = self.field_indexes.collection(coll, &T::persisted_name());
+        let prefix = collection_prefix(&[], coll);
+        index
+            .healthy_wait(self.storage.count_prefix(&prefix))
+            .await?
     }
 
     /// Get detailed index statistics for a collection
@@ -6401,21 +6542,43 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
     /// # }
     /// ```
     pub async fn collection_stats<T: Collection>(&self) -> IndexStats {
-        let collection_name = std::any::type_name::<T>();
-        let indexes = self.indexes.read().await;
+        let name = T::persisted_name();
+        self.stats_of(&name, self.indexes.read().await.get(name.as_ref()))
+    }
 
-        indexes
-            .get(collection_name)
-            .map(|idx| idx.stats())
-            .unwrap_or_default()
+    /// Field-index counts from the maintained indexes, compound and text counts from the
+    /// on-request ones.
+    fn stats_of(&self, name: &str, unmaintained: Option<&MemoryIndex>) -> IndexStats {
+        let (field_count, unique_values, total_entries) = self
+            .field_indexes
+            .by_name(name)
+            .and_then(|index| index.read(|fields| fields.counts()))
+            .unwrap_or_default();
+        IndexStats {
+            field_count,
+            unique_values,
+            total_entries,
+            compound_indexes: unmaintained.map_or(0, |idx| idx.compound_indexes.len()),
+            text_indexes: unmaintained.map_or(0, |idx| idx.text_indexes.len()),
+        }
     }
 
     /// Get detailed statistics for all collections
     pub async fn all_collection_stats(&self) -> std::collections::HashMap<String, IndexStats> {
-        let indexes = self.indexes.read().await;
-        indexes
-            .iter()
-            .map(|(name, idx)| (name.clone(), idx.stats()))
+        let unmaintained = self.indexes.read().await;
+        let names: std::collections::BTreeSet<String> = self
+            .field_indexes
+            .all()
+            .into_iter()
+            .map(|index| index.name.to_string())
+            .chain(unmaintained.keys().cloned())
+            .collect();
+        names
+            .into_iter()
+            .map(|name| {
+                let stats = self.stats_of(&name, unmaintained.get(&name));
+                (name, stats)
+            })
             .collect()
     }
 
@@ -6764,23 +6927,15 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
 
     /// Get all records of a collection
     ///
-    /// Uses lock-free DashMap for concurrent access.
     pub async fn all<T: Indexed + Collection + DeserializeOwned>(
         &self,
     ) -> Result<Vec<T>, StorageError> {
-        let collection_name = std::any::type_name::<T>();
-
-        // Get all unique primary keys from DashMap (lock-free)
-        let mut primary_keys = std::collections::HashSet::new();
-        if let Some(col_idx) = self.lock_free_indexes.get(collection_name) {
-            for field_entry in col_idx.iter() {
-                for value_entry in field_entry.value().iter() {
-                    primary_keys.extend(value_entry.value().iter().cloned());
-                }
-            }
-        }
-
-        self.fetch_records(primary_keys.into_iter().collect()).await
+        Ok(self
+            .scan_collection::<T>()
+            .await?
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect())
     }
 
     /// Sum a numeric field across all records
@@ -6846,31 +7001,20 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
 
     /// Get all records with pagination (limit and offset)
     ///
-    /// Uses lock-free DashMap for concurrent access.
     pub async fn paginate<T: Indexed + Collection + DeserializeOwned>(
         &self,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<T>, StorageError> {
-        let collection_name = std::any::type_name::<T>();
-
-        // Get all unique primary keys from DashMap (lock-free)
-        let mut all_keys = Vec::new();
-        if let Some(col_idx) = self.lock_free_indexes.get(collection_name) {
-            let mut seen = std::collections::HashSet::new();
-            for field_entry in col_idx.iter() {
-                for value_entry in field_entry.value().iter() {
-                    for key in value_entry.value().iter() {
-                        if seen.insert(key.clone()) {
-                            all_keys.push(key.clone());
-                        }
-                    }
-                }
-            }
-        }
-
-        let primary_keys: Vec<_> = all_keys.into_iter().skip(offset).take(limit).collect();
-        self.fetch_records(primary_keys).await
+        // Pages in stored-key order (by encoded id), so they are stable between calls.
+        Ok(self
+            .scan_collection::<T>()
+            .await?
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(_, record)| record)
+            .collect())
     }
 
     /// Filter with pagination
@@ -6884,45 +7028,15 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         T: Indexed + Collection + DeserializeOwned,
         F: Fn(&T) -> bool,
     {
-        let collection_name = std::any::type_name::<T>();
-
-        // Get all unique primary keys from DashMap (lock-free)
-        let mut primary_keys = Vec::new();
-        if let Some(col_idx) = self.lock_free_indexes.get(collection_name) {
-            let mut seen = std::collections::HashSet::new();
-            for field_entry in col_idx.iter() {
-                for value_entry in field_entry.value().iter() {
-                    for key in value_entry.value().iter() {
-                        if seen.insert(key.clone()) {
-                            primary_keys.push(key.clone());
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut results = Vec::new();
-        let mut skipped = 0;
-
-        for pk in primary_keys {
-            if results.len() >= limit {
-                break;
-            }
-            if let Some(data) = self.storage.get(&pk).await? {
-                let record: T = serde_json::from_slice(&data).map_err(|e| {
-                    StorageError::Deserialization(format!("Failed to deserialize: {}", e))
-                })?;
-                if predicate(&record) {
-                    if skipped >= offset {
-                        results.push(record);
-                    } else {
-                        skipped += 1;
-                    }
-                }
-            }
-        }
-
-        Ok(results)
+        Ok(self
+            .scan_collection::<T>()
+            .await?
+            .into_iter()
+            .map(|(_, record)| record)
+            .filter(|record| predicate(record))
+            .skip(offset)
+            .take(limit)
+            .collect())
     }
 
     /// Query by field with pagination
@@ -6933,26 +7047,21 @@ impl<S: StorageAdapter + 'static> IndexedStorage<S> {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<T>, StorageError> {
-        let collection_name = std::any::type_name::<T>();
-        let search_value = serde_json::to_vec(value).map_err(|e| {
-            StorageError::Serialization(format!("Failed to serialize query value: {}", e))
-        })?;
-
-        let primary_keys: Vec<Vec<u8>> = {
-            let indexes = self.indexes.read().await;
-            indexes
-                .get(collection_name)
-                .map(|idx| {
-                    idx.query(field, &search_value)
-                        .into_iter()
-                        .skip(offset)
-                        .take(limit)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-
-        self.fetch_records(primary_keys).await
+        let value = encode_query_value(value)?;
+        let (index, primary_keys) = self
+            .index_keys::<T>(|fields| {
+                fields
+                    .lookup(field, &value)
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit)
+                    .collect()
+            })
+            .await?;
+        self.fetch_matching(index.as_deref(), primary_keys, field, |v| {
+            v == value.as_slice()
+        })
+        .await
     }
 }
 
@@ -6962,6 +7071,56 @@ mod tests {
     use prkdb_core::wal::WalConfig;
     use prkdb_macros::Collection;
     use serde::{Deserialize, Serialize};
+
+    #[test]
+    fn search_counts_matching_tokens_in_descending_order() {
+        let mut index = MemoryIndex::new();
+        index.add_text("body", "blue", b"a");
+        index.add_text("body", "blue sky", b"b");
+        assert_eq!(
+            index.search_text("body", "SKY, blue"),
+            vec![(b"b".to_vec(), 2), (b"a".to_vec(), 1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_auto_sync_stop_releases_indexes_while_owner_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(crate::storage::InMemoryAdapter::new());
+        let mut db = IndexedStorage::load_from(storage, dir.path().join("indexes"))
+            .await
+            .unwrap();
+        let owners = Arc::strong_count(&db.indexes);
+        db.start_auto_sync(std::time::Duration::from_secs(60)).await;
+        assert_eq!(Arc::strong_count(&db.indexes), owners + 1);
+        db.stop_auto_sync();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while Arc::strong_count(&db.indexes) != owners {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("explicit stop must release the worker's indexes before owner drop");
+    }
+
+    #[tokio::test]
+    async fn dropping_auto_sync_releases_the_collection_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(crate::storage::InMemoryAdapter::new());
+        let mut db = IndexedStorage::load_from(storage, dir.path().join("indexes"))
+            .await
+            .unwrap();
+        let weak = Arc::downgrade(&db.indexes);
+        db.start_auto_sync(std::time::Duration::from_secs(60)).await;
+        drop(db);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("auto-sync must release the indexes after owner drop");
+    }
 
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     enum Role {
@@ -6979,20 +7138,60 @@ mod tests {
         pub email: String,
     }
 
-    async fn create_test_storage() -> Arc<WalStorageAdapter> {
+    #[test]
+    fn put_write_compacts_payload_capacity_before_retention_policy_selection() {
+        for len in [0, 128, 1024, 8192] {
+            let record = TestUser {
+                id: "1".into(),
+                role: Role::User,
+                email: "x".repeat(len),
+            };
+            let write = IndexedStorage::<crate::storage::InMemoryAdapter>::put_write(
+                CollectionId(1),
+                &record,
+            )
+            .unwrap();
+            let data: Vec<u8> = write.next.unwrap().data.into();
+            assert_eq!(data, serde_json::to_vec(&record).unwrap());
+            assert_eq!(
+                data.capacity(),
+                data.len(),
+                "input payload must be compact before Retain/Transfer selection"
+            );
+        }
+    }
+
+    async fn create_test_storage() -> (tempfile::TempDir, Arc<WalStorageAdapter>) {
         let dir = tempfile::tempdir().unwrap();
-        Arc::new(
+        let storage = Arc::new(
             WalStorageAdapter::new(WalConfig {
                 log_dir: dir.path().to_path_buf(),
                 ..WalConfig::test_config()
             })
             .unwrap(),
-        )
+        );
+        // Callers bind the directory before the adapter and keep it for the test's
+        // whole scope, so the WAL closes before TempDir removes its live files.
+        (dir, storage)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_test_directory_outlives_its_open_adapter() {
+        let (dir, storage) = create_test_storage().await;
+        let path = storage.get_log_dir();
+        assert!(path.is_dir(), "test helper removed a live WAL directory");
+        drop(storage);
+        assert!(
+            path.is_dir(),
+            "fixture directory must remain owned until cleanup"
+        );
+        drop(dir);
+        assert!(!path.exists(), "test fixture must clean up its directory");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_insert_and_query_by_index() {
-        let storage = create_test_storage().await;
+        let (_dir, storage) = create_test_storage().await;
         let indexed = IndexedWalStorage::new(storage);
 
         // Insert users
@@ -7034,7 +7233,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_query_unique() {
-        let storage = create_test_storage().await;
+        let (_dir, storage) = create_test_storage().await;
         let indexed = IndexedWalStorage::new(storage);
 
         indexed
@@ -7064,7 +7263,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_delete_updates_index() {
-        let storage = create_test_storage().await;
+        let (_dir, storage) = create_test_storage().await;
         let indexed = IndexedWalStorage::new(storage);
 
         let user = TestUser {
@@ -7100,7 +7299,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_filter() {
-        let storage = create_test_storage().await;
+        let (_dir, storage) = create_test_storage().await;
         let indexed = IndexedWalStorage::new(storage);
 
         // Insert people with various ages
@@ -7142,7 +7341,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_batch_operations() {
-        let storage = create_test_storage().await;
+        let (_dir, storage) = create_test_storage().await;
         let indexed = IndexedStorage::new(storage);
 
         let users = vec![
@@ -7182,7 +7381,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_pagination() {
-        let storage = create_test_storage().await;
+        let (_dir, storage) = create_test_storage().await;
         let indexed = IndexedStorage::new(storage);
 
         // Insert 10 people
@@ -7223,7 +7422,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_aggregations() {
-        let storage = create_test_storage().await;
+        let (_dir, storage) = create_test_storage().await;
         let indexed = IndexedStorage::new(storage);
 
         // Insert people with ages: 20, 25, 30, 35, 40
@@ -7265,7 +7464,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_insert_batch_basic() {
-        let storage = create_test_storage().await;
+        let (_dir, storage) = create_test_storage().await;
         let indexed = IndexedStorage::new(storage);
 
         // Create batch of users
@@ -7293,7 +7492,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_insert_batch_empty() {
-        let storage = create_test_storage().await;
+        let (_dir, storage) = create_test_storage().await;
         let indexed = IndexedStorage::new(storage);
 
         // Empty batch should return 0
@@ -7304,7 +7503,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_insert_batch_large() {
-        let storage = create_test_storage().await;
+        let (_dir, storage) = create_test_storage().await;
         let indexed = IndexedStorage::new(storage);
 
         // Create large batch (1000 records)
@@ -7332,7 +7531,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_concurrent_inserts() {
-        let storage = create_test_storage().await;
+        let (_dir, storage) = create_test_storage().await;
         let indexed = Arc::new(IndexedStorage::new(storage));
 
         // Spawn multiple concurrent writers
@@ -7374,7 +7573,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_upsert_batch() {
-        let storage = create_test_storage().await;
+        let (_dir, storage) = create_test_storage().await;
         let indexed = IndexedStorage::new(storage);
 
         // Insert some initial records
@@ -7414,7 +7613,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_delete_batch_bulk() {
-        let storage = create_test_storage().await;
+        let (_dir, storage) = create_test_storage().await;
         let indexed = IndexedStorage::new(storage);
 
         // Insert records
@@ -7454,7 +7653,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_concurrent_read_write() {
-        let storage = create_test_storage().await;
+        let (_dir, storage) = create_test_storage().await;
         let indexed = Arc::new(IndexedStorage::new(storage));
 
         // Insert initial data
@@ -7513,7 +7712,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_cursor_pagination() {
-        let storage = create_test_storage().await;
+        let (_dir, storage) = create_test_storage().await;
         let indexed = IndexedStorage::new(storage);
 
         // Insert 50 users with same role
@@ -7552,7 +7751,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_transaction_savepoints() {
-        let storage = create_test_storage().await;
+        let (_dir, storage) = create_test_storage().await;
         let db = IndexedStorage::new(storage);
 
         let user1 = TestUser {
@@ -7597,5 +7796,48 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    /// An adapter that can count keys but refuses to read values by prefix.
+    struct CountOnly(crate::storage::InMemoryAdapter);
+
+    #[async_trait::async_trait]
+    impl StorageAdapter for CountOnly {
+        async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.0.get(key).await
+        }
+        async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+            self.0.put(key, value).await
+        }
+        async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
+            self.0.delete(key).await
+        }
+        async fn scan_prefix(&self, _: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+            Err(StorageError::Internal("count must not read values".into()))
+        }
+        async fn count_prefix(&self, prefix: &[u8]) -> Result<usize, StorageError> {
+            self.0.count_prefix(prefix).await
+        }
+    }
+
+    /// Review M2: `count` counts keys (`count_prefix`) and never reads the collection's
+    /// values, and counts records with no indexed field too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn count_is_key_only() {
+        let indexed =
+            IndexedStorage::new(Arc::new(CountOnly(crate::storage::InMemoryAdapter::new())));
+        assert_eq!(indexed.count::<Person>().await.unwrap(), 0);
+        for i in 0..5 {
+            indexed
+                .insert(&Person {
+                    id: i.to_string(),
+                    age: i,
+                    name: format!("p{i}"),
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(indexed.count::<Person>().await.unwrap(), 5);
+        assert_eq!(indexed.count::<TestUser>().await.unwrap(), 0);
     }
 }

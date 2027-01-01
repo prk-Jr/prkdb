@@ -29,3 +29,5 @@
 # cargo-mutants writes its working output here; regenerated on every run.
 mutants.out/
 mutants.out.old/
+# Python bytecode, written when the scripts import each other.
+__pycache__/

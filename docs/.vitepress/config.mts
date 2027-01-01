@@ -38,8 +38,14 @@ export default defineConfig({
       {
         text: 'Architecture',
         items: [
-          { text: 'Partitions & Sharding', link: '/guide/architecture/partitions' },
-          { text: 'Leader Election', link: '/guide/architecture/leader-election' },
+          {
+            text: 'Partitions & Sharding',
+            link: '/guide/architecture/partitions',
+          },
+          {
+            text: 'Leader Election',
+            link: '/guide/architecture/leader-election',
+          },
         ],
       },
       {
@@ -47,7 +53,11 @@ export default defineConfig({
         items: [
           { text: 'Transactions', link: '/guide/features/transactions' },
           { text: 'Time-To-Live (TTL)', link: '/guide/features/ttl' },
-          { text: 'Secondary Indexes', link: '/guide/features/secondary-indexes' },
+          {
+            text: 'Secondary Indexes',
+            link: '/guide/features/secondary-indexes',
+          },
+          { text: 'Streams', link: '/guide/streams' },
         ],
       },
       {
@@ -59,9 +69,7 @@ export default defineConfig({
       },
       {
         text: 'Client Integration',
-        items: [
-          { text: 'Smart Client', link: '/guide/client/smart-client' },
-        ],
+        items: [{ text: 'Smart Client', link: '/guide/client/smart-client' }],
       },
       {
         text: 'Advanced',

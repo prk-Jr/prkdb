@@ -361,12 +361,39 @@ impl Transaction {
     /// For Serializable isolation, first checks that all read values
     /// haven't changed. Then atomically applies all buffered writes.
     /// Returns the number of operations committed.
+    ///
+    /// Refuses the whole transaction, before writing anything, if one of its keys belongs to
+    /// a collection managed by `IndexedStorage` (it would bypass the collection's indexes and
+    /// unique constraints; use `IndexedStorage::transaction`) or to the collection catalog.
     pub async fn commit(mut self) -> Result<usize, TransactionError> {
         if self.status != TransactionStatus::Active {
             return Err(TransactionError::AlreadyFinished);
         }
         self.check_timeout()?;
 
+        // Before any storage lock: an adoption waits for writes it has admitted.
+        let storage: Arc<dyn StorageAdapter> = self.storage.clone();
+        let admitted = crate::catalog::Catalog::admit_raw(
+            &storage,
+            self.write_set.keys().map(Vec::as_slice),
+            "a raw key-value transaction",
+        )
+        .await?;
+        let ops = self.write_set.len();
+        let mut failed = None;
+        let committed = self.apply(&mut failed).await;
+        if let Some(admitted) = admitted {
+            admitted.finish(failed.as_ref(), ops);
+        }
+        committed
+    }
+
+    /// [`Self::commit`] once its keys are admitted. A storage error of a write is also put
+    /// in `failed`, unlike one that ends the transaction before it writes.
+    async fn apply(
+        &mut self,
+        failed: &mut Option<StorageError>,
+    ) -> Result<usize, TransactionError> {
         let _serializable_guard = if self.config.isolation_level == IsolationLevel::Serializable {
             Some(self.storage.acquire_transaction_write_guard().await)
         } else {
@@ -413,13 +440,18 @@ impl Transaction {
         }
 
         // Apply writes using batch path (high performance!)
+        let mut applied = Ok(());
         if !puts.is_empty() {
-            self.storage.put_batch_unlocked(puts).await?;
+            applied = self.storage.put_batch_unlocked(puts).await;
         }
 
         // Apply deletes
-        if !deletes.is_empty() {
-            self.storage.delete_many_unlocked(deletes).await?;
+        if applied.is_ok() && !deletes.is_empty() {
+            applied = self.storage.delete_many_unlocked(deletes).await;
+        }
+        if let Err(e) = applied {
+            *failed = Some(e.clone());
+            return Err(e.into());
         }
 
         self.status = TransactionStatus::Committed;

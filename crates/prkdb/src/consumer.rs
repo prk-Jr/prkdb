@@ -7,15 +7,12 @@ use crate::db::PrkDb;
 use crate::outbox::{OutboxEnvelope, OutboxRecord};
 use crate::partitioning::{AssignmentStrategy, PartitionCoordinator, PartitionId};
 use async_trait::async_trait;
-use bincode::{
-    config,
-    serde::{decode_from_slice, encode_to_vec},
-};
 use dashmap::DashMap;
+use prkdb_types::codec::decode_serde;
 use prkdb_types::collection::Collection;
 use prkdb_types::consumer::{
     AutoOffsetReset, CommitResult, Consumer, ConsumerConfig, ConsumerGroupId, ConsumerRecord,
-    Offset, OffsetStore,
+    Offset, OffsetStore, Position, StreamPosition,
 };
 use prkdb_types::error::{Error, StorageError};
 use prkdb_types::storage::StorageAdapter;
@@ -25,6 +22,20 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, info, warn};
+
+enum StoredPosition {
+    Legacy(Position),
+    Session { offset: Offset, session: u32 },
+}
+
+impl StoredPosition {
+    fn offset(&self) -> Offset {
+        match self {
+            Self::Legacy(position) => position.offset,
+            Self::Session { offset, .. } => *offset,
+        }
+    }
+}
 
 /// Offset store implementation using the storage adapter
 pub struct StorageOffsetStore {
@@ -47,6 +58,90 @@ impl StorageOffsetStore {
     fn group_prefix(group_id: &str) -> Vec<u8> {
         format!("__consumer_offset:{}:", group_id).into_bytes()
     }
+
+    // The old bincode u64 encoding is at most nine bytes. The fixed fourteen-byte
+    // versioned record is therefore distinguishable even from a legacy offset of 1.
+    fn decode_position(bytes: &[u8]) -> Result<StoredPosition, StorageError> {
+        if bytes.len() == 14 {
+            if bytes[0] != 1 {
+                return Err(StorageError::Deserialization(format!(
+                    "unsupported consumer position version {}",
+                    bytes[0]
+                )));
+            }
+            let offset = Offset(u64::from_le_bytes(
+                bytes[1..9].try_into().expect("eight-byte offset"),
+            ));
+            let value = u32::from_le_bytes(bytes[10..14].try_into().expect("four-byte check"));
+            return match bytes[9] {
+                0 => Ok(StoredPosition::Legacy(Position {
+                    offset,
+                    check: None,
+                })),
+                1 => Ok(StoredPosition::Legacy(Position {
+                    offset,
+                    check: Some(value),
+                })),
+                2 => Ok(StoredPosition::Session {
+                    offset,
+                    session: value,
+                }),
+                kind => Err(StorageError::Deserialization(format!(
+                    "unsupported consumer position check kind {kind}"
+                ))),
+            };
+        }
+        let (offset, consumed): (Offset, _) =
+            decode_serde(bytes).map_err(|e| StorageError::Deserialization(e.to_string()))?;
+        if consumed != bytes.len() {
+            return Err(StorageError::Deserialization(
+                "trailing bytes in a legacy consumer offset".into(),
+            ));
+        }
+        Ok(StoredPosition::Legacy(Position {
+            offset,
+            check: None,
+        }))
+    }
+
+    async fn read_position(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: u32,
+    ) -> Result<Option<StoredPosition>, Error> {
+        let key = Self::offset_key(group_id, topic, partition);
+        self.storage
+            .get(&key)
+            .await?
+            .map(|bytes| Self::decode_position(&bytes))
+            .transpose()
+            .map_err(Error::from)
+    }
+
+    async fn write_position(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: u32,
+        position: StoredPosition,
+    ) -> Result<(), Error> {
+        let key = Self::offset_key(group_id, topic, partition);
+        let offset = position.offset();
+        let (kind, value) = match position {
+            StoredPosition::Legacy(position) => (
+                u8::from(position.check.is_some()),
+                position.check.unwrap_or_default(),
+            ),
+            StoredPosition::Session { session, .. } => (2, session),
+        };
+        let mut bytes = [0u8; 14];
+        bytes[0] = 1;
+        bytes[1..9].copy_from_slice(&offset.value().to_le_bytes());
+        bytes[9] = kind;
+        bytes[10..14].copy_from_slice(&value.to_le_bytes());
+        self.storage.put(&key, &bytes).await.map_err(Error::from)
+    }
 }
 
 #[async_trait]
@@ -57,15 +152,10 @@ impl OffsetStore for StorageOffsetStore {
         collection_name: &str,
         partition: u32,
     ) -> Result<Option<Offset>, Error> {
-        let key = Self::offset_key(group_id, collection_name, partition);
-        match self.storage.get(&key).await? {
-            Some(bytes) => {
-                let (offset, _): (Offset, _) = decode_from_slice(&bytes, config::standard())
-                    .map_err(|e| StorageError::Deserialization(e.to_string()))?;
-                Ok(Some(offset))
-            }
-            None => Ok(None),
-        }
+        Ok(self
+            .read_position(group_id, collection_name, partition)
+            .await?
+            .map(|position| position.offset()))
     }
 
     async fn save_offset(
@@ -75,10 +165,86 @@ impl OffsetStore for StorageOffsetStore {
         partition: u32,
         offset: Offset,
     ) -> Result<(), Error> {
-        let key = Self::offset_key(group_id, collection_name, partition);
-        let bytes = encode_to_vec(offset, config::standard())
-            .map_err(|e| StorageError::Serialization(e.to_string()))?;
-        self.storage.put(&key, &bytes).await.map_err(Error::from)
+        self.save_position(
+            group_id,
+            collection_name,
+            partition,
+            Position {
+                offset,
+                check: None,
+            },
+        )
+        .await
+    }
+
+    async fn get_position(
+        &self,
+        group_id: &str,
+        collection_name: &str,
+        partition: u32,
+    ) -> Result<Option<Position>, Error> {
+        match self
+            .read_position(group_id, collection_name, partition)
+            .await?
+        {
+            None => Ok(None),
+            Some(StoredPosition::Legacy(position)) => Ok(Some(position)),
+            Some(StoredPosition::Session { .. }) => Err(StorageError::UnsupportedCapability(
+                "stream session requires get_stream_position".into(),
+            )
+            .into()),
+        }
+    }
+
+    async fn save_position(
+        &self,
+        group_id: &str,
+        collection_name: &str,
+        partition: u32,
+        position: Position,
+    ) -> Result<(), Error> {
+        self.write_position(
+            group_id,
+            collection_name,
+            partition,
+            StoredPosition::Legacy(position),
+        )
+        .await
+    }
+
+    async fn get_stream_position(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: u32,
+    ) -> Result<Option<StreamPosition>, Error> {
+        match self.read_position(group_id, topic, partition).await? {
+            None => Ok(None),
+            Some(StoredPosition::Legacy(position)) => StreamPosition::try_from(position).map(Some),
+            Some(StoredPosition::Session { offset, session }) => Ok(Some(StreamPosition {
+                offset,
+                session: Some(session),
+            })),
+        }
+    }
+
+    async fn save_stream_position(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: u32,
+        position: StreamPosition,
+    ) -> Result<(), Error> {
+        let offset = position.offset;
+        let stored = match position.session {
+            Some(session) => StoredPosition::Session { offset, session },
+            None => StoredPosition::Legacy(Position {
+                offset,
+                check: None,
+            }),
+        };
+        self.write_position(group_id, topic, partition, stored)
+            .await
     }
 
     async fn list_groups(&self) -> Result<Vec<ConsumerGroupId>, Error> {
@@ -109,9 +275,8 @@ impl OffsetStore for StorageOffsetStore {
         let offsets = DashMap::new();
         for (key, value) in entries {
             if let Ok(key_str) = String::from_utf8(key) {
-                let (offset, _): (Offset, _) = decode_from_slice(&value, config::standard())
-                    .map_err(|e| Error::Deserialization(e.to_string()))?;
-                offsets.insert(key_str, offset);
+                let position = Self::decode_position(&value).map_err(StorageError::into_error)?;
+                offsets.insert(key_str, position.offset());
             }
         }
 
@@ -164,7 +329,7 @@ where
         partitions: Vec<PartitionId>,
     ) -> Result<Self, Error> {
         let offset_store = Arc::new(StorageOffsetStore::new(db.storage.clone()));
-        let collection_name = std::any::type_name::<C>();
+        let collection_name: &str = &C::persisted_name();
 
         // Load offsets for all assigned partitions
         let mut partition_offsets = HashMap::new();
@@ -214,7 +379,7 @@ where
         &mut self,
         new_partitions: Vec<PartitionId>,
     ) -> Result<(), Error> {
-        let collection_name = std::any::type_name::<C>();
+        let collection_name: &str = &C::persisted_name();
 
         // Load offsets for newly assigned partitions
         for partition in &new_partitions {
@@ -258,20 +423,25 @@ where
         let entries = db.storage.outbox_list().await?;
         let prefix = format!("{}:", collection_name);
 
-        let mut max_offset = 0u64;
-        for (id, _) in entries {
-            if id.starts_with(&prefix) {
-                // Extract sequence number as the last ':'-separated segment
-                if let Some(seq_str) = id.rsplit(':').next() {
-                    if let Ok(seq) = seq_str.parse::<u64>() {
-                        max_offset = max_offset.max(seq);
-                    }
-                }
-            }
-        }
+        // EventSeq values may be sparse and the first may be zero (sled).
+        let next = entries
+            .iter()
+            .filter(|(id, _)| id.starts_with(&prefix))
+            .filter_map(|(id, _)| id.rsplit(':').next()?.parse::<u64>().ok())
+            .max()
+            .map_or(0, |seq| seq.saturating_add(1));
+        Ok(Offset::from_value(next))
+    }
 
-        // The next offset should be after the max existing one
-        Ok(Offset::from_value(max_offset.saturating_add(1)))
+    async fn commit_checked(&mut self) -> Result<(), Error> {
+        if !self.commit().await?.is_success() {
+            return Err(prkdb_types::error::ConsumerError::CommitFailed(format!(
+                "could not persist every offset for group {}",
+                self.config.group_id
+            ))
+            .into());
+        }
+        Ok(())
     }
 
     async fn should_auto_commit(&self) -> bool {
@@ -287,7 +457,12 @@ where
     C::Id: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
     async fn poll(&mut self) -> Result<Vec<ConsumerRecord<C>>, Error> {
-        let collection_name = std::any::type_name::<C>();
+        // Commit only positions from previous deliveries. On failure this
+        // poll must not advance past records the caller has never received.
+        if self.should_auto_commit().await {
+            self.commit_checked().await?;
+        }
+        let collection_name: &str = &C::persisted_name();
         let entries = self.db.storage.outbox_list().await?;
 
         let mut all_records = Vec::new();
@@ -324,26 +499,21 @@ where
 
             let mut partition_records = Vec::new();
             let limit = self.config.max_poll_records.min(matching.len());
-            let mut last_processed_seq = current_offset.value();
+            let mut last_processed_seq = None;
 
             for (id, bytes, seq) in matching.into_iter().take(limit) {
                 // Outbox payloads may be stored either as raw OutboxRecord<C> or wrapped in OutboxEnvelope<C>.
-                let (maybe_record, ts_millis): (Option<OutboxRecord<C>>, i64) =
-                    match decode_from_slice::<OutboxRecord<C>, _>(&bytes, config::standard()) {
-                        Ok((rec, _)) => (Some(rec), 0),
-                        Err(_) => {
-                            match decode_from_slice::<OutboxEnvelope<C>, _>(
-                                &bytes,
-                                config::standard(),
-                            ) {
-                                Ok((env, _)) => (Some(env.event), env.ts_millis),
-                                Err(e) => {
-                                    warn!(error = %e, id = %id, "Failed to deserialize outbox record or envelope");
-                                    (None, 0)
-                                }
-                            }
+                let as_record: Result<(OutboxRecord<C>, usize), _> = decode_serde(&bytes);
+                let (maybe_record, ts_millis): (Option<OutboxRecord<C>>, i64) = match as_record {
+                    Ok((rec, _)) => (Some(rec), 0),
+                    Err(_) => match decode_serde::<OutboxEnvelope<C>>(&bytes) {
+                        Ok((env, _)) => (Some(env.event), env.ts_millis),
+                        Err(e) => {
+                            warn!(error = %e, id = %id, "Failed to deserialize outbox record or envelope");
+                            (None, 0)
                         }
-                    };
+                    },
+                };
 
                 if let Some(rec) = maybe_record {
                     match rec {
@@ -398,12 +568,13 @@ where
                             // Skip delete batch events, or handle them differently
                         }
                     }
-                    last_processed_seq = seq;
+                    last_processed_seq = Some(seq);
                 }
             }
 
-            if !partition_records.is_empty() {
-                let new_offset = Offset::from_value(last_processed_seq + 1);
+            // Deletes also advance the cursor, even though they yield no item.
+            if let Some(seq) = last_processed_seq {
+                let new_offset = Offset::from_value(seq.saturating_add(1));
                 self.partition_offsets.insert(partition, new_offset);
                 all_records.extend(partition_records);
             }
@@ -431,16 +602,11 @@ where
             "Polled events from assigned partitions"
         );
 
-        // Auto-commit if enabled and interval elapsed, regardless of whether new records were returned
-        if self.should_auto_commit().await {
-            let _ = self.commit().await;
-        }
-
         Ok(all_records)
     }
 
     async fn commit(&mut self) -> Result<CommitResult, Error> {
-        let collection_name = std::any::type_name::<C>();
+        let collection_name: &str = &C::persisted_name();
 
         // Commit offsets for all assigned partitions
         let mut all_success = true;
@@ -472,9 +638,8 @@ where
             }
         }
 
-        self.last_commit_time = Instant::now();
-
         if all_success {
+            self.last_commit_time = Instant::now();
             // Return the highest offset as the committed offset
             let max_offset = self
                 .partition_offsets
@@ -504,7 +669,7 @@ where
     }
 
     async fn commit_offset(&mut self, offset: Offset) -> Result<CommitResult, Error> {
-        let collection_name = std::any::type_name::<C>();
+        let collection_name: &str = &C::persisted_name();
 
         // Commit the specified offset for all assigned partitions
         let mut all_success = true;
@@ -569,7 +734,7 @@ where
 
     async fn committed(&self) -> Result<Option<Offset>, Error> {
         // Return the minimum committed offset across all partitions
-        let collection_name = std::any::type_name::<C>();
+        let collection_name: &str = &C::persisted_name();
         let mut min_offset: Option<Offset> = None;
 
         for partition in &self.assigned_partitions {
@@ -589,8 +754,8 @@ where
     }
 
     async fn close(&mut self) -> Result<(), Error> {
-        // Final commit
-        self.commit().await?;
+        // Always release the assignment, even if persistence fails.
+        let committed = self.commit_checked().await;
 
         // Trigger dynamic rebalancing by removing this consumer from the group
         if let Some((num_partitions, _partitioner)) = self.db.get_partitioning::<C>() {
@@ -625,7 +790,7 @@ where
             consumer_id = ?self.config.consumer_id,
             "Consumer closed"
         );
-        Ok(())
+        committed
     }
 }
 
@@ -674,7 +839,7 @@ impl ConsumerExt for PrkDb {
         info!(
             group_id = %config.group_id,
             consumer_id = ?config.consumer_id,
-            collection = std::any::type_name::<C>(),
+            collection = %C::persisted_name(),
             partitions = ?partitions,
             "Consumer created with dynamic partition assignment"
         );
@@ -991,5 +1156,49 @@ mod tests {
 
         let consumer = PrkConsumer::<TestItem>::new(db, config).await.unwrap();
         assert_eq!(consumer.position(), Offset::zero());
+    }
+
+    struct RejectOffsets;
+    #[async_trait]
+    impl OffsetStore for RejectOffsets {
+        async fn get_offset(&self, _: &str, _: &str, _: u32) -> Result<Option<Offset>, Error> {
+            Ok(None)
+        }
+        async fn save_offset(&self, _: &str, _: &str, _: u32, _: Offset) -> Result<(), Error> {
+            Err(Error::from("injected offset failure"))
+        }
+        async fn list_groups(&self) -> Result<Vec<ConsumerGroupId>, Error> {
+            unreachable!()
+        }
+        async fn get_group_offsets(&self, _: &str) -> Result<DashMap<String, Offset>, Error> {
+            unreachable!()
+        }
+        async fn delete_group(&self, _: &str) -> Result<(), Error> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_automatic_and_final_commits_reach_the_caller() {
+        let db = PrkDb::builder()
+            .with_storage(InMemoryAdapter::new())
+            .register_collection::<TestItem>()
+            .build()
+            .unwrap();
+        let cfg = ConsumerConfig {
+            group_id: "reject".into(),
+            auto_commit: true,
+            auto_commit_interval: std::time::Duration::ZERO,
+            auto_offset_reset: AutoOffsetReset::Earliest,
+            ..Default::default()
+        };
+        let mut c = PrkConsumer::<TestItem>::new(db, cfg).await.unwrap();
+        c.offset_store = Arc::new(RejectOffsets);
+        let poll = c.poll().await;
+        let close = c.close().await;
+        assert!(
+            poll.is_err() && close.is_err(),
+            "poll={poll:?}, close={close:?}"
+        );
     }
 }

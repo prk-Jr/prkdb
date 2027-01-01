@@ -5,9 +5,10 @@
 
 mod helpers;
 
+use anyhow::Context;
 use helpers::leader_redirect::{connect_with_retry, read_with_redirect, write_with_redirect};
 use helpers::TestCluster;
-use prkdb::raft::rpc::{GetRequest, PutRequest};
+use prkdb::raft::rpc::{GetRequest, GetResponse, PutRequest};
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -433,6 +434,81 @@ async fn test_cascading_failures() {
     cluster.stop_all().await;
 }
 
+async fn start_snapshot_cluster(cluster: &mut TestCluster) -> anyhow::Result<()> {
+    cluster
+        .start_all()
+        .await
+        .context("starting snapshot recovery cluster")
+}
+
+async fn verify_clock_replicas<F: std::future::Future<Output = anyhow::Result<GetResponse>>>(
+    mut read: impl FnMut(u64) -> F,
+) -> anyhow::Result<()> {
+    for node in 1..=3 {
+        let result = read(node)
+            .await
+            .with_context(|| format!("reading clock_skew_test on node {node}"))?;
+        anyhow::ensure!(
+            result.success && result.found && result.value == b"should_work",
+            "incorrect clock_skew_test response on node {node}: {result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn snapshot_fixture_propagates_startup_error() {
+    let mut cluster = TestCluster::new(1).await.unwrap();
+    cluster.nodes.get_mut(&1).unwrap().log_file = cluster.base_dir.path().join("missing/node.log");
+    let error = start_snapshot_cluster(&mut cluster).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[tokio::test]
+async fn clock_fixture_requires_every_replica() {
+    for unavailable in [vec![1, 2, 3], vec![1], vec![2], vec![3], vec![]] {
+        let result = verify_clock_replicas(|node| {
+            let failed = unavailable.contains(&node);
+            async move {
+                anyhow::ensure!(!failed, "unreachable");
+                Ok(GetResponse {
+                    success: true,
+                    found: true,
+                    value: b"should_work".to_vec(),
+                })
+            }
+        })
+        .await;
+        assert_eq!(
+            result.is_ok(),
+            unavailable.is_empty(),
+            "missing {unavailable:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn clock_fixture_rejects_invalid_responses() {
+    for (success, found, value) in [
+        (false, true, "should_work"),
+        (true, false, "should_work"),
+        (true, true, "wrong"),
+    ] {
+        assert!(verify_clock_replicas(|_| async move {
+            Ok(GetResponse {
+                success,
+                found,
+                value: value.as_bytes().to_vec(),
+            })
+        })
+        .await
+        .is_err());
+    }
+}
+
 /// Test: Clock Skew Resilience
 ///
 /// Scenario:
@@ -468,7 +544,7 @@ async fn test_clock_skew_resilience() {
         }
     }
 
-    println!("✓ Wrote 200 keys with intermittent delays");
+    println!("✓ Wrote 50 keys with intermittent delays");
 
     // Wait longer for system to stabilize after skewed writes
     sleep(Duration::from_secs(10)).await;
@@ -508,49 +584,21 @@ async fn test_clock_skew_resilience() {
 
     println!("✓ Cluster remained stable (minimal leader changes)");
 
-    // Verify data consistency across all nodes
-    let mut verified_count = 0;
-    for node_id in 1..=3 {
-        let port = cluster.get_node(node_id).unwrap().data_port;
-        match connect_with_retry(format!("http://127.0.0.1:{}", port)).await {
-            Ok(mut client) => {
-                let req = tonic::Request::new(GetRequest {
-                    key: b"clock_skew_test".to_vec(),
-                    read_mode: prkdb::raft::rpc::ReadMode::Follower.into(), // ReadMode::Follower
-                });
-
-                match client.get(req).await {
-                    Ok(resp) => {
-                        let result = resp.into_inner();
-                        assert!(result.found, "Node {} should have replicated data", node_id);
-                        assert_eq!(result.value, b"should_work");
-                        verified_count += 1;
-                    }
-                    Err(e) => {
-                        println!("Failed to read from Node {}: {}", node_id, e);
-                    }
-                }
-            }
-            Err(e) => {
-                println!(
-                    "Failed to connect to Node {} for verification: {}",
-                    node_id, e
-                );
-            }
-        }
-    }
-
-    if verified_count == 0 {
-        // If we couldn't verify ANY node, fail the test
-        // panic!("Failed to verify data on any node due to connectivity issues");
-        // Actually, just warn for now to avoid blocking build if environment is flaky
-        println!("WARNING: Failed to verify data on any node due to connectivity issues. Cluster stability was verified via logs.");
-    } else {
-        println!(
-            "✓ Data consistent across {}/3 nodes (others unreachable)",
-            verified_count
-        );
-    }
+    let nodes = &cluster;
+    verify_clock_replicas(|node_id| async move {
+        let port = nodes.get_node(node_id).unwrap().data_port;
+        let mut client = connect_with_retry(format!("http://127.0.0.1:{port}")).await?;
+        Ok(client
+            .get(tonic::Request::new(GetRequest {
+                key: b"clock_skew_test".to_vec(),
+                read_mode: prkdb::raft::rpc::ReadMode::Follower.into(),
+            }))
+            .await?
+            .into_inner())
+    })
+    .await
+    .unwrap();
+    println!("Verified clock_skew_test on all three nodes");
 
     cluster.stop_all().await;
 }
@@ -562,7 +610,7 @@ async fn test_snapshot_recovery() {
         let mut cluster = TestCluster::new(3).await?;
 
         // Start cluster
-        let _ = cluster.start_all().await;
+        start_snapshot_cluster(&mut cluster).await?;
         sleep(Duration::from_secs(5)).await; // Wait for election
 
         println!("Writing initial batch of data...");
@@ -815,6 +863,67 @@ async fn test_snapshot_recovery() {
     }
 }
 
+// Attempt numbers can have gaps when writes fail. Verify exactly the
+// first 100 acknowledgements (or all of them for a short run).
+fn chaos_sample(acknowledged: &[u64]) -> anyhow::Result<&[u64]> {
+    anyhow::ensure!(
+        !acknowledged.is_empty(),
+        "no writes acknowledged during chaos"
+    );
+    Ok(&acknowledged[..acknowledged.len().min(100)])
+}
+
+async fn finish_chaos_writes(
+    running: &std::sync::atomic::AtomicBool,
+    writer: tokio::task::JoinHandle<Vec<u64>>,
+    restart: anyhow::Result<()>,
+) -> anyhow::Result<Vec<u64>> {
+    // Even on a failed restart, stop the writer before tearing down its cluster.
+    running.store(false, std::sync::atomic::Ordering::Relaxed);
+    let joined = writer.await;
+    restart?;
+    Ok(joined?)
+}
+
+#[test]
+fn chaos_sample_uses_acknowledged_ids_even_after_failed_attempts() {
+    let acknowledged = [1, 4, 7];
+    assert_eq!(chaos_sample(&acknowledged).unwrap(), acknowledged);
+    let many: Vec<u64> = (0..250).step_by(2).collect();
+    assert_eq!(chaos_sample(&many).unwrap(), &many[..100]);
+    assert!(chaos_sample(&[]).is_err());
+}
+
+#[tokio::test]
+async fn failed_chaos_restart_stops_and_joins_the_writer() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let running = Arc::new(AtomicBool::new(true));
+    let stopped = running.clone();
+    let writer = tokio::spawn(async move {
+        while stopped.load(Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+        }
+        vec![4]
+    });
+    let restart = Err(anyhow::anyhow!("node 3 restart refused"));
+    let err = finish_chaos_writes(&running, writer, restart)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("node 3 restart refused"));
+    assert!(!running.load(Ordering::Relaxed));
+    assert_eq!(Arc::strong_count(&running), 1);
+}
+
+#[tokio::test]
+async fn chaos_writer_failure_cannot_be_reported_as_a_short_sample() {
+    let running = std::sync::atomic::AtomicBool::new(true);
+    let writer = tokio::spawn(async { panic!("injected writer failure") });
+    assert!(finish_chaos_writes(&running, writer, Ok(())).await.is_err());
+}
+
 /// Test: Chaos Monkey - Continuous Load with Random Node Kills
 ///
 /// This is the DEEP INTEGRATED chaos test that:
@@ -874,6 +983,7 @@ async fn test_chaos_monkey_continuous_load() {
         // Spawn writer task - continuously writes with retries
         let writer_handle = tokio::spawn(async move {
             let mut current_node_idx = 0;
+            let mut acknowledged = Vec::new();
 
             while running_writer.load(Ordering::Relaxed) {
                 let key_num = write_count_writer.fetch_add(1, Ordering::Relaxed);
@@ -896,6 +1006,7 @@ async fn test_chaos_monkey_continuous_load() {
                             {
                                 Ok(Ok(resp)) => {
                                     if resp.into_inner().success {
+                                        acknowledged.push(key_num);
                                         success_count_writer.fetch_add(1, Ordering::Relaxed);
                                         succeeded = true;
                                         break;
@@ -941,18 +1052,14 @@ async fn test_chaos_monkey_continuous_load() {
 
                 sleep(Duration::from_millis(WRITE_INTERVAL_MS)).await;
             }
+            acknowledged
         });
-
-        // Clone for chaos task (reserved for future use)
-        let _running_chaos = running.clone();
-
-        // Collect node IDs for chaos operations
-        let _node_ids: Vec<u64> = (1..=CLUSTER_SIZE as u64).collect();
 
         // Chaos monkey - kills random nodes and restarts them
         let start_time = std::time::Instant::now();
         let mut killed_nodes: Vec<u64> = Vec::new();
         let mut rng = rand::thread_rng();
+        let mut restart = Ok(());
 
         while start_time.elapsed() < Duration::from_secs(CHAOS_DURATION_SECS) {
             sleep(Duration::from_millis(KILL_INTERVAL_MS)).await;
@@ -984,7 +1091,11 @@ async fn test_chaos_monkey_continuous_load() {
                         "🔄 Chaos: Restarting node {} (still killed: {:?})",
                         revive, killed_nodes
                     );
-                    cluster.restart_node(revive).await.ok();
+                    if let Err(error) = cluster.restart_node(revive).await {
+                        restart =
+                            Err(error.context(format!("restarting node {revive} during chaos")));
+                        break;
+                    }
                 }
             }
 
@@ -1004,13 +1115,15 @@ async fn test_chaos_monkey_continuous_load() {
         }
 
         // Stop writer
-        running.store(false, Ordering::Relaxed);
-        writer_handle.await.ok();
+        let acknowledged = finish_chaos_writes(&running, writer_handle, restart).await?;
 
         // Restart all killed nodes for verification
         for node_id in killed_nodes {
             println!("🔄 Restarting node {} for verification", node_id);
-            cluster.restart_node(node_id).await.ok();
+            cluster
+                .restart_node(node_id)
+                .await
+                .map_err(|e| e.context(format!("restarting node {node_id} for verification")))?;
         }
 
         // Wait for cluster to stabilize
@@ -1035,9 +1148,18 @@ async fn test_chaos_monkey_continuous_load() {
         println!("\n🔍 Verifying data integrity...");
         let mut verified = 0;
         let mut missing = 0;
-        let sample_size = 100.min(total_successes as usize);
+        anyhow::ensure!(
+            acknowledged.len() as u64 == total_successes,
+            "acknowledgement count mismatch"
+        );
+        anyhow::ensure!(
+            total_successes + total_errors == total_writes,
+            "incomplete write accounting"
+        );
+        let sample = chaos_sample(&acknowledged)?;
+        let sample_size = sample.len();
 
-        for i in 0..sample_size {
+        for i in sample {
             let key = format!("chaos_key_{}", i).into_bytes();
             let expected_value = format!("chaos_value_{}", i).into_bytes();
 
@@ -1052,10 +1174,10 @@ async fn test_chaos_monkey_continuous_load() {
                     );
                 }
                 Err(e) => {
-                    // Some writes may have failed during chaos
+                    // The write was acknowledged. A read error does not establish data loss.
                     missing += 1;
                     if missing <= 5 {
-                        println!("⚠️ Key {} not found: {}", i, e);
+                        println!("⚠️ Read failed for acknowledged key {}: {}", i, e);
                     }
                 }
             }
@@ -1063,7 +1185,7 @@ async fn test_chaos_monkey_continuous_load() {
 
         println!("\n✅ VERIFICATION COMPLETE:");
         println!("   Verified: {}/{}", verified, sample_size);
-        println!("   Missing: {} (expected during chaos)", missing);
+        println!("   Read errors: {}", missing);
 
         // We expect high availability - at least 80% of sampled writes should be readable
         let verification_rate = verified as f64 / sample_size as f64;
@@ -1073,12 +1195,12 @@ async fn test_chaos_monkey_continuous_load() {
             verification_rate * 100.0
         );
 
-        cluster.stop_all().await;
         println!("\n🐵 CHAOS MONKEY TEST COMPLETE ✅");
         Ok::<(), anyhow::Error>(())
     }
     .await;
 
+    cluster.stop_all().await;
     if let Err(e) = result {
         println!("Test failed: {:?}", e);
         panic!("CHAOS MONKEY TEST FAILED: {:?}", e);

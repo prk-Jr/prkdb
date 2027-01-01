@@ -149,8 +149,14 @@ jobs:
       - name: Run Read Consistency Mode Tests
         run: cargo test --features chaos --test read_consistency_modes -- --nocapture
 
+      - name: Run Distributed Write Tests
+        run: cargo test --features chaos --test distributed_writes -- --nocapture
+
       - name: Run In-Process Cluster Harness Tests
         run: cargo test --features chaos --test in_process_cluster -- --nocapture
+
+      - name: Run Compaction and Shutdown Tests
+        run: cargo test --features chaos --test compaction_test -- --nocapture
 
       - name: Cleanup
         if: always()
@@ -169,14 +175,16 @@ jobs:
     steps:
       - name: Summary
         run: |
-          echo "## 🐵 Chaos Test Results" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "| Test Suite | Status |" >> $GITHUB_STEP_SUMMARY
-          echo "|------------|--------|" >> $GITHUB_STEP_SUMMARY
-          echo "| Raft Chaos | ${{ needs.raft-chaos-tests.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Consistency + Extended Chaos | ${{ needs.consistency-tests.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "Counts are deliberately not stated here. The previous version claimed" >> $GITHUB_STEP_SUMMARY
-          echo "\"7 / 6 / 6, total 19\" against actual suites of 14 / 13 / 13 — the same" >> $GITHUB_STEP_SUMMARY
-          echo "drift as the README badge that advertised \"19 passing\" while the step" >> $GITHUB_STEP_SUMMARY
-          echo "producing it discarded failures. Read the job logs for real numbers." >> $GITHUB_STEP_SUMMARY
+          {
+            echo "## 🐵 Chaos Test Results"
+            echo ""
+            echo "| Test Suite | Status |"
+            echo "|------------|--------|"
+            echo "| Raft Chaos | ${{ needs.raft-chaos-tests.result }} |"
+            echo "| Consistency + Extended Chaos | ${{ needs.consistency-tests.result }} |"
+            echo ""
+            echo "Counts are deliberately not stated here. The previous version claimed"
+            echo "\"7 / 6 / 6, total 19\" against actual suites of 14 / 13 / 13 — the same"
+            echo "drift as the README badge that advertised \"19 passing\" while the step"
+            echo "producing it discarded failures. Read the job logs for real numbers."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,26 @@
+# rust-toolchain.toml owns Rust. Keep Cargo unwrapped for mutation and timing jobs.
+[tools]
+actionlint = "1.7.12"
+cargo-nextest = "0.9.95"
+
+[tasks.verify-tools]
+description = "Verify the repository toolchain and show auxiliary tool versions"
+run = """
+set -eu
+pin=$(awk -F '"' '/^channel = / {print $2}' rust-toolchain.toml)
+test -n "$pin"
+test "$(rustc -V | cut -d ' ' -f 2)" = "$pin"
+test "$(cargo -V | cut -d ' ' -f 2)" = "$pin"
+rustup show active-toolchain
+cargo nextest --version
+actionlint -version
+"""
+
+[tasks.pre-push]
+description = "Run the existing full local gate with a worktree-local target"
+depends = ["verify-tools"]
+run = """
+export CARGO_INCREMENTAL=0
+export CARGO_TARGET_DIR="$(git rev-parse --show-toplevel)/target"
+bash scripts/pre-push-check.sh
+"""

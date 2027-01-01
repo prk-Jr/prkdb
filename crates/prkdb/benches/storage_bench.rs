@@ -1,12 +1,12 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
 use prkdb::storage::WalStorageAdapter;
-use prkdb_core::wal::WalConfig;
+use prkdb_core::wal::{SyncMode, WalConfig};
 use prkdb_types::storage::StorageAdapter;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 
-fn bench_single_put(c: &mut Criterion) {
-    let mut group = c.benchmark_group("storage_put");
+fn bench_single_put(c: &mut Criterion, label: &str, mode: SyncMode) {
+    let mut group = c.benchmark_group(format!("storage_put/{label}"));
     group.throughput(Throughput::Elements(1));
 
     let rt = Runtime::new().unwrap();
@@ -18,6 +18,7 @@ fn bench_single_put(c: &mut Criterion) {
     let dir = tempfile::tempdir().unwrap();
     let config = WalConfig {
         log_dir: dir.path().to_path_buf(),
+        sync_mode: mode,
         ..WalConfig::test_config()
     };
     let adapter = Arc::new(rt.block_on(async { WalStorageAdapter::new(config).unwrap() }));
@@ -41,8 +42,8 @@ fn bench_single_put(c: &mut Criterion) {
     group.finish();
 }
 
-fn bench_batch_put(c: &mut Criterion) {
-    let mut group = c.benchmark_group("storage_batch");
+fn bench_batch_put(c: &mut Criterion, label: &str, mode: SyncMode) {
+    let mut group = c.benchmark_group(format!("storage_batch/{label}"));
     group.throughput(Throughput::Elements(100));
 
     let rt = Runtime::new().unwrap();
@@ -51,6 +52,7 @@ fn bench_batch_put(c: &mut Criterion) {
     let dir = tempfile::tempdir().unwrap();
     let config = WalConfig {
         log_dir: dir.path().to_path_buf(),
+        sync_mode: mode,
         ..WalConfig::test_config()
     };
     let adapter = Arc::new(rt.block_on(async { WalStorageAdapter::new(config).unwrap() }));
@@ -78,8 +80,8 @@ fn bench_batch_put(c: &mut Criterion) {
     group.finish();
 }
 
-fn bench_get(c: &mut Criterion) {
-    let mut group = c.benchmark_group("storage_get");
+fn bench_get(c: &mut Criterion, label: &str, mode: SyncMode) {
+    let mut group = c.benchmark_group(format!("storage_get/{label}"));
     group.throughput(Throughput::Elements(1));
 
     let rt = Runtime::new().unwrap();
@@ -88,6 +90,7 @@ fn bench_get(c: &mut Criterion) {
     let dir = tempfile::tempdir().unwrap();
     let config = WalConfig {
         log_dir: dir.path().to_path_buf(),
+        sync_mode: mode,
         ..WalConfig::test_config()
     };
     let adapter = Arc::new(rt.block_on(async {
@@ -118,8 +121,8 @@ fn bench_get(c: &mut Criterion) {
     group.finish();
 }
 
-fn bench_mixed_workload(c: &mut Criterion) {
-    let mut group = c.benchmark_group("storage_mixed");
+fn bench_mixed_workload(c: &mut Criterion, label: &str, mode: SyncMode) {
+    let mut group = c.benchmark_group(format!("storage_mixed/{label}"));
     group.throughput(Throughput::Elements(10));
 
     let rt = Runtime::new().unwrap();
@@ -127,6 +130,7 @@ fn bench_mixed_workload(c: &mut Criterion) {
     let dir = tempfile::tempdir().unwrap();
     let config = WalConfig {
         log_dir: dir.path().to_path_buf(),
+        sync_mode: mode,
         ..WalConfig::test_config()
     };
     let adapter = Arc::new(rt.block_on(async {
@@ -168,8 +172,8 @@ fn bench_mixed_workload(c: &mut Criterion) {
     group.finish();
 }
 
-fn bench_cache_performance(c: &mut Criterion) {
-    let mut group = c.benchmark_group("storage_cache");
+fn bench_cache_performance(c: &mut Criterion, label: &str, mode: SyncMode) {
+    let mut group = c.benchmark_group(format!("storage_cache/{label}"));
     group.throughput(Throughput::Elements(100));
 
     let rt = Runtime::new().unwrap();
@@ -177,6 +181,7 @@ fn bench_cache_performance(c: &mut Criterion) {
     let dir = tempfile::tempdir().unwrap();
     let config = WalConfig {
         log_dir: dir.path().to_path_buf(),
+        sync_mode: mode,
         ..WalConfig::test_config()
     };
     let adapter = Arc::new(rt.block_on(async {
@@ -209,12 +214,15 @@ fn bench_cache_performance(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(
-    benches,
-    bench_single_put,
-    bench_batch_put,
-    bench_get,
-    bench_mixed_workload,
-    bench_cache_performance
-);
+fn bench_storage(c: &mut Criterion) {
+    for (label, mode) in [("durable", SyncMode::Durable), ("fast", SyncMode::Fast)] {
+        bench_single_put(c, label, mode);
+        bench_batch_put(c, label, mode);
+        bench_get(c, label, mode);
+        bench_mixed_workload(c, label, mode);
+        bench_cache_performance(c, label, mode);
+    }
+}
+
+criterion_group!(benches, bench_storage);
 criterion_main!(benches);

@@ -212,6 +212,52 @@ The cron equivalent, with retention:
 Note the `*` in the retention glob: it removes each archive's `.manifest` alongside it.
 Deleting archives while leaving manifests behind accumulates files that describe nothing.
 
+## Going back to an older build
+
+**Never start version 0.6.0 or earlier on this directory.** It uses an older data format
+and does not check for a newer one. It does not refuse: it ignores your data, starts with
+an empty database and accepts writes, which newer builds then ignore. To go back to 0.6.0,
+restore a backup that it made into a separate, empty directory. A directory with a
+`FORMAT` file in it belongs to a newer build.
+
+The rest of this section is about two builds of the same format. Opening a directory never
+converts it, but the newer build may write state that an older one does not read. The older
+build then refuses the directory and changes no data in it.
+
+**Stop the node cleanly before you switch.** If a compaction was interrupted by a crash, a
+power cut or an I/O error, an older build may refuse the directory with an error such as
+one of these:
+
+```text
+segment before the log start 4182 (LOG_STATE) holds a live frame (lsn 12)
+sealed segment ends before LSN 412, but the next segment starts at 530
+```
+
+After an interrupted compaction this does not mean data is lost. Compaction had moved the
+start of the log past data that newer writes replaced, and had not finished deleting it.
+A file named `<log start>.released.wal.compact` can record that, and older builds do not
+know that file. To go back:
+
+1. Keep every file. Do not delete segments, `LOG_STATE` or `*.wal.compact` files: without
+   the release record, no build can tell this state from a damaged log.
+2. Start the node once with the newer build and stop it cleanly. Opening finishes the
+   deletion. If that is interrupted, start it again. Check that its log shows no
+   compaction error.
+3. Check that no release record is left. A node keeps one log per partition, so search the
+   whole data directory. This must print nothing:
+
+   ```bash
+   find /var/lib/prkdb -name '*.released.wal.compact'
+   ```
+
+4. Start the older build.
+
+If the older build refuses with a message about the version of `LOG_STATE`, it is too old
+for this directory, and these steps do not help.
+
+If the **newer** build reports corruption as well, the log or the release record is
+damaged. Keep a copy of the directory and restore from a backup.
+
 ## Operational Notes
 
 - `CLUSTER_NODES` should contain every node in the cluster, including the local node.

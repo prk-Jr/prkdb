@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use prkdb_types::error::StorageError;
-use prkdb_types::storage::StorageAdapter;
+use prkdb_types::event::EventSeq;
+use prkdb_types::storage::{StorageAdapter, WriteAck, WriteOp};
+use sled::transaction::{ConflictableTransactionError, Transactional};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -35,6 +37,11 @@ pub struct SledAdapter {
     kv_ops_since_flush: AtomicU64,
     outbox_ops_since_flush: AtomicU64,
     flush_every: u64,
+    // Serialize id allocation through publication across clones. Otherwise a
+    // consumer could commit past a lower id still pending in another writer.
+    event_writer: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Collection-id allocation lock (`StorageAdapter::allocation_lock`), created at open.
+    allocation: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Clone for SledAdapter {
@@ -49,6 +56,8 @@ impl Clone for SledAdapter {
                 self.outbox_ops_since_flush.load(Ordering::Relaxed),
             ),
             flush_every: self.flush_every,
+            event_writer: self.event_writer.clone(),
+            allocation: self.allocation.clone(),
         }
     }
 }
@@ -71,7 +80,34 @@ impl SledAdapter {
             kv_ops_since_flush: AtomicU64::new(0),
             outbox_ops_since_flush: AtomicU64::new(0),
             flush_every: 100,
+            event_writer: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            allocation: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+
+    fn next_event(&self) -> Result<EventSeq, StorageError> {
+        self.db
+            .generate_id()
+            .map(EventSeq::from_raw)
+            .map_err(|e| StorageError::BackendError(e.to_string()))
+    }
+
+    /// Counts `ops` applied operations, flushing every `flush_every` of them.
+    fn count_kv_ops(&self, ops: u64) -> Result<(), StorageError> {
+        if self.kv_ops_since_flush.fetch_add(ops, Ordering::Relaxed) + ops < self.flush_every {
+            return Ok(());
+        }
+        self.kv
+            .flush()
+            .map_err(|e| StorageError::BackendError(e.to_string()))?;
+        self.outbox
+            .flush()
+            .map_err(|e| StorageError::BackendError(e.to_string()))?;
+        self.db
+            .flush()
+            .map_err(|e| StorageError::BackendError(e.to_string()))?;
+        self.kv_ops_since_flush.store(0, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Export database to a backup file
@@ -151,6 +187,10 @@ impl SledAdapter {
 
 #[async_trait]
 impl StorageAdapter for SledAdapter {
+    fn allocation_lock(&self) -> Option<std::sync::Arc<tokio::sync::Mutex<()>>> {
+        Some(self.allocation.clone())
+    }
+
     async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
         let res = self
             .kv
@@ -168,19 +208,7 @@ impl StorageAdapter for SledAdapter {
             .insert(key, value)
             .map_err(|e| StorageError::BackendError(e.to_string()))?;
 
-        if self.kv_ops_since_flush.fetch_add(1, Ordering::Relaxed) + 1 >= self.flush_every {
-            self.kv
-                .flush()
-                .map_err(|e| StorageError::BackendError(e.to_string()))?;
-            self.outbox
-                .flush()
-                .map_err(|e| StorageError::BackendError(e.to_string()))?;
-            self.db
-                .flush()
-                .map_err(|e| StorageError::BackendError(e.to_string()))?;
-            self.kv_ops_since_flush.store(0, Ordering::Relaxed);
-        }
-        Ok(())
+        self.count_kv_ops(1)
     }
 
     async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
@@ -192,19 +220,88 @@ impl StorageAdapter for SledAdapter {
             .remove(key)
             .map_err(|e| StorageError::BackendError(e.to_string()))?;
 
-        if self.kv_ops_since_flush.fetch_add(1, Ordering::Relaxed) + 1 >= self.flush_every {
-            self.kv
-                .flush()
-                .map_err(|e| StorageError::BackendError(e.to_string()))?;
-            self.outbox
-                .flush()
-                .map_err(|e| StorageError::BackendError(e.to_string()))?;
-            self.db
-                .flush()
-                .map_err(|e| StorageError::BackendError(e.to_string()))?;
-            self.kv_ops_since_flush.store(0, Ordering::Relaxed);
+        self.count_kv_ops(1)
+    }
+
+    fn atomic_batches(&self) -> bool {
+        true
+    }
+
+    /// One sled transaction over the key-value tree and its outbox mirror. It never
+    /// suspends, so it cannot be abandoned halfway either.
+    async fn submit_batch(&self, ops: Vec<WriteOp>) -> Result<WriteAck, StorageError> {
+        match ops.as_slice() {
+            [] => return Ok(WriteAck::Done),
+            [WriteOp::Put { key, value }] => {
+                self.put(key, value).await?;
+                return Ok(WriteAck::Done);
+            }
+            [WriteOp::Delete { key }] => {
+                self.delete(key).await?;
+                return Ok(WriteAck::Done);
+            }
+            _ => {}
         }
-        Ok(())
+        // Deletes first, then puts, as the trait's default orders them.
+        let deletes = ops.iter().filter_map(|op| match op {
+            WriteOp::Delete { key } => Some(key),
+            WriteOp::Put { .. } => None,
+        });
+        let puts = ops.iter().filter_map(|op| match op {
+            WriteOp::Put { key, value } => Some((key, value)),
+            WriteOp::Delete { .. } => None,
+        });
+        // sled runs the closure again after a conflict: it only touches the two trees.
+        (&self.kv, &self.outbox)
+            .transaction(|(kv, outbox)| {
+                for key in deletes.clone() {
+                    kv.remove(key.as_ref())?;
+                    outbox.remove(key.as_ref())?;
+                }
+                for (key, value) in puts.clone() {
+                    kv.insert(key.as_ref(), value.as_ref())?;
+                    outbox.insert(key.as_ref(), value.as_ref())?;
+                }
+                Ok::<(), ConflictableTransactionError<std::convert::Infallible>>(())
+            })
+            .map_err(|e| StorageError::BackendError(e.to_string()))?;
+        self.count_kv_ops(ops.len() as u64)?;
+        Ok(WriteAck::Done)
+    }
+
+    async fn event_append(&self, stream: &str, payload: &[u8]) -> Result<EventSeq, StorageError> {
+        let _writer = self.event_writer.lock().await;
+        let seq = self.next_event()?;
+        self.outbox_save(&format!("{stream}:{seq}"), payload)
+            .await?;
+        Ok(seq)
+    }
+
+    async fn put_with_event(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        let _writer = self.event_writer.lock().await;
+        let seq = self.next_event()?;
+        self.put_with_outbox(key, value, &format!("{stream}:{seq}"), payload)
+            .await?;
+        Ok(seq)
+    }
+
+    async fn delete_with_event(
+        &self,
+        key: &[u8],
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<EventSeq, StorageError> {
+        let _writer = self.event_writer.lock().await;
+        let seq = self.next_event()?;
+        self.delete_with_outbox(key, &format!("{stream}:{seq}"), payload)
+            .await?;
+        Ok(seq)
     }
 
     async fn outbox_save(&self, id: &str, payload: &[u8]) -> Result<(), StorageError> {
@@ -255,7 +352,7 @@ impl StorageAdapter for SledAdapter {
         outbox_id: &str,
         outbox_payload: &[u8],
     ) -> Result<(), StorageError> {
-        // Use sled batch to apply atomically
+        // Each tree commits separately until EVT-04 (Phase 3).
         let mut kv_batch = sled::Batch::default();
         kv_batch.insert(key, value);
         let mut out_batch = sled::Batch::default();
@@ -303,6 +400,15 @@ impl StorageAdapter for SledAdapter {
         Ok(res)
     }
 
+    async fn count_prefix(&self, prefix: &[u8]) -> Result<usize, StorageError> {
+        let mut n = 0;
+        for key in self.kv.scan_prefix(prefix).keys() {
+            key.map_err(|e| StorageError::BackendError(e.to_string()))?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
     async fn scan_range(
         &self,
         start: &[u8],
@@ -320,8 +426,62 @@ impl StorageAdapter for SledAdapter {
 #[cfg(test)]
 mod tests {
     use super::SledAdapter;
-    use prkdb_types::storage::StorageAdapter;
+    use prkdb_types::storage::{StorageAdapter, WriteOp};
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn sled_event_sequence_survives_reopen_after_drain() {
+        let dir = tempdir().unwrap();
+        let db = SledAdapter::open(dir.path()).unwrap();
+        let first = db.put_with_event(b"k", b"v", "s", b"put").await.unwrap();
+        db.outbox_remove(&format!("s:{first}")).await.unwrap();
+        db.db.flush().unwrap();
+        drop(db);
+        let db = SledAdapter::open(dir.path()).unwrap();
+        let second = db.delete_with_event(b"k", "s", b"del").await.unwrap();
+        let third = db.event_append("t", b"e").await.unwrap();
+        assert!(first < second && second < third);
+        assert_eq!(db.get(b"k").await.unwrap(), None);
+        assert_eq!(
+            db.outbox_list().await.unwrap(),
+            vec![
+                (format!("s:{second}"), b"del".to_vec()),
+                (format!("t:{third}"), b"e".to_vec())
+            ]
+        );
+    }
+
+    /// One transaction over both trees: deletes, then puts, a repeated key keeping its last.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sled_batches_are_atomic_and_survive_reopen() {
+        let dir = tempdir().unwrap();
+        let db = SledAdapter::open(dir.path()).unwrap();
+        assert!(db.atomic_batches());
+        let put = |k: &[u8], v: u32| WriteOp::Put {
+            key: k.to_vec().into(),
+            value: v.to_be_bytes().to_vec().into(),
+        };
+        let delete = |k: &[u8]| WriteOp::Delete {
+            key: k.to_vec().into(),
+        };
+        db.put(b"gone", b"x").await.unwrap();
+        // More than one flush interval of operations.
+        for v in 0..150 {
+            let ops = vec![put(b"a", 9999), put(b"b", v), put(b"a", v), delete(b"gone")];
+            assert!(db.submit_batch(ops).await.is_ok());
+        }
+        assert_eq!(db.get(b"gone").await.unwrap(), None);
+        for key in [b"a", b"b"] {
+            let stored = db.get(key).await.unwrap().unwrap();
+            assert_eq!(stored, 149u32.to_be_bytes());
+            assert_eq!(db.outbox.get(key).unwrap().unwrap(), stored, "mirrored");
+        }
+        db.db.flush().unwrap();
+        drop(db);
+        let db = SledAdapter::open(dir.path()).unwrap();
+        assert_eq!(db.count_prefix(b"").await.unwrap(), 2);
+        assert_eq!(db.get(b"b").await.unwrap().unwrap(), 149u32.to_be_bytes());
+    }
 
     #[tokio::test]
     async fn sled_put_get_delete() {

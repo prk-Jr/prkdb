@@ -52,6 +52,7 @@
 #![allow(dead_code)]
 
 use prkdb::raft::command::Command;
+use prkdb::raft::{rpc::raft_service_server::RaftServiceServer, service::RaftServiceImpl};
 use prkdb::raft::{
     ClusterConfig, PartitionManager, PrkDbStateMachine, RaftNode, RaftState, RpcClientPool,
 };
@@ -62,6 +63,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 
 /// How a read is served. Mirrors the three modes the database actually offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,25 +243,21 @@ impl InProcessCluster {
         let base = cluster_id * 1_000 + 1;
         let ids: Vec<u64> = (0..n as u64).map(|i| base + i).collect();
 
-        let ports = super::free_ports(n).await;
-        let peers: Vec<(u64, SocketAddr)> = ids
-            .iter()
-            .zip(&ports)
-            .map(|(id, port)| {
-                (
-                    *id,
-                    format!("127.0.0.1:{port}")
-                        .parse()
-                        .expect("loopback address with a valid port"),
-                )
-            })
-            .collect();
+        // Keep every endpoint bound from discovery through serving. A
+        // quorum can otherwise hide a third server that failed to bind.
+        let mut peers = Vec::with_capacity(n);
+        let mut listeners = Vec::with_capacity(n);
+        for &id in &ids {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            peers.push((id, listener.local_addr()?));
+            listeners.push((id, listener));
+        }
 
         let mut nodes = HashMap::new();
-        for (id, addr) in &peers {
+        for (id, listener) in listeners {
             nodes.insert(
-                *id,
-                Self::spawn_node(*id, *addr, peers.clone(), pki.clone())?,
+                id,
+                Self::spawn_node(id, listener, peers.clone(), pki.clone())?,
             );
         }
 
@@ -273,10 +272,11 @@ impl InProcessCluster {
 
     fn spawn_node(
         id: u64,
-        addr: SocketAddr,
+        listener: TcpListener,
         peers: Vec<(u64, SocketAddr)>,
         pki: Option<Arc<ClusterPki>>,
     ) -> anyhow::Result<Node> {
+        let addr = listener.local_addr()?;
         let dir = TempDir::new()?;
         let config = ClusterConfig {
             local_node_id: id,
@@ -308,27 +308,23 @@ impl InProcessCluster {
                 domain: "localhost".to_string(),
             }),
         };
-        manager.start_all(Arc::new(pool), &[]);
-
-        let serving = manager.clone();
-        let server = match &pki {
-            None => tokio::spawn(async move {
-                let _ = prkdb::raft::server::start_raft_server(serving, addr).await;
-            }),
-            Some(pki) => {
-                let tls = prkdb::raft::server::TlsConfig {
-                    cert_path: pki.cert_path.clone(),
-                    key_path: pki.key_path.clone(),
-                    // Requiring a client CA is what makes this mutual rather than
-                    // one-way TLS; without it the interceptor sees no certificate and
-                    // refuses every peer.
-                    ca_path: Some(pki.ca_path.clone()),
-                };
-                tokio::spawn(async move {
-                    let _ = prkdb::raft::server::start_raft_server_tls(serving, addr, tls).await;
-                })
+        let mut builder = Server::builder();
+        if let Some(pki) = &pki {
+            let tls = ServerTlsConfig::new()
+                .identity(Identity::from_pem(&pki.cert_pem, &pki.key_pem))
+                .client_ca_root(Certificate::from_pem(&pki.ca_pem));
+            builder = builder.tls_config(tls)?;
+        }
+        let router = builder.add_service(RaftServiceServer::new(RaftServiceImpl::new(
+            manager.clone(),
+        )));
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server = tokio::spawn(async move {
+            if let Err(error) = router.serve_with_incoming(incoming).await {
+                eprintln!("Raft node {id} at {addr} stopped serving: {error}");
             }
-        };
+        });
+        manager.start_all(Arc::new(pool), &[]);
 
         let raft = manager
             .get_partition(0)
@@ -342,6 +338,13 @@ impl InProcessCluster {
             _dir: dir,
             server,
         })
+    }
+
+    pub fn peer_address(&self, id: u64) -> Option<SocketAddr> {
+        self.peers
+            .iter()
+            .find(|(peer, _)| *peer == id)
+            .map(|(_, addr)| *addr)
     }
 
     /// Node ids in this cluster.
@@ -389,6 +392,22 @@ impl InProcessCluster {
         None
     }
 
+    /// Bracket the role and identity reads with term reads so a changing
+    /// term cannot assign one term's leader to a different election.
+    pub async fn election_observations(&self) -> Vec<(u64, u64, RaftState, Option<u64>, u64)> {
+        let mut sample = Vec::new();
+        for (id, raft) in self.running() {
+            sample.push((
+                id,
+                raft.current_term().await,
+                raft.get_state().await,
+                raft.get_leader().await,
+                raft.current_term().await,
+            ));
+        }
+        sample
+    }
+
     /// Leaders in the highest term any node currently reports.
     ///
     /// Election safety is a per-term property: two nodes both claiming leadership is
@@ -415,8 +434,11 @@ impl InProcessCluster {
     pub async fn leaders_by_term(&self) -> Vec<(u64, u64)> {
         let mut out = Vec::new();
         for (id, raft) in self.running() {
-            if raft.get_state().await == RaftState::Leader {
-                out.push((id, raft.current_term().await));
+            // Term and role have separate locks. A demotion between two
+            // reads must not assign the old leadership to a newer term.
+            let term = raft.current_term().await;
+            if raft.get_state().await == RaftState::Leader && raft.current_term().await == term {
+                out.push((id, term));
             }
         }
         out
@@ -456,8 +478,12 @@ impl InProcessCluster {
         let others: Vec<u64> = self.ids.iter().copied().filter(|n| *n != id).collect();
         self.isolate(&[id], &others).await;
 
-        if let Some(node) = self.nodes.lock().expect("nodes mutex").remove(&id) {
+        let stopped = self.nodes.lock().expect("nodes mutex").remove(&id);
+        if let Some(node) = stopped {
             node.server.abort();
+            if let Err(err) = node.server.await {
+                assert!(err.is_cancelled(), "Raft server {id} failed: {err}");
+            }
         }
     }
 
@@ -495,7 +521,8 @@ impl InProcessCluster {
             .map(|(_, addr)| *addr)
             .ok_or_else(|| anyhow::anyhow!("node {id} is not part of this cluster"))?;
 
-        let node = Self::spawn_node(id, addr, self.peers.clone(), self.pki.clone())?;
+        let listener = TcpListener::bind(addr).await?;
+        let node = Self::spawn_node(id, listener, self.peers.clone(), self.pki.clone())?;
         self.nodes.lock().expect("nodes mutex").insert(id, node);
         Ok(())
     }
@@ -518,6 +545,11 @@ impl InProcessCluster {
     /// The retry is bounded and re-resolves the leader each time, so a cluster that
     /// genuinely cannot commit still fails rather than looping.
     pub async fn put(&self, key: &[u8], value: &[u8]) -> anyhow::Result<()> {
+        self.put_among(self.node_ids(), key, value).await
+    }
+
+    /// A client on one side of a split can submit only to that side.
+    pub async fn put_among(&self, ids: &[u64], key: &[u8], value: &[u8]) -> anyhow::Result<()> {
         const ATTEMPTS: usize = 3;
         let mut last_error = None;
 
@@ -531,7 +563,7 @@ impl InProcessCluster {
             //
             // `many_keys_all_commit` failed as "no leader to accept a write" on a loaded
             // machine for exactly this reason, twice taking a mutation baseline with it.
-            let leader_id = match self.await_leader(Duration::from_secs(10)).await {
+            let leader_id = match self.await_leader_among(ids, Duration::from_secs(10)).await {
                 Ok(id) => id,
                 Err(e) => {
                     last_error = Some(format!("attempt {attempt}: {e}"));
@@ -567,6 +599,31 @@ impl InProcessCluster {
         ))
     }
 
+    pub async fn linearizable_among(
+        &self,
+        ids: &[u64],
+        key: &[u8],
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let leader_id = self
+            .leader_among(ids)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no leader to serve a linearizable read"))?;
+        // A ReadIndex round-trip confirms this node still leads and that its
+        // commit index is applied; without it the "leader" may be deposed and
+        // serving stale state, which is precisely what R14 asks us to prove.
+        let raft = self
+            .raft_of(leader_id)
+            .ok_or_else(|| anyhow::anyhow!("leader {leader_id} vanished"))?;
+        let index = raft
+            .read_index()
+            .await
+            .map_err(|e| anyhow::anyhow!("read_index failed: {e}"))?;
+        raft.wait_for_apply(index)
+            .await
+            .map_err(|e| anyhow::anyhow!("wait_for_apply failed: {e}"))?;
+        self.read_local(leader_id, key).await
+    }
+
     /// Read a key under the requested consistency.
     pub async fn get(
         &self,
@@ -574,26 +631,7 @@ impl InProcessCluster {
         consistency: ReadConsistency,
     ) -> anyhow::Result<Option<Vec<u8>>> {
         match consistency {
-            ReadConsistency::Linearizable => {
-                let leader_id = self
-                    .leader()
-                    .await
-                    .ok_or_else(|| anyhow::anyhow!("no leader to serve a linearizable read"))?;
-                // A ReadIndex round-trip confirms this node still leads and that its
-                // commit index is applied; without it the "leader" may be deposed and
-                // serving stale state, which is precisely what R14 asks us to prove.
-                let raft = self
-                    .raft_of(leader_id)
-                    .ok_or_else(|| anyhow::anyhow!("leader {leader_id} vanished"))?;
-                let index = raft
-                    .read_index()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("read_index failed: {e}"))?;
-                raft.wait_for_apply(index)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("wait_for_apply failed: {e}"))?;
-                self.read_local(leader_id, key).await
-            }
+            ReadConsistency::Linearizable => self.linearizable_among(self.node_ids(), key).await,
             ReadConsistency::Stale => {
                 let (id, _) = self
                     .running()
@@ -670,11 +708,47 @@ impl InProcessCluster {
         true
     }
 
+    /// Failure diagnostics only. Each field is sampled independently.
+    pub async fn replication_report(&self, key: &[u8]) -> Vec<String> {
+        let mut report = Vec::new();
+        for &id in &self.ids {
+            let Some(raft) = self.raft_of(id) else {
+                report.push(format!("node {id} stopped"));
+                continue;
+            };
+            let finished = self
+                .nodes
+                .lock()
+                .expect("nodes mutex")
+                .get(&id)
+                .map(|node| node.server.is_finished());
+            // The retained log length is not an absolute index after compaction.
+            // Sample the term on both sides to expose an election during collection.
+            let term = raft.current_term().await;
+            let role = raft.get_state().await;
+            let leader = raft.get_leader().await;
+            let log_entries = raft.log_size().await;
+            let commit = raft.commit_index().await;
+            let applied = raft.last_applied().await;
+            let value = self.read_local(id, key).await;
+            let term_after = raft.current_term().await;
+            report.push(format!(
+                "node {id} server_finished={finished:?} term={term} role={role:?} leader={leader:?} \
+                 log_entries={log_entries} commit={commit} applied={applied} value={value:?} term_after={term_after}"
+            ));
+        }
+        report
+    }
+
     /// Block until a leader exists, or fail with a message naming what was waited for.
     pub async fn await_leader(&self, within: Duration) -> anyhow::Result<u64> {
+        self.await_leader_among(self.node_ids(), within).await
+    }
+
+    pub async fn await_leader_among(&self, ids: &[u64], within: Duration) -> anyhow::Result<u64> {
         let deadline = tokio::time::Instant::now() + within;
         loop {
-            if let Some(id) = self.leader().await {
+            if let Some(id) = self.leader_among(ids).await {
                 return Ok(id);
             }
             if tokio::time::Instant::now() >= deadline {

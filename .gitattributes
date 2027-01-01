@@ -1,0 +1,4 @@
+crates/prkdb-verify/tests/fixtures/format-v2/data/** binary
+crates/prkdb-verify/tests/fixtures/format-v2/builder/** binary
+crates/prkdb-verify/tests/fixtures/format-v2/stream/** binary
+crates/prkdb-verify/tests/fixtures/format-v2/*.json text eol=lf

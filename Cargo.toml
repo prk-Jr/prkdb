@@ -18,6 +18,8 @@ members = [
     "crates/prkdb-types",
     "crates/prkdb-verify",
 ]
+# cargo-fuzz targets (TST-07): nightly-only, with their own workspace and lockfile.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.6.0"
@@ -34,9 +36,10 @@ anyhow = "1.0"
 async-trait = "0.1.88"
 bincode = { version = "2.0.1", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0" }
+# Without float_roundtrip a stored f64 can read back as its neighbour.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 thiserror = "2.0"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1.44", features = ["full"] }
 futures = "0.3"
 time = { version = "0.3.55", features = ["formatting", "parsing", "macros", "local-offset"] }
 tracing = "0.1"

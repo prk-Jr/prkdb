@@ -7,6 +7,19 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 use tonic::transport::Channel;
 
+pub(super) const QUORUM_HEADER: &str = "x-prkdb-read-quorum";
+
+fn confirmed_index(response: tonic::Response<ReadIndexResponse>, term: u64) -> Option<u64> {
+    // Older leaders can report success without checking a quorum. Accept
+    // exactly one marker from a peer implementing the confirmed read contract.
+    let mut markers = response.metadata().get_all(QUORUM_HEADER).iter();
+    if markers.next()?.as_bytes() != b"v1" || markers.next().is_some() {
+        return None;
+    }
+    let body = response.get_ref();
+    (body.success && body.term == term && body.read_index > 0).then_some(body.read_index)
+}
+
 #[derive(Error, Debug)]
 pub enum RpcError {
     #[error("Transport error: {0}")]
@@ -184,6 +197,32 @@ impl RpcClientPool {
         Ok(client)
     }
 
+    pub(super) async fn send_read_index(
+        &self,
+        leader_id: NodeId,
+        addr: &str,
+        term: u64,
+        partition_id: u64,
+    ) -> Result<Option<u64>, RpcError> {
+        let mut client = self.get_client(leader_id, addr).await?;
+        let mut request = tonic::Request::new(ReadIndexRequest {
+            term,
+            leader_id,
+            uuid: String::new(),
+        });
+        request.metadata_mut().insert(
+            "x-prkdb-partition-id",
+            partition_id.to_string().parse().unwrap(),
+        );
+        match client.read_index(request).await {
+            Ok(reply) => Ok(confirmed_index(reply, term)),
+            Err(error) => {
+                self.remove_client(leader_id).await;
+                Err(error.into())
+            }
+        }
+    }
+
     /// Send RequestVote RPC to a peer
     pub async fn send_request_vote(
         &self,
@@ -296,6 +335,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn follower_barrier_rejects_unconfirmed_responses() {
+        for (marker, term, success, read_index, expected) in [
+            (None, 4, true, 9, None),
+            (Some("v0"), 4, true, 9, None),
+            (Some("v1"), 3, true, 9, None),
+            (Some("v1"), 5, true, 9, None),
+            (Some("v1"), 4, false, 9, None),
+            (Some("v1"), 4, true, 0, None),
+            (Some("v1"), 4, true, 9, Some(9)),
+        ] {
+            let mut reply = tonic::Response::new(ReadIndexResponse {
+                term,
+                success,
+                read_index,
+            });
+            if let Some(value) = marker {
+                reply
+                    .metadata_mut()
+                    .insert(QUORUM_HEADER, value.parse().unwrap());
+            }
+            assert_eq!(confirmed_index(reply, 4), expected);
+        }
+    }
+
+    #[test]
     fn rpc_error_stays_small_for_result_callers() {
         assert!(std::mem::size_of::<RpcError>() <= 32);
     }
@@ -327,18 +391,40 @@ mod tests {
     #[cfg(feature = "chaos")]
     #[tokio::test]
     async fn chaos_partition_rule_refuses_matching_peer() {
+        const CHILD: &str = "PRKDB_TEST_CHAOS_PARTITION_CHILD";
+        const CHECKED: &str = "matching peer refused by chaos partition";
+        if std::env::var_os(CHILD).is_some() {
+            let result = RpcClientPool::new(1).check_chaos(2).await;
+            assert!(
+                matches!(result, Err(RpcError::Rpc(status)) if status.code() == tonic::Code::Unavailable)
+            );
+            println!("{CHECKED}");
+            return;
+        }
+
+        // A process-wide rule would also partition concurrent RPC tests.
         let dir = tempfile::tempdir().expect("chaos rules directory");
         let rules_path = dir.path().join("chaos.json");
         std::fs::write(&rules_path, r#"[{"Partition":{"node1":1,"node2":2}}]"#)
             .expect("write chaos rules");
 
-        // This unit-test binary is the only process that sets this variable.
-        unsafe { std::env::set_var("CHAOS_CONFIG_PATH", &rules_path) };
-        let result = RpcClientPool::new(1).check_chaos(2).await;
-        unsafe { std::env::remove_var("CHAOS_CONFIG_PATH") };
-
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "raft::rpc_client::tests::chaos_partition_rule_refuses_matching_peer",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("CHAOS_CONFIG_PATH", &rules_path)
+            .output()
+            .expect("run isolated chaos test");
+        // A stale exact filter also exits successfully with zero tests.
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            matches!(result, Err(RpcError::Rpc(status)) if status.code() == tonic::Code::Unavailable)
+            output.status.success() && stdout.contains(CHECKED),
+            "isolated chaos test exited with {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

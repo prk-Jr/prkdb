@@ -1,3 +1,8 @@
+#![allow(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_future,
+    reason = "not yet audited for spec §8: phase 4 dashboard"
+)]
 //! Lightweight read-only dashboard server you can attach to any `PrkDb` instance.
 //! Shows collections, partitioning, live metrics, logs, and traces.
 use axum::{
@@ -31,6 +36,20 @@ pub struct DashboardState {
     traces: Arc<RwLock<VecDeque<TraceEntry>>>,
     sys: Arc<Mutex<System>>,
     networks: Arc<Mutex<Networks>>,
+}
+
+fn local_time(timestamp: time::OffsetDateTime) -> String {
+    timestamp
+        .format(time::macros::format_description!(
+            "[hour]:[minute]:[second].[subsecond digits:3]"
+        ))
+        .expect("local clock format has all required components")
+}
+
+#[test]
+fn dashboard_preserves_local_time_and_milliseconds() {
+    let timestamp = time::macros::datetime!(2026-12-24 21:00:01.003123 +05:30);
+    assert_eq!(local_time(timestamp), "21:00:01.003");
 }
 
 const PEER_TTL_SECS: u64 = 15;
@@ -172,12 +191,10 @@ where
             event.record(&mut visitor);
 
             let entry = LogEntry {
-                timestamp: time::OffsetDateTime::now_local()
-                    .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
-                    .format(time::macros::format_description!(
-                        "[hour]:[minute]:[second].[subsecond digits:3]"
-                    ))
-                    .expect("local clock format has all required components"),
+                timestamp: local_time(
+                    time::OffsetDateTime::now_local()
+                        .unwrap_or_else(|_| time::OffsetDateTime::now_utc()),
+                ),
                 level: event.metadata().level().to_string(),
                 target: event.metadata().target().to_string(),
                 message: visitor.message,
@@ -255,12 +272,10 @@ where
                     traces.pop_front();
                 }
                 traces.push_back(TraceEntry {
-                    timestamp: time::OffsetDateTime::now_local()
-                        .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
-                        .format(time::macros::format_description!(
-                            "[hour]:[minute]:[second].[subsecond digits:3]"
-                        ))
-                        .expect("local clock format has all required components"),
+                    timestamp: local_time(
+                        time::OffsetDateTime::now_local()
+                            .unwrap_or_else(|_| time::OffsetDateTime::now_utc()),
+                    ),
                     name: timing.name.clone(),
                     duration_ms: duration.as_millis() as u64,
                     fields: timing.fields.clone(),

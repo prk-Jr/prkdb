@@ -5,11 +5,13 @@
 use async_trait::async_trait;
 use bytes::BufMut;
 use prkdb_types::error::StorageError;
-use prkdb_types::storage::StorageAdapter;
+use prkdb_types::storage::{DistinctPrefixes, StorageAdapter};
 use std::collections::HashMap;
 use std::fs;
+use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use tokio::fs::{self as async_fs, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::Mutex;
@@ -29,7 +31,14 @@ struct SegmentHandle {
 /// Simple segmented log keyed KV store.
 /// Maintains an in-memory index (key -> optional value), rebuilt on startup or restored from checkpoint.
 pub struct SegmentedLogAdapter {
-    inner: Mutex<Inner>,
+    inner: std::sync::Arc<Mutex<Inner>>,
+    /// Set when the adapter is dropped. A write whose caller was cancelled runs in a task of
+    /// its own, which takes this lock for every step: after the drop it starts nothing more in
+    /// a directory that may be open again. (One file operation already handed to Tokio's
+    /// blocking threads still runs, as it always did for a dropped write.)
+    closed: std::sync::Arc<std::sync::Mutex<bool>>,
+    /// Collection-id allocation lock (`StorageAdapter::allocation_lock`), created at open.
+    allocation: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Debug)]
@@ -42,6 +51,21 @@ struct Inner {
     current: SegmentHandle,
     next_id: usize,
     index: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    /// A write failed, or its runtime shut down, between starting its record and applying
+    /// it: the segment and `index` may disagree. Set until the adapter is reopened.
+    unsettled: bool,
+}
+
+impl Drop for SegmentedLogAdapter {
+    fn drop(&mut self) {
+        *lock_closed(&self.closed) = true;
+    }
+}
+
+fn lock_closed(closed: &std::sync::Mutex<bool>) -> std::sync::MutexGuard<'_, bool> {
+    closed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl SegmentedLogAdapter {
@@ -87,7 +111,9 @@ impl SegmentedLogAdapter {
         };
 
         Ok(Self {
-            inner: Mutex::new(Inner {
+            allocation: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            closed: std::sync::Arc::default(),
+            inner: std::sync::Arc::new(Mutex::new(Inner {
                 dir: dir_path,
                 segment_size,
                 max_segments,
@@ -96,7 +122,8 @@ impl SegmentedLogAdapter {
                 current: handle,
                 next_id: current_id + 1,
                 index,
-            }),
+                unsettled: false,
+            })),
         })
     }
 
@@ -111,6 +138,78 @@ impl SegmentedLogAdapter {
 
     fn segment_name(id: usize) -> String {
         format!("{SEGMENT_PREFIX}{id}.{SEGMENT_EXT}")
+    }
+
+    fn check_settled(inner: &Inner) -> Result<(), StorageError> {
+        if inner.unsettled {
+            return Err(StorageError::WriteNotConfirmed(
+                "an earlier write to this segmented log was interrupted, so its record may be \
+                 partly written; reopen the database"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Appends a put (`Some`) or a delete (`None`) and applies it to the in-memory index.
+    /// Once it has the lock it completes even if the caller is cancelled, unless the adapter
+    /// is dropped: half a record would make the log read-only until a reopen.
+    async fn write(&self, key: &[u8], value: Option<&[u8]>) -> Result<(), StorageError> {
+        let guard = self.inner.clone().lock_owned().await;
+        let mut write = Box::pin(Self::write_locked(
+            guard,
+            key.to_vec(),
+            value.map(<[u8]>::to_vec),
+        ));
+        let closed = self.closed.clone();
+        let mut write = std::future::poll_fn(move |cx| {
+            let closed = lock_closed(&closed);
+            if *closed {
+                return std::task::Poll::Ready(Err(StorageError::WriteNotConfirmed(
+                    "the segmented log was closed during this write; it may or may not have \
+                     been written"
+                        .into(),
+                )));
+            }
+            write.as_mut().poll(cx)
+        });
+        // Most appends only fill the write buffer; one that has to wait gets a task.
+        let polled =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(Pin::new(&mut write).poll(cx))).await;
+        match polled {
+            std::task::Poll::Ready(written) => written,
+            std::task::Poll::Pending => tokio::spawn(write).await.map_err(|e| {
+                StorageError::WriteNotConfirmed(format!(
+                    "the task writing this segmented log record stopped ({e}); it may or may \
+                     not have been written; reopen the database"
+                ))
+            })?,
+        }
+    }
+
+    async fn write_locked(
+        mut guard: tokio::sync::OwnedMutexGuard<Inner>,
+        key: Vec<u8>,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), StorageError> {
+        // Replay stops at a partly written record, so nothing may be appended after one.
+        Self::check_settled(&guard)?;
+        guard.unsettled = true;
+        Self::append_record(
+            &mut guard,
+            u8::from(value.is_none()),
+            &key,
+            value.as_deref().unwrap_or(&[]),
+        )
+        .await?;
+        guard.index.insert(key, value);
+        guard.unsettled = false;
+        if guard.ops_since_checkpoint >= guard.checkpoint_every {
+            Self::flush_current(&mut guard).await?;
+            Self::persist_index(&guard)?;
+            guard.ops_since_checkpoint = 0;
+        }
+        Ok(())
     }
 
     async fn flush_current(inner: &mut Inner) -> Result<(), StorageError> {
@@ -133,35 +232,14 @@ impl SegmentedLogAdapter {
     async fn load_index(
         dir: &Path,
     ) -> Result<(HashMap<Vec<u8>, Option<Vec<u8>>>, usize), StorageError> {
-        // prefer checkpoint
-        let checkpoint_path = dir.join("index.snapshot");
-        if checkpoint_path.exists() {
-            if let Ok(bytes) = fs::read(&checkpoint_path) {
-                if let Ok((map, _)) = bincode::serde::decode_from_slice::<
-                    HashMap<Vec<u8>, Option<Vec<u8>>>,
-                    _,
-                >(&bytes, bincode::config::standard())
-                {
-                    // determine next_id from segments present
-                    let mut max_id = 0usize;
-                    for ent in (fs::read_dir(dir)
-                        .map_err(|e| StorageError::BackendError(format!("read_dir: {e}")))?)
-                    .flatten()
-                    {
-                        let name = ent.file_name().to_string_lossy().to_string();
-                        if let Some(id_str) = name
-                            .strip_prefix(SEGMENT_PREFIX)
-                            .and_then(|s| s.strip_suffix(&format!(".{SEGMENT_EXT}")))
-                        {
-                            if let Ok(id) = id_str.parse::<usize>() {
-                                max_id = max_id.max(id);
-                            }
-                        }
-                    }
-                    return Ok((map, max_id + 1));
-                }
-            }
-        }
+        // The snapshot is the starting point (the whole index: the decode limit scales with
+        // the file). The segments are replayed over it: every record it holds was synced to
+        // them first, and records written after it are only there.
+        let mut index: HashMap<Vec<u8>, Option<Vec<u8>>> = fs::read(dir.join("index.snapshot"))
+            .ok()
+            .and_then(|bytes| prkdb_types::codec::decode_serde_file(&bytes).ok())
+            .map(|(map, _)| map)
+            .unwrap_or_default();
 
         let mut files = fs::read_dir(dir)
             .map_err(|e| StorageError::BackendError(format!("read_dir: {e}")))?
@@ -183,7 +261,6 @@ impl SegmentedLogAdapter {
             .collect::<Vec<_>>();
         files.sort_by_key(|(id, _)| *id);
 
-        let mut index: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::new();
         let mut max_id = 0usize;
         for (id, path) in files {
             max_id = max_id.max(id);
@@ -396,57 +473,50 @@ impl SegmentedLogAdapter {
 
 #[async_trait]
 impl StorageAdapter for SegmentedLogAdapter {
+    fn allocation_lock(&self) -> Option<std::sync::Arc<tokio::sync::Mutex<()>>> {
+        Some(self.allocation.clone())
+    }
+
     async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
         let guard = self.inner.lock().await;
         Ok(guard.index.get(key).cloned().flatten())
     }
 
     async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
-        let mut guard = self.inner.lock().await;
-        Self::append_record(&mut guard, 0, key, value).await?;
-        guard.index.insert(key.to_vec(), Some(value.to_vec()));
-        if guard.ops_since_checkpoint >= guard.checkpoint_every {
-            guard
-                .current
-                .file
-                .flush()
-                .await
-                .map_err(|e| StorageError::BackendError(format!("flush: {e}")))?;
-            guard
-                .current
-                .file
-                .get_ref()
-                .sync_data()
-                .await
-                .map_err(|e| StorageError::BackendError(format!("sync log: {e}")))?;
-            Self::persist_index(&guard)?;
-            guard.ops_since_checkpoint = 0;
-        }
-        Ok(())
+        self.write(key, Some(value)).await
     }
 
     async fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
-        let mut guard = self.inner.lock().await;
-        Self::append_record(&mut guard, 1, key, &[]).await?;
-        guard.index.insert(key.to_vec(), None);
-        if guard.ops_since_checkpoint >= guard.checkpoint_every {
-            guard
-                .current
-                .file
-                .flush()
-                .await
-                .map_err(|e| StorageError::BackendError(format!("flush: {e}")))?;
-            guard
-                .current
-                .file
-                .get_ref()
-                .sync_data()
-                .await
-                .map_err(|e| StorageError::BackendError(format!("sync log: {e}")))?;
-            Self::persist_index(&guard)?;
-            guard.ops_since_checkpoint = 0;
+        self.write(key, None).await
+    }
+
+    /// Waits for the write in progress. An interrupted one stays unsettled: only a reopen
+    /// tells whether its record is in the segment.
+    async fn barrier(&self) -> Result<(), StorageError> {
+        Self::check_settled(&*self.inner.lock().await)
+    }
+
+    async fn count_prefix(&self, prefix: &[u8]) -> Result<usize, StorageError> {
+        let guard = self.inner.lock().await;
+        Ok(guard
+            .index
+            .iter()
+            .filter(|(k, v)| v.is_some() && k.starts_with(prefix))
+            .count())
+    }
+
+    async fn distinct_prefixes(
+        &self,
+        prefix: &[u8],
+        len: usize,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        let mut found = DistinctPrefixes::new(prefix, len);
+        for (key, value) in &self.inner.lock().await.index {
+            if value.is_some() {
+                found.see(key);
+            }
         }
-        Ok(())
+        Ok(found.into_sorted())
     }
 
     async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
@@ -493,6 +563,166 @@ mod tests {
     use super::*;
     use rand::Rng;
     use tempfile::tempdir;
+
+    /// A write dropped while its record is being appended leaves the segment and the index
+    /// possibly disagreeing, and replay stops at a partial record: nothing more is written,
+    /// and `barrier` does not call it settled, until a reopen reads what is there.
+    /// A snapshot is older than the segments written after it.
+    #[tokio::test]
+    async fn reopening_replays_the_segments_written_after_a_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        // Small segments, so later writes are synced by rotation without a new snapshot.
+        let open = || SegmentedLogAdapter::new(dir.path(), 64, None, u64::MAX);
+        let db = open().await.unwrap();
+        db.put(b"changed", b"old").await.unwrap();
+        db.put(b"deleted", b"x").await.unwrap();
+        db.flush().await.unwrap();
+        db.put(b"changed", b"new").await.unwrap();
+        db.delete(b"deleted").await.unwrap();
+        for i in 0..8u8 {
+            db.put(&[i], &[i; 40]).await.unwrap();
+        }
+        drop(db);
+        let db = open().await.unwrap();
+        assert_eq!(db.get(b"changed").await.unwrap(), Some(b"new".to_vec()));
+        assert_eq!(db.get(b"deleted").await.unwrap(), None);
+        // The last record was still in the write buffer; the rest were synced.
+        for i in 0..7u8 {
+            assert_eq!(db.get(&[i]).await.unwrap(), Some(vec![i; 40]), "{i}");
+        }
+    }
+
+    /// Puts values over the write buffer, so each append goes to the file, until one suspends
+    /// there, and drops that one's future. Returns its value, which no other put had.
+    async fn cancel_a_put(db: &SegmentedLogAdapter) -> Vec<u8> {
+        for attempt in 0..1_000u32 {
+            let mut big = vec![7u8; 1 << 16];
+            big[..4].copy_from_slice(&attempt.to_le_bytes());
+            let mut write = db.put(b"b", &big);
+            let suspended = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(write.as_mut().poll(cx).is_pending())
+            })
+            .await;
+            drop(write);
+            if suspended {
+                return big;
+            }
+        }
+        panic!("the append never suspended");
+    }
+
+    #[tokio::test]
+    async fn a_write_completes_although_its_caller_is_cancelled() {
+        let dir = tempdir().unwrap();
+        let open = || SegmentedLogAdapter::new(dir.path(), 1 << 20, None, 100);
+        let cancelled = {
+            let db = open().await.unwrap();
+            let cancelled = cancel_a_put(&db).await;
+            db.barrier().await.unwrap();
+            assert!(db.get(b"b").await.unwrap().as_ref() == Some(&cancelled));
+            db.put(b"c", b"3").await.unwrap();
+            db.flush().await.unwrap();
+            cancelled
+        };
+        let db = open().await.unwrap();
+        assert!(db.get(b"b").await.unwrap() == Some(cancelled));
+        assert_eq!(db.get(b"c").await.unwrap(), Some(b"3".to_vec()));
+    }
+
+    /// The rest of a cancelled write would otherwise rotate or compact under whoever opened
+    /// the directory next.
+    #[tokio::test]
+    async fn a_cancelled_write_stops_when_the_adapter_is_dropped() {
+        let dir = tempdir().unwrap();
+        let segments = || fs::read_dir(dir.path()).unwrap().count();
+        // Too small for two records, so the second one starts a new segment.
+        let db = SegmentedLogAdapter::new(dir.path(), 16, None, 100)
+            .await
+            .unwrap();
+        db.put(b"a", b"1").await.unwrap();
+        let before = segments();
+        let inner = std::sync::Arc::downgrade(&db.inner);
+        let mut write = db.put(b"b", b"2");
+        let pending =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(write.as_mut().poll(cx).is_pending()))
+                .await;
+        assert!(pending, "a rotation syncs the segment");
+        drop(write);
+        drop(db);
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while inner.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the write's task never ended");
+        assert_eq!(
+            segments(),
+            before,
+            "it rotated after the adapter was dropped"
+        );
+    }
+
+    /// Only a runtime that shuts down mid-write interrupts it.
+    #[test]
+    fn an_interrupted_write_stays_unsettled_until_reopen() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let dir = tempdir().unwrap();
+        let open = || SegmentedLogAdapter::new(dir.path(), 1 << 20, None, 100);
+        let rt = runtime();
+        {
+            let db = rt.block_on(open()).unwrap();
+            rt.block_on(async {
+                db.put(b"a", b"1").await.unwrap();
+                db.barrier().await.unwrap();
+            });
+            let doomed = runtime();
+            doomed.block_on(cancel_a_put(&db));
+            drop(doomed);
+            rt.block_on(async {
+                assert!(matches!(
+                    db.barrier().await,
+                    Err(StorageError::WriteNotConfirmed(_))
+                ));
+                assert!(db.put(b"c", b"3").await.is_err());
+                assert!(db.delete(b"a").await.is_err());
+                assert_eq!(db.get(b"a").await.unwrap(), Some(b"1".to_vec()));
+            });
+        }
+        rt.block_on(async {
+            let db = open().await.unwrap();
+            db.barrier().await.unwrap();
+            db.put(b"c", b"3").await.unwrap();
+        });
+    }
+
+    /// RFT-11: an index snapshot declaring a 2^62-byte key is refused by the bounded
+    /// decode, and the index is rebuilt from the segments instead.
+    #[tokio::test]
+    async fn rft11_an_oversized_index_snapshot_falls_back_to_replay() {
+        let dir = tempdir().unwrap();
+        {
+            let adapter = SegmentedLogAdapter::new(dir.path(), 1024, None, 100)
+                .await
+                .unwrap();
+            adapter.put(b"k1", b"v1").await.unwrap();
+            adapter.flush().await.unwrap();
+        }
+        // One map entry whose key declares 2^62 bytes.
+        let mut hostile = vec![1u8, 0xFD];
+        hostile.extend_from_slice(&(1u64 << 62).to_le_bytes());
+        std::fs::write(dir.path().join("index.snapshot"), &hostile).unwrap();
+
+        let adapter = SegmentedLogAdapter::new(dir.path(), 1024, None, 100)
+            .await
+            .unwrap();
+        assert_eq!(adapter.get(b"k1").await.unwrap(), Some(b"v1".to_vec()));
+    }
 
     #[tokio::test]
     async fn put_get_delete_round_trip() {
