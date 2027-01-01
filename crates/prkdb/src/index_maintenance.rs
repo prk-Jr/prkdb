@@ -3479,6 +3479,24 @@ mod tests {
         assert_eq!(index.draining.load(Ordering::SeqCst), 0);
     }
 
+    #[test]
+    fn only_handles_for_the_same_storage_and_namespace_share_indexes() {
+        let a = Arc::new(tokio::sync::Mutex::new(()));
+        let b = Arc::new(tokio::sync::Mutex::new(()));
+        let ns = b"registry-isolation";
+        let first = registry_for(Some(a.clone()), ns);
+        assert!(registry_in_use(Some(a.clone())));
+        assert!(!registry_in_use(Some(b.clone())));
+        assert!(Arc::ptr_eq(&first, &registry_for(Some(a.clone()), ns)));
+        assert!(!Arc::ptr_eq(&first, &registry_for(Some(b.clone()), ns)));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &registry_for(Some(a.clone()), b"other")
+        ));
+        drop(first);
+        assert!(!registry_in_use(Some(a)));
+    }
+
     #[derive(Default)]
     struct InputReadCounter {
         inner: crate::storage::InMemoryAdapter,
