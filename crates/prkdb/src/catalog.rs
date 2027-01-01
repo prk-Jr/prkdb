@@ -1286,7 +1286,7 @@ mod tests {
         let inner = InMemoryAdapter::new();
         let (reached, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
         let writer = (inner.clone(), reached.clone(), release.clone());
-        tokio::spawn(async move {
+        let mut writer_task = tokio::spawn(async move {
             let (inner, reached, release) = writer;
             let mut held = false;
             while let Some((key, value, done)) = queued.recv().await {
@@ -1310,17 +1310,27 @@ mod tests {
             let cat = cat.clone();
             tokio::spawn(async move { cat.id_for_name("members").await })
         };
-        let abandoned = allocate();
-        reached.acquire().await.unwrap().forget();
+        let mut abandoned = allocate();
+        // A rejected operation can never signal its checkpoint. Observe the
+        // tasks that must stay alive while we wait for each signal.
+        tokio::select! {
+            permit = reached.acquire() => permit.unwrap().forget(),
+            result = &mut abandoned => panic!("allocation ended before the queued write: {result:?}"),
+            result = &mut writer_task => panic!("writer ended before the queued write: {result:?}"),
+        }
         abandoned.abort();
         assert!(abandoned.await.unwrap_err().is_cancelled());
         // A raw write to the abandoned id must not take it for one nobody will have (KEY-23).
-        let raw = tokio::spawn(async move {
+        let mut raw = tokio::spawn(async move {
             let record = crate::keys::encode_key(&[], CollectionId(1), b"k").unwrap();
             let admitted = Catalog::admit_raw(&log, std::iter::once(&record[..]), "a test").await;
             admitted.map(|write| write.map(|write| write.finish(None, 1)))
         });
-        barriers.acquire().await.unwrap().forget();
+        tokio::select! {
+            permit = barriers.acquire() => permit.unwrap().forget(),
+            _ = &mut raw => panic!("raw admission ended before the allocation barrier"),
+            result = &mut writer_task => panic!("writer ended before the allocation barrier: {result:?}"),
+        }
         assert!(!raw.is_finished());
         let next = allocate();
         for _ in 0..100 {
