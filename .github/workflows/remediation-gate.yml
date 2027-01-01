@@ -26,7 +26,7 @@ on:
         required: false
         default: none
         type: choice
-        options: [none, wal-bench, iai, append-controls, matched-controls, matched-mutations, stream-read-profile, stream-read-symbols]
+        options: [none, wal-bench, iai, append-controls, matched-controls, matched-mutations, cache-pilot, stream-read-profile, stream-read-symbols]
       base_ref:
         description: "Optional baseline for wal-bench or iai. Paired iai requires two full commit SHAs."
         required: false
@@ -59,12 +59,61 @@ jobs:
       - name: Resolve ref to a SHA
         id: resolve
         env:
+          PROBE: ${{ inputs.probe }}
           REF: ${{ inputs.ref }}
           PHASE: ${{ inputs.phase }}
         run: |
           sha="$(git rev-parse HEAD)"
+          if [[ "$PROBE" == cache-pilot ]]; then
+            test "$PHASE" = 2
+            test "$REF" = "$GITHUB_SHA"
+            test "$sha" = "$REF"
+            test "$GITHUB_REF" = refs/heads/wip-107-cache-pilot
+            test "$GITHUB_RUN_ATTEMPT" = 1
+          fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "Gate phase $PHASE @ $sha (ref $REF)" >> "$GITHUB_STEP_SUMMARY"
+
+  cache-seed:
+    if: ${{ inputs.probe == 'cache-pilot' }}
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [rust, mbx]
+    uses: ./.github/workflows/mbx-pilot.yml
+    with:
+      arm: ${{ matrix.arm }}
+      variant: seed
+
+  cache-sample:
+    if: ${{ inputs.probe == 'cache-pilot' }}
+    needs: [cache-seed]
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        variant: [same, crate, dep]
+        arm: [rust, mbx]
+    uses: ./.github/workflows/mbx-pilot.yml
+    with:
+      arm: ${{ matrix.arm }}
+      variant: ${{ matrix.variant }}
+
+  cache-summary:
+    if: ${{ inputs.probe == 'cache-pilot' && !cancelled() }}
+    needs: [cache-seed, cache-sample]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: cache-pilot-*
+          path: ${{ runner.temp }}/pilot
+      - run: python3 scripts/cache_pilot/pilot.py compare
 
   ledger-and-tests:
     name: Ledger and Tests

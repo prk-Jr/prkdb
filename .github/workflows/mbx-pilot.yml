@@ -1,0 +1,74 @@
+name: Isolated Cargo cache check
+on:
+  workflow_call:
+    inputs:
+      arm:
+        required: true
+        type: string
+      variant:
+        required: true
+        type: string
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/wip-107-cache-pilot' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      ARM: ${{ inputs.arm }}
+      CASE: ${{ inputs.variant }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      MBX_LEARNED_INCREMENTAL: '0'
+      MBX_INCREMENTAL: '0'
+      MBX_SCHEDULER: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install the repository toolchain
+        run: |
+          pin=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          test "$pin" = 1.100.0
+          rustup toolchain install "$pin" --profile minimal --component clippy,rustfmt
+          rustup show active-toolchain
+      - name: Install protoc
+        run: |
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y protobuf-compiler
+      - name: Record original Linux writeback limits
+        run: python3 scripts/cache_pilot/pilot.py start
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        id: rust
+        if: inputs.arm == 'rust'
+        with:
+          prefix-key: prkdb-pilot-${{ github.run_id }}-rust
+          shared-key: check
+          save-if: ${{ inputs.variant == 'seed' }}
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed
+        id: mbx
+        if: inputs.arm == 'mbx'
+        with:
+          version: '2.7.1'
+          backend: github
+          github-cache-mode: target
+          cache-key: prkdb-pilot-${{ github.run_id }}-mbx
+          restore-keys: prkdb-pilot-${{ github.run_id }}-no-fallback
+          save-on-workflow-dispatch: ${{ inputs.variant == 'seed' }}
+          save-on-pull-request: 'false'
+          incremental: 'false'
+          compiler-warm: 'false'
+          raise-dirty-page-limits: 'false'
+      - name: Check the workspace and reject stale results
+        env:
+          HIT: ${{ steps.rust.outputs.cache-hit || steps.mbx.outputs.cache-hit }}
+        run: python3 scripts/cache_pilot/pilot.py measure
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: cache-pilot-${{ inputs.arm }}-${{ inputs.variant }}
+          path: ${{ runner.temp }}/pilot/
+          retention-days: 7
+          if-no-files-found: error
