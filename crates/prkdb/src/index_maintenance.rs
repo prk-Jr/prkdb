@@ -1530,6 +1530,10 @@ impl CollectionIndex {
                 .get_or_init(|| defs.iter().map(|d| d.field).collect());
         };
         if records.is_empty() && self.fields.get().is_none() {
+            #[cfg(test)]
+            if let Some(before_lock) = tests::BEFORE_EMPTY_LOCK.take() {
+                before_lock(self);
+            }
             let mut meta = self.meta.write();
             if meta.quarantine.is_some() {
                 return;
@@ -1547,6 +1551,8 @@ impl CollectionIndex {
         initialize_fields();
         let mut keys: Vec<KeyShard> = (0..SHARDS).map(|_| KeyShard::default()).collect();
         let mut values: Vec<ValueShard> = (0..SHARDS).map(|_| ValueShard::default()).collect();
+        #[cfg(test)]
+        tests::FULL_REBUILDS.with(|count| count.set(count.get() + 1));
         for (pk, record) in records {
             for (field, value) in &record {
                 values[self.value_shard(field, value)].add(field, value, &pk, false);
@@ -3244,6 +3250,346 @@ fn check_unique(
 mod tests {
     use super::*;
 
+    // Both probes are scoped to this test thread. Take the callback before
+    // calling it so the intervening install cannot recursively invoke it.
+    type InstallHook = fn(&CollectionIndex);
+    thread_local! {
+        pub(super) static BEFORE_EMPTY_LOCK: std::cell::Cell<Option<InstallHook>> = const { std::cell::Cell::new(None) };
+        pub(super) static FULL_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn empty_install_skips_rebuild_only_while_fields_are_pristine() {
+        FULL_REBUILDS.set(0);
+        let fresh = CollectionIndex::new("fresh");
+        fresh.install(&[], vec![]);
+        assert!(fresh.is_loaded());
+        assert_eq!(FULL_REBUILDS.get(), 0);
+        // Model the inner recheck independently of the callers' write mutex.
+        // Another load initialized fields and invalidated its results between
+        // the optimistic check and acquisition of the metadata guard.
+        let established = CollectionIndex::new("established");
+        BEFORE_EMPTY_LOCK.set(Some(|index| {
+            index.install(&[], vec![]);
+            index.unload();
+            assert!(index.fields.get().is_some());
+            assert!(!index.is_loaded());
+        }));
+        established.install(&[], vec![]);
+        assert!(established.is_loaded());
+        assert_eq!(FULL_REBUILDS.get(), 1);
+    }
+
+    const EMPTY_SPEC: IndexSpec = IndexSpec {
+        defs: &[],
+        values_of: |_| Ok(Vec::new()),
+    };
+
+    #[tokio::test]
+    async fn last_unindexed_write_only_notifies_registered_drainers() {
+        let index = CollectionIndex::new("notices");
+        for count in [0, 1, 2] {
+            index.in_flight.store(1, Ordering::SeqCst);
+            index.draining.store(count, Ordering::SeqCst);
+            let wake = index.drained.notified();
+            tokio::pin!(wake);
+            assert!(futures::poll!(&mut wake).is_pending());
+            index.end_in_flight();
+            assert_eq!(futures::poll!(&mut wake).is_ready(), count != 0);
+        }
+    }
+
+    #[test]
+    fn rebuild_warns_only_for_shared_unique_values() {
+        use tracing_subscriber::prelude::*;
+        #[derive(Default, Clone)]
+        struct Warnings(Arc<AtomicUsize>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        let warnings = Warnings::default();
+        let subscriber = tracing_subscriber::registry().with(warnings.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            for n in 1..=3 {
+                let index = CollectionIndex::new("legacy");
+                let rows = (0..n)
+                    .map(|i| {
+                        (
+                            Pk::from(vec![i]),
+                            vec![(
+                                "f",
+                                IndexValue {
+                                    ordered: key(7),
+                                    json: Box::new(*b"7"),
+                                },
+                            )],
+                        )
+                    })
+                    .collect();
+                index.install(
+                    &[IndexDef {
+                        field: "f",
+                        unique: true,
+                    }],
+                    rows,
+                );
+                assert_eq!(warnings.0.swap(0, Ordering::SeqCst), usize::from(n > 1));
+            }
+        });
+    }
+
+    #[test]
+    fn refused_nonunique_write_leaves_value_shards_unallocated() {
+        let index = CollectionIndex::new("refused");
+        let defs = [IndexDef {
+            field: "f",
+            unique: false,
+        }];
+        index.install(&defs, vec![]);
+        let mut put = PendingWrite::new(
+            vec![1],
+            Some(NextRecord {
+                data: Pk::from_static(b"7"),
+                values: vec![(
+                    "f",
+                    IndexValue {
+                        ordered: key(7),
+                        json: Box::new(*b"7"),
+                    },
+                )],
+            }),
+        );
+        put.shard = index.key_shard(&put.pk);
+        index.keys.at(put.shard).lock().in_flight = 1;
+        // A non-unique field never reserves a value. Refusal must not even
+        // initialize the shard to search for a claim.
+        index.finish(&defs, &mut [put], false);
+        assert_eq!(index.values.iter().count(), 0);
+    }
+
+    #[test]
+    fn late_delete_ack_preserves_newer_put_and_only_final_ack_drains() {
+        let index = CollectionIndex::new("outcomes");
+        let pk = Pk::from_static(b"k");
+        let shard = index.key_shard(&pk);
+        let drained = Arc::new(Submitted::default());
+        let defs = [IndexDef {
+            field: "f",
+            unique: false,
+        }];
+        index.install(&defs, vec![]);
+        {
+            let mut keys = index.keys.at(shard).lock();
+            keys.in_flight = 2;
+            keys.pending.insert(
+                pk.clone(),
+                Pending {
+                    seq: 2,
+                    present: true,
+                    submitted: Arc::default(),
+                    count: 2,
+                    drained: Some(drained.clone()),
+                    deletes: true,
+                },
+            );
+        }
+        let mut put = PendingWrite::new(
+            pk.to_vec(),
+            Some(NextRecord {
+                data: Pk::from_static(b"7"),
+                values: vec![(
+                    "f",
+                    IndexValue {
+                        ordered: key(7),
+                        json: Box::new(*b"7"),
+                    },
+                )],
+            }),
+        );
+        put.seq = 2;
+        put.shard = shard;
+        index.finish(&defs, &mut [put], true);
+        {
+            let keys = index.keys.at(shard).lock();
+            assert_eq!(keys.in_flight, 1);
+            assert_eq!(keys.pending[&pk].count, 1);
+            assert!(!drained.done.load(Ordering::SeqCst));
+        }
+        let mut delete = PendingWrite::new(pk.to_vec(), None);
+        delete.seq = 1;
+        delete.shard = shard;
+        index.finish(&defs, &mut [delete], true);
+        let keys = index.keys.at(shard).lock();
+        assert_eq!(keys.in_flight, 0);
+        assert!(keys.pending.is_empty());
+        assert!(drained.done.load(Ordering::SeqCst));
+        assert!(matches!(keys.records.get(&pk), Some((2, Some(_)))));
+    }
+
+    #[tokio::test]
+    async fn queued_reservation_holds_earlier_keys_and_requires_matching_owner() {
+        let storage = crate::storage::InMemoryAdapter::new();
+        let registry = IndexRegistry::default();
+        let a = Pk::from_static(b"a");
+        let b = Pk::from_static(b"b");
+        let hold = |keys| {
+            reserve(
+                &storage,
+                &registry,
+                CollectionId(1),
+                "keys",
+                EMPTY_SPEC,
+                keys,
+            )
+        };
+        let first = hold(vec![b.clone()]).await.unwrap();
+        let owner = first.owner.as_ref().unwrap();
+        assert!(first.owns(&b, owner));
+        assert!(!first.owns(&a, owner));
+        assert!(!first.owns(&b, &Arc::default()));
+        let mut queued = Box::pin(hold(vec![b, a.clone()]));
+        assert!(futures::poll!(&mut queued).is_pending());
+        let mut later = Box::pin(hold(vec![a]));
+        assert!(futures::poll!(&mut later).is_pending());
+        drop(queued);
+        assert!(matches!(
+            futures::poll!(&mut later),
+            std::task::Poll::Ready(Ok(_))
+        ));
+    }
+
+    #[test]
+    fn registry_lookup_releases_entries_after_last_owner_drops() {
+        let owner = Arc::new(tokio::sync::Mutex::new(()));
+        let registry = registry_for(Some(owner.clone()), b"expired");
+        let weak = Arc::downgrade(&registry);
+        drop(registry);
+        drop(owner);
+        let _fresh = registry_for(Some(Arc::new(tokio::sync::Mutex::new(()))), b"fresh");
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn ordinary_internal_errors_keep_their_context() {
+        assert!(
+            matches!(callback_not_run(StorageError::Internal("other".into())),StorageError::Internal(s) if s=="other")
+        );
+    }
+
+    #[tokio::test]
+    async fn healthy_wait_checks_every_target_even_if_dependency_is_ready() {
+        assert_eq!(healthy_wait_all(&[], async { 7 }).await.unwrap(), 7);
+        let a = Arc::new(CollectionIndex::new("a"));
+        let b = Arc::new(CollectionIndex::new("b"));
+        b.quarantine(&StorageError::Internal("broken".into()));
+        assert!(healthy_wait_all(&[a, b], async {}).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn partial_admission_and_definite_refusal_end_without_settlement() {
+        let storage = Arc::new(InputReadCounter::default());
+        let a = Arc::new(CollectionIndex::new("a"));
+        let b = Arc::new(CollectionIndex::new("b"));
+        let result = admit_unindexed(
+            storage.clone(),
+            smallvec::smallvec![a.clone(), b],
+            "test",
+            |name| async move { Ok(&*name == "b") },
+        )
+        .await;
+        assert!(matches!(result, Err(StorageError::Validation(_))));
+        assert_eq!(a.in_flight.load(Ordering::SeqCst), 0);
+        a.install(&[], vec![]);
+        let registered =
+            admit_unindexed(storage, smallvec::smallvec![a.clone()], "test", |_| async {
+                Ok(false)
+            })
+            .await
+            .unwrap();
+        assert_eq!(a.in_flight.load(Ordering::SeqCst), 1);
+        registered.finish(Some(&StorageError::Validation("refused".into())), 1);
+        assert!(a.is_loaded());
+        assert_eq!(a.in_flight.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn single_typed_registration_and_end_preserve_group_identity() {
+        let prepared = |name: &'static str| Prepared {
+            index: Arc::new(CollectionIndex::new(name)),
+            name: name.into(),
+            defs: &[],
+            writes: Writes::new(),
+            existed: SmallVec::new(),
+        };
+        let a = prepared("a");
+        let index = a.index.clone();
+        let writes = RegisteredWrites::Typed(smallvec::smallvec![a]);
+        assert!(Arc::ptr_eq(writes.single().unwrap(), &index));
+        let multiple = RegisteredWrites::Typed(smallvec::smallvec![prepared("b"), prepared("c")]);
+        assert!(multiple.single().is_none());
+        let registered = Registered {
+            storage: Arc::new(InputReadCounter::default()),
+            writes,
+        };
+        let result = registered.end(true);
+        assert_eq!(result.len(), 1);
+        assert!(Arc::ptr_eq(&result[0].index, &index));
+    }
+
+    #[tokio::test]
+    async fn first_empty_load_counts_but_never_scans() {
+        let storage = InputReadCounter::default();
+        let registry = IndexRegistry::default();
+        let spec = IndexSpec {
+            defs: &[IndexDef {
+                field: "f",
+                unique: true,
+            }],
+            ..EMPTY_SPEC
+        };
+        let index = loaded(&storage, &registry, CollectionId(1), "empty", spec)
+            .await
+            .unwrap();
+        assert!(index.is_loaded());
+        assert_eq!(storage.counts.load(Ordering::SeqCst), 1);
+        assert_eq!(storage.scans.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn commit_orders_collections_and_coalesces_duplicate_keys() {
+        let storage = Arc::new(InputReadCounter::default());
+        let registry = IndexRegistry::default();
+        let delete = |id| PendingWrite::new(vec![id], None);
+        let group = |id: u8, name: &str| CollectionWrites {
+            coll: CollectionId(id.into()),
+            name: name.into(),
+            spec: EMPTY_SPEC,
+            writes: smallvec::smallvec![delete(id), delete(id)],
+            index: None,
+        };
+        let result = commit(
+            storage.clone(),
+            &registry,
+            smallvec::smallvec![group(2u8, "second"), group(1u8, "first")],
+            None,
+            false,
+            PayloadRetention::Transfer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(&*result[0].collection, "first");
+        assert_eq!(&*result[1].collection, "second");
+        assert_eq!(storage.submissions.load(Ordering::SeqCst), 1);
+    }
     #[test]
     fn string_shortcut_requires_a_closing_quote_and_reuses_exact_capacity() {
         // A valid JSON string followed by whitespace needs the general parser.
@@ -3499,12 +3845,25 @@ mod tests {
 
     #[derive(Default)]
     struct InputReadCounter {
+        counts: AtomicUsize,
+        scans: AtomicUsize,
         inner: crate::storage::InMemoryAdapter,
         reads: AtomicUsize,
         submissions: AtomicUsize,
     }
     #[async_trait::async_trait]
     impl StorageAdapter for InputReadCounter {
+        async fn count_prefix(&self, prefix: &[u8]) -> Result<usize, StorageError> {
+            self.counts.fetch_add(1, Ordering::SeqCst);
+            self.inner.count_prefix(prefix).await
+        }
+        async fn scan_prefix(
+            &self,
+            prefix: &[u8],
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+            self.scans.fetch_add(1, Ordering::SeqCst);
+            self.inner.scan_prefix(prefix).await
+        }
         async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
             self.reads.fetch_add(1, Ordering::SeqCst);
             self.inner.get(key).await
