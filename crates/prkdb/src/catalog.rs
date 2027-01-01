@@ -411,10 +411,18 @@ impl Catalog {
             } else {
                 return Ok(next);
             }
+            #[cfg(debug_assertions)]
+            let previous_limit = longest;
             if next == u32::MAX && longest > 1 {
                 // Out of ids, unless one that was passed over is free: try each of them.
                 (next, step, longest) = (first, 1, 1);
             }
+            // Only the switch to a linear scan may rewind the search.
+            #[cfg(debug_assertions)]
+            debug_assert!(
+                longest < previous_limit || next > id.0,
+                "catalog ID search did not advance"
+            );
         }
         Err(exhausted())
     }
@@ -917,6 +925,28 @@ mod tests {
     use super::*;
     use crate::storage::InMemoryAdapter;
 
+    #[tokio::test]
+    async fn counting_skips_reserved_ids_and_rechecks_gaps_before_exhaustion() {
+        let storage = Arc::new(InMemoryAdapter::new());
+        let cat = Catalog::new(storage.clone(), vec![]);
+        let raw = &cat.indexes().raw_ids;
+        let first = u32::MAX - 5;
+        raw.ids.insert(CollectionId(first), ());
+        raw.ids.insert(CollectionId(first + 1), ());
+        assert_eq!(cat.count_unused_id(first, raw).await.unwrap(), first + 2);
+
+        // Two stored keys make the next step jump over the last usable ID.
+        for id in [first + 2, first + 3] {
+            let key = encode_key(&[], CollectionId(id), b"x").unwrap();
+            storage.put(&key, b"old").await.unwrap();
+        }
+        let last = u32::MAX - 1;
+        assert_eq!(cat.count_unused_id(first, raw).await.unwrap(), last);
+        raw.ids.insert(CollectionId(last), ());
+        let err = cat.count_unused_id(first, raw).await.unwrap_err();
+        assert_eq!(err.to_string(), exhausted().to_string());
+    }
+
     /// KEY-23: near the last id, the search by counts still finds the free ids that its
     /// steps passed over, and reports exhaustion only when there are none.
     #[tokio::test]
@@ -935,6 +965,8 @@ mod tests {
             }
         };
         assert_eq!(used(&[]).await.unwrap(), first);
+        // Before exhaustion the second step doubles, skipping a free slot.
+        assert_eq!(used(&[first, first + 1]).await.unwrap(), first + 3);
         let stepped_on = [0, 1, 3, 7].map(|offset| first + offset);
         assert_eq!(used(&stepped_on).await.unwrap(), first + 2);
         let last = u32::MAX - 1;
@@ -1340,5 +1372,11 @@ mod tests {
         assert_eq!(next.await.unwrap().unwrap(), CollectionId(1));
         let admitted_to_members = raw.await.unwrap().unwrap().is_some();
         assert!(admitted_to_members);
+
+        // The next unallocated ID has no pending publication to wait for.
+        let unallocated = CollectionId(cat.next_id().await.unwrap());
+        let before = barriers.available_permits();
+        assert_eq!(cat.claim_raw_id(unallocated).await.unwrap(), None);
+        assert_eq!(barriers.available_permits(), before);
     }
 }
