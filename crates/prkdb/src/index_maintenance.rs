@@ -147,7 +147,11 @@ impl<'a> JsonWalk<'a> {
     fn peek(&mut self) -> Result<u8, StorageError> {
         let bytes = self.text.as_bytes();
         while let Some(b' ' | b'\t' | b'\n' | b'\r') = bytes.get(self.at) {
+            #[cfg(any(test, debug_assertions))]
+            let previous = self.at;
             self.at += 1;
+            #[cfg(any(test, debug_assertions))]
+            assert!(self.at > previous, "JSON whitespace made no progress");
         }
         bytes.get(self.at).copied().ok_or_else(|| self.malformed())
     }
@@ -165,12 +169,20 @@ impl<'a> JsonWalk<'a> {
             }
             b'[' => {
                 out.push(TAG_SEQ);
+                #[cfg(any(test, debug_assertions))]
+                let previous = self.at;
                 self.at += 1;
+                #[cfg(any(test, debug_assertions))]
+                assert!(self.at > previous, "JSON array opener made no progress");
                 while self.peek()? != b']' {
+                    #[cfg(any(test, debug_assertions))]
+                    let previous = self.at;
                     self.value(out)?;
                     if self.peek()? == b',' {
                         self.at += 1;
                     }
+                    #[cfg(any(test, debug_assertions))]
+                    assert!(self.at > previous, "JSON array element made no progress");
                 }
                 self.at += 1;
                 out.push(END);
@@ -181,6 +193,8 @@ impl<'a> JsonWalk<'a> {
                 // Sorted, with the last of equal keys kept, as `serde_json::Value` has them.
                 let mut entries = BTreeMap::new();
                 while self.peek()? != b'}' {
+                    #[cfg(any(test, debug_assertions))]
+                    let previous = self.at;
                     let key = self.string()?;
                     self.peek()?;
                     self.at += 1; // ':'
@@ -190,6 +204,8 @@ impl<'a> JsonWalk<'a> {
                     if self.peek()? == b',' {
                         self.at += 1;
                     }
+                    #[cfg(any(test, debug_assertions))]
+                    assert!(self.at > previous, "JSON object made no progress");
                 }
                 self.at += 1;
                 out.push(TAG_MAP);
@@ -232,6 +248,8 @@ impl<'a> JsonWalk<'a> {
         let mut escaped = false;
         let mut end = start + 1;
         loop {
+            #[cfg(any(test, debug_assertions))]
+            let previous = end;
             match bytes.get(end) {
                 Some(b'"') => break,
                 Some(b'\\') => {
@@ -241,6 +259,8 @@ impl<'a> JsonWalk<'a> {
                 Some(_) => end += 1,
                 None => return Err(self.malformed()),
             }
+            #[cfg(any(test, debug_assertions))]
+            assert!(end > previous, "JSON string made no progress");
         }
         self.at = end + 1;
         if !escaped {
@@ -3668,6 +3688,37 @@ mod tests {
                 matches!(&error, StorageError::Validation(m) if m.contains("i128::MIN")),
                 "{json}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn json_walk_skips_only_json_whitespace_without_consuming_the_token() {
+        let mut walk = JsonWalk {
+            text: " \t\n\r1 \r\n\t",
+            at: 0,
+        };
+        for _ in 0..2 {
+            assert_eq!(walk.peek().unwrap(), b'1');
+            assert_eq!(walk.at, 4);
+        }
+        walk.value(&mut Vec::new()).unwrap();
+        assert_eq!(walk.at, 5);
+        assert!(walk.peek().is_err());
+        assert_eq!(walk.at, walk.text.len());
+    }
+
+    #[test]
+    fn json_walk_consumes_nested_values_and_escaped_strings_exactly() {
+        for text in [
+            r#""ab\nc\"d\\λ""#,
+            r#"[[1],2,{"x":true,"y":null}]"#,
+            r#"{"a":["λ","ab\tc",1],"b":{"x":[]}}"#,
+        ] {
+            let mut walk = JsonWalk { text, at: 0 };
+            let mut encoded = Vec::new();
+            walk.value(&mut encoded).unwrap();
+            assert_eq!(walk.at, text.len());
+            assert_eq!(encoded, by_value(&serde_json::from_str(text).unwrap()));
         }
     }
 
