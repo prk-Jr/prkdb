@@ -3244,6 +3244,241 @@ fn check_unique(
 mod tests {
     use super::*;
 
+    #[test]
+    fn string_shortcut_requires_a_closing_quote_and_reuses_exact_capacity() {
+        // A valid JSON string followed by whitespace needs the general parser.
+        let padded = b"\"abc\" ";
+        assert_eq!(encode_simple_json(padded), None);
+        let plain = b"\"abc\"";
+        let expected = encode_json_value(plain).unwrap();
+        assert_eq!(encode_json_value(padded).unwrap(), expected);
+
+        let mut input = Vec::with_capacity(expected.len());
+        input.extend_from_slice(plain);
+        let original = input.as_ptr();
+        let encoded = encode_owned_json_value(input).unwrap();
+        assert_eq!(encoded, expected);
+        assert_eq!(encoded.as_ptr(), original);
+        assert_eq!(encoded.capacity(), encoded.len());
+    }
+
+    #[test]
+    fn number_size_and_biased_exponent_match_the_index_format() {
+        for (n, size) in [(0, 1), (1, 12), (1u128 << 64, 12), ((1u128 << 64) + 1, 20)] {
+            let mut encoded = Vec::new();
+            write_number(false, n, 0, &mut encoded);
+            assert_eq!(encoded.len(), size);
+            assert_eq!(number_len(n), size);
+        }
+        for (value, leading) in [(f64::from_bits(1), -1073), (1.0, 1), (f64::MAX, 1024)] {
+            let mut encoded = Vec::new();
+            write_float(value, &mut encoded);
+            assert_eq!(
+                u16::from_be_bytes([encoded[1], encoded[2]]),
+                (2048 + leading) as u16
+            );
+        }
+    }
+
+    #[test]
+    fn index_equality_uses_ordered_bytes_and_debug_shows_definitions() {
+        let value = |json: &[u8]| IndexValue {
+            ordered: encode_json_value(json).unwrap(),
+            json: json.into(),
+        };
+        assert_eq!(value(b"1"), value(b"1.0"));
+        assert_ne!(value(b"1"), value(b"2"));
+        let spec = IndexSpec::of::<JsonField>();
+        assert_eq!(format!("{spec:?}"), "IndexSpec { defs: [], .. }");
+    }
+
+    #[test]
+    fn posting_keys_deduplicate_and_remove_only_the_requested_key() {
+        let a = Pk::from_static(b"a");
+        let b = Pk::from_static(b"b");
+        let mut keys = PkSet::default();
+        assert_eq!(keys.len(), 0);
+        keys.insert(&a);
+        keys.insert(&a);
+        assert!(matches!(&keys, PkSet::One(pk) if pk == &a));
+        keys.remove(&b);
+        assert_eq!(keys.iter().collect::<Vec<_>>(), [&a]);
+        keys.insert(&b);
+        assert_eq!(keys.len(), 2);
+        keys.remove(&a);
+        assert_eq!(keys.iter().collect::<Vec<_>>(), [&b]);
+        keys.remove(&b);
+        assert!(keys.is_empty());
+    }
+
+    #[test]
+    fn clearing_postings_resets_ordered_values_but_keeps_pending_claims() {
+        let mut shard = ValueShard::default();
+        let pk = Pk::from_static(b"p");
+        let claimant = Pk::from_static(b"q");
+        shard.add("field", b"a", &pk, false);
+        shard.add("field", b"b", &pk, false);
+        shard.add("field", b"c", &pk, false);
+        shard.claim("field", b"c", &claimant);
+        assert_eq!(shard.ordered("field").len(), 3);
+        shard.remove("field", b"a", &pk);
+        assert!(!shard.ordered("field").contains(&b"a"[..]));
+        shard.clear_indexed();
+        assert!(shard.ordered("field").is_empty());
+        let postings = shard.postings("field").unwrap();
+        assert_eq!(postings.len(), 1);
+        let entry = &postings[&b"c"[..]];
+        assert!(entry.pks.is_empty());
+        assert_eq!(entry.claims.as_slice(), &[claimant]);
+    }
+
+    #[tokio::test]
+    async fn submission_notifies_registered_waiters_only() {
+        let idle = Submitted::default();
+        // Observe Notify directly without registering a Submitted waiter.
+        let probe = idle.notify.notified();
+        tokio::pin!(probe);
+        assert!(futures::poll!(&mut probe).is_pending());
+        idle.set();
+        assert!(futures::poll!(&mut probe).is_pending());
+        assert!(futures::poll!(std::pin::pin!(idle.wait())).is_ready());
+
+        let busy = Arc::new(Submitted::default());
+        let mark = SetOnDrop(busy.clone());
+        let waiting = busy.wait();
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        assert_eq!(busy.waiters.load(Ordering::SeqCst), 1);
+        drop(mark);
+        assert!(futures::poll!(&mut waiting).is_ready());
+        assert_eq!(busy.waiters.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn abandoned_reservation_passes_the_key_to_its_first_waiter() {
+        let index = Arc::new(CollectionIndex::new("queue"));
+        let pk = Pk::from_static(b"p");
+        let owner = Arc::new(Submitted::default());
+        let next = Arc::new(Ticket::default());
+        let key = index.keys.at(index.key_shard(&pk));
+        {
+            let mut shard = key.lock();
+            assert!(!taken_by_other(&shard, &pk, &owner));
+            shard
+                .reservations
+                .get_or_insert_with(FastMap::default)
+                .insert(pk.clone(), owner.clone());
+            assert!(!taken_by_other(&shard, &pk, &owner));
+            assert!(taken_by_other(&shard, &pk, &next.owner));
+            enqueue(&mut shard, &pk, &next);
+        }
+        drop(ReservedKeys {
+            index: index.clone(),
+            owner: owner.clone(),
+            keys: smallvec::smallvec![pk.clone()],
+            armed: true,
+        });
+        assert!(owner.done.load(Ordering::Acquire));
+        assert!(next.granted.done.load(Ordering::Acquire));
+        let shard = key.lock();
+        assert!(taken_by_other(&shard, &pk, &owner));
+        assert!(!taken_by_other(&shard, &pk, &next.owner));
+        assert!(shard.queues.is_none());
+    }
+
+    #[test]
+    fn releasing_a_granted_ticket_defers_wakeup_until_after_unlock() {
+        let index = Arc::new(CollectionIndex::new("queue"));
+        let pk = Pk::from_static(b"p");
+        let at = index.key_shard(&pk);
+        let first = Arc::new(Ticket::default());
+        let next = Arc::new(Ticket::default());
+        let mut granted = smallvec::smallvec![(
+            0,
+            QueuedTicket {
+                index: index.clone(),
+                pk: pk.clone(),
+                ticket: first.clone(),
+                armed: true,
+            }
+        )];
+        let mut wake = WakeOnDrop::default();
+        {
+            let mut guards = lock_all(&index.keys, &[at]);
+            let shard = guard_for(&mut guards, at).unwrap();
+            enqueue(shard, &pk, &first);
+            enqueue(shard, &pk, &next);
+            hand_off(shard, &pk).unwrap().granted.set();
+            release_granted(
+                &mut granted,
+                &mut [guards],
+                std::slice::from_ref(&index),
+                &mut wake,
+            )
+            .unwrap();
+        }
+        assert!(granted.is_empty());
+        assert!(first.owner.done.load(Ordering::Acquire));
+        assert!(!next.granted.done.load(Ordering::Acquire));
+        drop(wake);
+        assert!(next.granted.done.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dropping_a_move_restores_the_single_scan_path() {
+        let moves = Moves::default();
+        drop(moves.begin());
+        let calls = std::cell::Cell::new(0);
+        moves.undisturbed(|| calls.set(calls.get() + 1));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn routing_uses_the_collection_hash_for_keys_and_field_values() {
+        let index = CollectionIndex::new("routing");
+        // Use this collection's seed. Collisions and a different seed on
+        // the next open are both legitimate.
+        for byte in 0..=u8::MAX {
+            let key: &[u8] = &[byte];
+            let bucket = |hash: u64| (hash as usize) % SHARDS;
+            assert_eq!(index.key_shard(key), bucket(index.hasher.hash_one(key)));
+            for field in ["price", "stock"] {
+                assert_eq!(
+                    index.value_shard(field, key),
+                    bucket(index.hasher.hash_one((field, key)))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn draining_unregisters_on_cancellation_and_wakes_only_after_the_last_write() {
+        let index = CollectionIndex::new("drain");
+        index.in_flight.store(2, Ordering::SeqCst);
+        {
+            let cancelled = index.drain();
+            tokio::pin!(cancelled);
+            assert!(futures::poll!(&mut cancelled).is_pending());
+            assert_eq!(index.draining.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(index.draining.load(Ordering::SeqCst), 0);
+        let drain = index.drain();
+        let probe = index.drained.notified();
+        tokio::pin!(drain, probe);
+        assert!(futures::poll!(&mut drain).is_pending());
+        assert!(futures::poll!(&mut probe).is_pending());
+        index.end_in_flight();
+        assert!(futures::poll!(&mut probe).is_pending());
+        assert!(futures::poll!(&mut drain).is_pending());
+        index.end_in_flight();
+        assert!(futures::poll!(&mut probe).is_ready());
+        assert!(matches!(
+            futures::poll!(&mut drain),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert_eq!(index.draining.load(Ordering::SeqCst), 0);
+    }
+
     #[derive(Default)]
     struct InputReadCounter {
         inner: crate::storage::InMemoryAdapter,
@@ -3280,6 +3515,15 @@ mod tests {
             defs: &[],
             values_of: |_| Ok(Vec::new()),
         };
+        // A false reservation here would enqueue the first request with no
+        // owner capable of releasing it. Check the actual shard before waiting.
+        let index = registry.collection(coll, "partial");
+        let pk = Pk::from_static(b"a");
+        assert!(!taken_by_other(
+            &index.keys.at(index.key_shard(&pk)).lock(),
+            &pk,
+            &Arc::default()
+        ));
         let held = reserve(
             &*storage,
             &registry,
